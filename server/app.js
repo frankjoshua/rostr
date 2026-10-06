@@ -149,8 +149,10 @@ function createApp({ db, model, opts = {} }) {
     for (const r of table) {
       const match = r.method === req.method && r.re.exec(url.pathname);
       if (!match) continue;
-      const params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(match[i + 1])]));
+      let params;
+      try { params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(match[i + 1])])); } catch { fail('bad_request', 'malformed path'); }
       const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJson(req) : undefined;
+      if (body !== undefined && (body === null || typeof body !== 'object' || Array.isArray(body))) fail('bad_request', 'body must be a JSON object');
       return send(req, res, r.status, r.handler({ caller, params, query, body }));
     }
     return fail('not_found', 'no such route');

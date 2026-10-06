@@ -181,3 +181,16 @@ test('SSE hides events the caller may not see', async () => {
   assert.ok(!text.includes('secret'));
   ac.abort();
 });
+
+test('a null or non-object JSON body and a malformed path are 400, never 500', async () => {
+  for (const path of ['/v1/spaces', '/v1/nodes', '/v1/tokens', '/v1/principals', '/v1/grants', '/v1/agents/adopt']) {
+    for (const body of ['null', '[]', '7']) {
+      const r = await call('POST', path, body);
+      assert.equal(r.status, 400, `${path} ${body}`);
+      assert.equal(r.body.error, 'bad_request');
+    }
+  }
+  const r = await call('GET', '/v1/agents/%E0');
+  assert.equal(r.status, 400);
+  assert.equal(r.body.error, 'bad_request');
+});
