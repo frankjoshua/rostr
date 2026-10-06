@@ -1,0 +1,1304 @@
+openapi: 3.1.0
+info:
+  title: rostr
+  version: 0.1.0
+  summary: Registry, reconciler and address book for coding agents in herdr panes.
+  description: |
+    The REST API of the rostr server. JSON in and out (`content-type: application/json`); ids are
+    UUIDv7 strings; times are ISO 8601 UTC strings. Errors are `{error, detail, …}` (see `Error`).
+    An allowed browser origin (`ROSTR_CORS_ORIGINS`) gets CORS headers, and `OPTIONS` on any path
+    answers 204 without a credential.
+servers:
+  - url: https://rostr.example.net
+security:
+  - bearerAuth: []
+tags:
+  - name: access
+  - name: agents
+  - name: channels
+  - name: nodes
+  - name: events
+  - name: ops
+paths:
+  /v1/me:
+    get:
+      tags: [access]
+      operationId: getMe
+      summary: The caller, its credentials and the grants naming it
+      responses:
+        '200':
+          description: The caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Me' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/spaces:
+    get:
+      tags: [access]
+      operationId: listSpaces
+      summary: Spaces the caller can see (directly or through an agent in them)
+      responses:
+        '200':
+          description: Spaces, by slug.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [spaces]
+                properties:
+                  spaces: { type: array, items: { $ref: '#/components/schemas/Space' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [access]
+      operationId: createSpace
+      summary: Create a space (server owner only); the caller becomes its owner
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SpaceCreate' }
+      responses:
+        '201':
+          description: The new space.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpaceEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/agents:
+    get:
+      tags: [agents]
+      operationId: listAgents
+      summary: Agents the caller can see
+      description: Live agents by name, unless `status=retired`. Channels are summaries; use the detail or contact for config and display.
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/AgentStatus' }, description: 'Only agents with this status; `retired` lists retired agents instead of live ones.' }
+        - { name: space, in: query, schema: { type: string }, description: Space id or slug. An unknown space matches nothing. }
+        - { name: node, in: query, schema: { type: string }, description: Node id or name. }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: name, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: Agents.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [agents]
+                properties:
+                  agents: { type: array, items: { $ref: '#/components/schemas/Agent' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [agents]
+      operationId: createAgent
+      summary: Create an agent (operator on the space, and owner or operator of the node)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentCreate' }
+      responses:
+        '201':
+          description: The new agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /v1/agents/adopt:
+    post:
+      tags: [agents]
+      operationId: adoptAgent
+      summary: Create an agent from an untracked pane a node reported, and bind the pane to it
+      description: Kind, cwd, workspace label and session come from the observed pane.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdoptRequest' }
+      responses:
+        '201':
+          description: The adopted agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /v1/agents/{ref}:
+    parameters:
+      - $ref: '#/components/parameters/AgentRef'
+    get:
+      tags: [agents]
+      operationId: getAgent
+      summary: One agent
+      description: Channels are full entries when the caller may contact the agent, summaries otherwise.
+      responses:
+        '200':
+          description: The agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    put:
+      tags: [agents]
+      operationId: replaceAgent
+      summary: Replace an agent (operator on the agent); omitted optional fields reset to their defaults
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentCreate' }
+      responses:
+        '200':
+          description: The agent after the change.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    patch:
+      tags: [agents]
+      operationId: updateAgent
+      summary: Change some fields of an agent (operator on the agent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentPatch' }
+      responses:
+        '200':
+          description: The agent after the change.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /v1/agents/{ref}/retire:
+    parameters:
+      - $ref: '#/components/parameters/AgentRef'
+    post:
+      tags: [agents]
+      operationId: retireAgent
+      summary: Retire an agent (operator on the agent); its node stops it
+      responses:
+        '200':
+          description: The retired agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/agents/{ref}/contact:
+    parameters:
+      - $ref: '#/components/parameters/AgentRef'
+    get:
+      tags: [channels]
+      operationId: getContact
+      summary: How to reach an agent (member on the agent)
+      description: Every channel in every state; the caller decides what `gone` or `failed` means to it. 409 `no_channel` (with the agent's `status`) when it has no channel (of `type`).
+      parameters:
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/ChannelType' }, description: Only channels of this type. }
+      responses:
+        '200':
+          description: The address book entry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Contact' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/agents/{ref}/channels:
+    parameters:
+      - $ref: '#/components/parameters/AgentRef'
+    post:
+      tags: [channels]
+      operationId: addChannel
+      summary: Add a configured channel (operator on the agent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChannelCreate' }
+      responses:
+        '201':
+          description: The new channel, `pending` until the node reports it.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/agents/{ref}/channels/{id}:
+    parameters:
+      - $ref: '#/components/parameters/AgentRef'
+      - { name: id, in: path, required: true, schema: { type: string }, description: Configured channel id. }
+    put:
+      tags: [channels]
+      operationId: updateChannel
+      summary: Change a configured channel's type, config or order (operator on the agent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChannelUpdate' }
+      responses:
+        '200':
+          description: The channel after the change.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [channels]
+      operationId: removeChannel
+      summary: Remove a configured channel (operator on the agent)
+      responses:
+        '204': { description: Removed. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/nodes:
+    get:
+      tags: [nodes]
+      operationId: listNodes
+      summary: Nodes the caller can see (owns, has a grant on, or sees an agent on)
+      responses:
+        '200':
+          description: Nodes, by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [nodes]
+                properties:
+                  nodes: { type: array, items: { $ref: '#/components/schemas/Node' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [nodes]
+      operationId: createNode
+      summary: Enrol a computer (persons only); the caller owns it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NodeCreate' }
+      responses:
+        '201':
+          description: The node id and its token (shown once).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NodeEnrolment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/nodes/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: Node id. }
+    get:
+      tags: [nodes]
+      operationId: getNode
+      summary: One node
+      responses:
+        '200':
+          description: The node.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [node]
+                properties:
+                  node: { $ref: '#/components/schemas/Node' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/node:
+    get:
+      tags: [nodes]
+      operationId: nodeSocket
+      summary: The nodes' WebSocket (node tokens only)
+      description: |
+        A WebSocket upgrade with a node token as `Authorization: Bearer`. Any other credential is refused
+        with HTTP 401 and no body. JSON text frames, one object each, keyed by `type`:
+
+        - node → server: `NodeHello` first (anything else first gets `hello_required`), then
+          `NodeReport` after every pass and `NodeAck` once a `NodeDesired` is applied.
+        - server → node: `NodeDesired` (the full desired state, never a diff) after hello and after
+          every change that affects the node; `NodeError` before the server closes with 1008.
+
+        A second connection for the same node replaces the first (close code 4000). The server pings
+        every 20 s and drops a connection silent for two intervals.
+      responses:
+        '101': { description: Switching Protocols. }
+        '401': { description: Not a valid node token (no body). }
+  /v1/tokens:
+    post:
+      tags: [access]
+      operationId: createToken
+      summary: Mint a bearer token for yourself, your node, or (space owners) a service
+      description: A scoped caller may only mint tokens with the same or a lower scope.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenCreate' }
+      responses:
+        '201':
+          description: The token (shown once).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Token' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/tokens/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: Token (credential) id. }
+    delete:
+      tags: [access]
+      operationId: revokeToken
+      summary: Revoke a token
+      responses:
+        '204': { description: Revoked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/principals:
+    post:
+      tags: [access]
+      operationId: createPrincipal
+      summary: Add a person or service (owner of any space) with a first token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PrincipalCreate' }
+      responses:
+        '201':
+          description: The principal and its first token (shown once).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PrincipalCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/grants:
+    get:
+      tags: [access]
+      operationId: listGrants
+      summary: Live grants on one object (admin on it)
+      parameters:
+        - name: object
+          in: query
+          required: true
+          schema: { type: string }
+          description: '`space:<id|slug>`, `agent:<id>`, `node:<id>` or `tag:<space id|slug>:<tag>`.'
+      responses:
+        '200':
+          description: Grants, by id.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [grants]
+                properties:
+                  grants: { type: array, items: { $ref: '#/components/schemas/Grant' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [access]
+      operationId: issueGrant
+      summary: Issue a grant (admin on the object)
+      description: Claim grants must be admitted by the space's `join_rules` (422 otherwise) and are not allowed on nodes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GrantCreate' }
+      responses:
+        '201':
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [grant]
+                properties:
+                  grant: { $ref: '#/components/schemas/Grant' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /v1/grants/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: Grant id. }
+    delete:
+      tags: [access]
+      operationId: revokeGrant
+      summary: Revoke a grant (admin on its object)
+      responses:
+        '204': { description: Revoked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/events:
+    get:
+      tags: [events]
+      operationId: listEvents
+      summary: A page of the event log the caller can see, in seq order
+      description: Resume with `since=next`; `next` advances even when every event of the page was hidden from the caller.
+      parameters:
+        - { name: since, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: Events after this seq. }
+        - { name: space, in: query, schema: { type: string }, description: Space id or slug. }
+        - { name: agent, in: query, schema: { type: string }, description: Agent id or unique name. }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }, description: Events scanned (before visibility filtering); capped at 1000. }
+      responses:
+        '200':
+          description: The page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/stream:
+    get:
+      tags: [events]
+      operationId: streamEvents
+      summary: Server-Sent Events of the event log the caller can see
+      description: |
+        Each event is one frame: `id: <seq>`, `event: <type>`, `data: <Event as JSON>`. With `since` or
+        `Last-Event-ID` the stream first replays the visible events after that seq, then follows live.
+        Comment lines (`: rostr`, `: ping` every 25 s) keep the connection open. Visibility uses the
+        caller's grants as of connecting.
+      parameters:
+        - { name: since, in: query, schema: { type: integer, minimum: 0 }, description: Replay events after this seq first. Wins over Last-Event-ID. }
+        - { name: Last-Event-ID, in: header, schema: { type: string }, description: Set by EventSource on reconnect; same as `since`. }
+      responses:
+        '200':
+          description: The event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: SSE frames whose `data` is an `Event`.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /health:
+    get:
+      tags: [ops]
+      operationId: getHealth
+      summary: Health for monitoring (always HTTP 200)
+      security: []
+      responses:
+        '200':
+          description: Status and the issues behind it.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+  /metrics:
+    get:
+      tags: [ops]
+      operationId: getMetrics
+      summary: Prometheus gauges
+      description: '`rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds` (-1 never seen), `rostr_conflicts`, `rostr_untracked`, `rostr_channels`.'
+      security: []
+      responses:
+        '200':
+          description: Prometheus text exposition format 0.0.4.
+          content:
+            text/plain:
+              schema: { type: string }
+  /:
+    get:
+      tags: [ops]
+      operationId: getStatusPage
+      summary: The read-only status page (calls this API with a pasted token)
+      security: []
+      responses:
+        '200':
+          description: The page.
+          content:
+            text/html:
+              schema: { type: string }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /openapi.yaml:
+    get:
+      tags: [ops]
+      operationId: getOpenApi
+      summary: This document
+      security: []
+      responses:
+        '200':
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema: { type: string }
+        '404': { $ref: '#/components/responses/NotFound' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: rostr_<52 base32 characters>
+      description: |
+        `Authorization: Bearer rostr_…`. Tokens belong to a principal and may carry a scope (a role cap).
+        Node tokens open only `/v1/node`; on REST they get 403. Behind `tailscale serve`, a request from
+        the trusted proxy address (`ROSTR_TRUSTED_PROXY`) without a bearer token authenticates by its
+        `Tailscale-User-Login` header, as the principal linked to that login.
+  parameters:
+    AgentRef:
+      name: ref
+      in: path
+      required: true
+      schema: { type: string }
+      description: Agent id, or a name exactly one visible live agent has (409 `ambiguous` with candidates otherwise).
+  responses:
+    BadRequest:
+      description: '`bad_request`: malformed body, missing or invalid field.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: '`unauthorized`: missing or invalid credential.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: '`forbidden`: the caller lacks the role, or used a node token.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: '`not_found`: unknown or invisible object, or no such route.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: '`conflict` (state forbids it), `ambiguous` (name matches several agents; `candidates`) or `no_channel` (contact only; `status`).'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Invalid:
+      description: '`invalid`: well-formed but not acceptable (unknown kind, join rules, pane without absolute cwd).'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      description: |
+        Error body. `error` → HTTP status: bad_request 400, unauthorized 401, forbidden 403,
+        not_found 404, conflict 409, ambiguous 409, no_channel 409, invalid 422, internal 500.
+      type: object
+      additionalProperties: false
+      required: [error, detail]
+      properties:
+        error:
+          type: string
+          enum: [bad_request, unauthorized, forbidden, not_found, conflict, ambiguous, no_channel, invalid, internal]
+        detail: { type: string }
+        candidates:
+          description: '`ambiguous` only: the agents the name matched.'
+          type: array
+          items: { $ref: '#/components/schemas/AgentCandidate' }
+        status:
+          description: '`no_channel` only: the agent''s status.'
+          $ref: '#/components/schemas/AgentStatus'
+      allOf:
+        - if: { properties: { error: { const: ambiguous } } }
+          then: { required: [candidates] }
+          else: { not: { required: [candidates] } }
+        - if: { properties: { error: { const: no_channel } } }
+          then: { required: [status] }
+          else: { not: { required: [status] } }
+    AgentCandidate:
+      type: object
+      additionalProperties: false
+      required: [id, name, space, node]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        space: { type: string, description: Space slug. }
+        node: { type: string, description: Node name. }
+
+    # ---- access
+    Principal:
+      type: object
+      additionalProperties: false
+      required: [id, type, name, created_at]
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [person, service, agent, node] }
+        name: { type: string }
+        created_at: { type: string }
+    Credential:
+      type: object
+      additionalProperties: false
+      required: [id, provider, scope, created_at, last_used_at]
+      properties:
+        id: { type: string }
+        provider: { type: string, enum: [token, tailscale] }
+        scope: { $ref: '#/components/schemas/Scope' }
+        created_at: { type: string }
+        last_used_at: { type: [string, 'null'] }
+    Me:
+      type: object
+      additionalProperties: false
+      required: [principal, credentials, grants]
+      properties:
+        principal: { $ref: '#/components/schemas/Principal' }
+        credentials: { type: array, items: { $ref: '#/components/schemas/Credential' } }
+        grants:
+          description: Live grants naming this principal (claim grants are matched at check time and not listed).
+          type: array
+          items: { $ref: '#/components/schemas/Grant' }
+    Role:
+      type: string
+      enum: [viewer, member, operator, owner]
+    Scope:
+      description: A token's role cap; null for none.
+      type: [string, 'null']
+      enum: [viewer, member, operator, owner, null]
+    Space:
+      type: object
+      additionalProperties: false
+      required: [id, name, slug, join_rules, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        slug: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
+        join_rules: { $ref: '#/components/schemas/JoinRules' }
+        created_at: { type: string }
+    JoinRules:
+      description: 'Which claims may be granted on this space: `{<provider>: {<claim>: value | [values]}}`, e.g. `{"tailscale": {"domain": "example.net"}}`.'
+      type: object
+      additionalProperties:
+        type: object
+        additionalProperties:
+          oneOf:
+            - { type: string }
+            - { type: array, items: { type: string } }
+    SpaceEnvelope:
+      type: object
+      additionalProperties: false
+      required: [space]
+      properties:
+        space: { $ref: '#/components/schemas/Space' }
+    Grant:
+      type: object
+      additionalProperties: false
+      required: [id, subject_type, subject, role, object_type, object, expires_at, issued_by, created_at, revoked_at]
+      properties:
+        id: { type: string }
+        subject_type: { type: string, enum: [principal, claim] }
+        subject: { $ref: '#/components/schemas/GrantSubject' }
+        role: { $ref: '#/components/schemas/Role' }
+        object_type: { type: string, enum: [space, agent, tag, node] }
+        object: { $ref: '#/components/schemas/GrantObject' }
+        expires_at: { type: [string, 'null'] }
+        issued_by: { type: string, description: Principal id. }
+        created_at: { type: string }
+        revoked_at: { type: [string, 'null'] }
+    GrantSubject:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [principal]
+          properties:
+            principal: { type: string, description: Principal id. }
+        - type: object
+          additionalProperties: false
+          required: [provider, claim, value]
+          properties:
+            provider: { type: string, description: e.g. tailscale }
+            claim: { type: string, description: e.g. domain or email }
+            value: { type: string }
+    GrantObject:
+      description: As stored, ids only. In requests `space` may also be a slug.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [space]
+          properties: { space: { type: string } }
+        - type: object
+          additionalProperties: false
+          required: [space, tag]
+          properties: { space: { type: string }, tag: { type: string } }
+        - type: object
+          additionalProperties: false
+          required: [agent]
+          properties: { agent: { type: string } }
+        - type: object
+          additionalProperties: false
+          required: [node]
+          properties: { node: { type: string } }
+    Token:
+      description: A new bearer token; the secret is never shown again.
+      type: object
+      additionalProperties: false
+      required: [id, token, principal_id, scope]
+      properties:
+        id: { type: string, description: 'Credential id (for DELETE /v1/tokens/{id}).' }
+        token: { type: string, pattern: '^rostr_[a-z2-7]{52}$' }
+        principal_id: { type: string }
+        scope: { $ref: '#/components/schemas/Scope' }
+    PrincipalCreated:
+      type: object
+      additionalProperties: false
+      required: [principal, token]
+      properties:
+        principal: { $ref: '#/components/schemas/Principal' }
+        token:
+          type: object
+          additionalProperties: false
+          required: [id, token, scope]
+          properties:
+            id: { type: string }
+            token: { type: string, pattern: '^rostr_[a-z2-7]{52}$' }
+            scope: { $ref: '#/components/schemas/Scope' }
+
+    # ---- agents
+    AgentKind:
+      type: string
+      enum: [claude, codex, pi, omp]
+    AgentStatus:
+      description: '`retired`; `node_offline`; the bound instance''s status; otherwise `missing` (enabled) or `disabled`.'
+      type: string
+      enum: [retired, node_offline, idle, working, blocked, done, exited, unknown, missing, disabled]
+    NodeState:
+      description: '`online`: connected and a frame < 90 s ago; `stale`: otherwise, last frame < 10 min ago; `offline`.'
+      type: string
+      enum: [online, stale, offline]
+    AgentRecord:
+      description: The fields a node receives for an agent (`desired.agents[]`); also part of every agent view.
+      type: object
+      required: [id, space_id, space_slug, name, kind, launcher, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, enabled, tags, revision]
+      properties:
+        id: { type: string }
+        space_id: { type: string }
+        space_slug: { type: string }
+        name: { type: string }
+        kind: { $ref: '#/components/schemas/AgentKind' }
+        launcher: { type: string, enum: [herdr] }
+        profile: { type: string, description: 'Launch profile name, resolved on the node.' }
+        cwd: { type: string }
+        workspace_label: { type: [string, 'null'] }
+        session_id: { type: [string, 'null'], description: The last session the node reported. }
+        resume: { type: boolean }
+        relaunch_on_exit: { type: boolean }
+        enabled: { type: boolean }
+        tags: { type: array, items: { type: string } }
+        revision: { type: integer, description: Server-wide counter; raised by every change to the agent. }
+    AgentView:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/AgentRecord'
+        - type: object
+          required: [node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels]
+          properties:
+            node_id: { type: string }
+            node_name: { type: string }
+            notes: { type: string }
+            principal_id: { type: string, description: The agent's own principal (grants may name it). }
+            created_at: { type: string }
+            retired_at: { type: [string, 'null'] }
+            status: { $ref: '#/components/schemas/AgentStatus' }
+            node_state: { $ref: '#/components/schemas/NodeState' }
+    Agent:
+      description: An agent in a list; channels are summaries.
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/AgentView'
+        - properties:
+            channels: { type: array, items: { $ref: '#/components/schemas/ChannelSummary' } }
+      unevaluatedProperties: false
+    AgentDetail:
+      description: One agent; channels are full entries when the caller may contact it, summaries otherwise.
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/AgentView'
+        - properties:
+            channels:
+              type: array
+              items:
+                anyOf:
+                  - $ref: '#/components/schemas/Channel'
+                  - $ref: '#/components/schemas/ChannelSummary'
+      unevaluatedProperties: false
+    AgentEnvelope:
+      type: object
+      additionalProperties: false
+      required: [agent]
+      properties:
+        agent: { $ref: '#/components/schemas/AgentDetail' }
+    AgentFields:
+      description: |
+        Writable agent fields. `space` (id or slug) and `node` (id) may also be sent as `space_id` / `node_id`.
+        Read-only fields of an agent view (`id`, `status`, `channels`, …) are accepted and ignored; any
+        other field is 400.
+      type: object
+      properties:
+        space: { type: string }
+        space_id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 64 }
+        kind: { $ref: '#/components/schemas/AgentKind' }
+        node: { type: string }
+        node_id: { type: string }
+        profile: { type: string, minLength: 1, maxLength: 64 }
+        cwd: { type: string, pattern: '^/' }
+        workspace_label: { type: [string, 'null'], minLength: 1, maxLength: 64 }
+        enabled: { type: boolean, default: true }
+        resume: { type: boolean, default: true }
+        relaunch_on_exit: { type: boolean, default: true }
+        tags: { type: array, items: { type: string, minLength: 1, maxLength: 64 }, default: [] }
+        notes: { type: string, default: '' }
+    AgentCreate:
+      description: POST /v1/agents and PUT /v1/agents/{ref}. PUT resets omitted optional fields to their defaults.
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/AgentFields'
+        - required: [name, kind, profile, cwd]
+        - anyOf: [{ required: [space] }, { required: [space_id] }]
+        - anyOf: [{ required: [node] }, { required: [node_id] }]
+    AgentPatch:
+      description: PATCH /v1/agents/{ref}; only the fields sent change.
+      $ref: '#/components/schemas/AgentFields'
+    AdoptRequest:
+      type: object
+      required: [node, pane_id, space, name, profile]
+      properties:
+        node: { type: string, description: Node id. }
+        pane_id: { type: string, description: The herdr pane the node reported as untracked. }
+        space: { type: string, description: Space id or slug. }
+        name: { type: string, minLength: 1, maxLength: 64 }
+        profile: { type: string, minLength: 1, maxLength: 64 }
+
+    # ---- channels
+    ChannelType:
+      description: 'A channel plug-in id, e.g. `herdr-pane` (observed) or `buzz` (configured).'
+      type: string
+      pattern: '^[a-z][a-z0-9-]{0,31}$'
+    ChannelState:
+      description: 'Configured: `pending`, `attached`, `detached`, `failed`. Observed: `ok`, `gone`.'
+      type: string
+      enum: [pending, attached, detached, failed, ok, gone]
+    ChannelConfig:
+      description: Opaque settings of the channel's plug-in (at most 16384 bytes as JSON); the server never interprets them.
+      type: object
+    ChannelSummary:
+      type: object
+      additionalProperties: false
+      required: [id, type, source, state]
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ChannelType' }
+        source: { type: string, enum: [configured, observed] }
+        state: { $ref: '#/components/schemas/ChannelState' }
+    Channel:
+      description: An address book entry. Observed channels count only from the agent's current node and carry `node`.
+      type: object
+      additionalProperties: false
+      required: [id, type, source, config, display, state, verified_at, changed_at]
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ChannelType' }
+        source: { type: string, enum: [configured, observed] }
+        config: { $ref: '#/components/schemas/ChannelConfig' }
+        display:
+          description: 'What the node''s plug-in reported for people and scripts, e.g. `{text, commands: {prompt: [argv…], remote_prefix: [argv…]}}`; null until reported.'
+          type: [object, 'null']
+        state: { $ref: '#/components/schemas/ChannelState' }
+        reason: { type: string, description: 'Configured channels: why the last attach failed or detached.' }
+        node:
+          description: Observed channels only.
+          type: object
+          additionalProperties: false
+          required: [id, name]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        verified_at: { type: [string, 'null'], description: Last report that confirmed it. }
+        changed_at: { type: [string, 'null'], description: Last state or address change. }
+      if: { properties: { source: { const: observed } } }
+      then: { required: [node] }
+      else: { not: { required: [node] } }
+    ChannelEnvelope:
+      type: object
+      additionalProperties: false
+      required: [channel]
+      properties:
+        channel: { $ref: '#/components/schemas/Channel' }
+    ChannelCreate:
+      type: object
+      additionalProperties: false
+      required: [type, config]
+      properties:
+        type: { $ref: '#/components/schemas/ChannelType' }
+        config: { $ref: '#/components/schemas/ChannelConfig' }
+        ord: { type: integer, default: 0, description: Sort order in the address book. }
+    ChannelUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        type: { $ref: '#/components/schemas/ChannelType' }
+        config: { $ref: '#/components/schemas/ChannelConfig' }
+        ord: { type: integer }
+    Contact:
+      type: object
+      additionalProperties: false
+      required: [agent, status, channels]
+      properties:
+        agent:
+          type: object
+          additionalProperties: false
+          required: [id, name, space]
+          properties:
+            id: { type: string }
+            name: { type: string }
+            space: { type: string, description: Space slug. }
+        status: { $ref: '#/components/schemas/AgentStatus' }
+        channels:
+          description: By `ord`, configured before observed, oldest first. Never empty.
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Channel' }
+
+    # ---- nodes
+    Node:
+      description: A computer. `conflicts` and `untracked` only for its owner and holders of a grant on it.
+      type: object
+      additionalProperties: false
+      required: [id, name, owner_id, ssh_target, versions, plugins, profiles, accepted_spaces, connected, last_seen_at, state, agent_count]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        owner_id: { type: string }
+        ssh_target: { type: [string, 'null'], description: 'e.g. alice@workstation; contact commands for other computers start with ssh.' }
+        versions: { type: object, additionalProperties: { type: string }, description: 'From the node''s hello, e.g. `{node, herdr, plugin}`.' }
+        plugins: { type: array, items: { type: string } }
+        profiles: { type: array, items: { type: string } }
+        accepted_spaces: { type: array, items: { type: string }, description: Space slugs. }
+        connected: { type: boolean }
+        last_seen_at: { type: [string, 'null'] }
+        state: { $ref: '#/components/schemas/NodeState' }
+        agent_count: { type: integer, description: Live agents on it the caller can see. }
+        conflicts:
+          description: Agents running in more than one pane (reported, never resolved).
+          type: array
+          items: { $ref: '#/components/schemas/Conflict' }
+        untracked:
+          description: Agents running in herdr that no rostr agent is bound to (adoptable).
+          type: array
+          items: { $ref: '#/components/schemas/UntrackedPane' }
+    Conflict:
+      type: object
+      additionalProperties: false
+      required: [agent_id, pane_ids]
+      properties:
+        agent_id: { type: string }
+        pane_ids: { type: array, items: { type: string } }
+    InstanceStatus:
+      type: string
+      enum: [idle, working, blocked, done, exited, unknown]
+    UntrackedPane:
+      type: object
+      additionalProperties: false
+      required: [pane_id, kind, herdr_name, cwd, workspace_label, status]
+      properties:
+        pane_id: { type: string }
+        kind: { type: string, description: herdr's agent kind. }
+        herdr_name: { type: [string, 'null'] }
+        cwd: { type: [string, 'null'] }
+        workspace_label: { type: [string, 'null'] }
+        status: { $ref: '#/components/schemas/InstanceStatus' }
+    NodeEnrolment:
+      type: object
+      additionalProperties: false
+      required: [id, token]
+      properties:
+        id: { type: string, description: Node id. }
+        token: { type: string, pattern: '^rostr_[a-z2-7]{52}$', description: Node token for /v1/node; shown once. }
+
+    # ---- events
+    Event:
+      type: object
+      additionalProperties: false
+      required: [seq, at, space_id, node_id, agent_id, actor_id, type, data]
+      properties:
+        seq: { type: integer }
+        at: { type: string }
+        space_id: { type: [string, 'null'] }
+        node_id: { type: [string, 'null'] }
+        agent_id: { type: [string, 'null'] }
+        actor_id: { type: string, description: Principal that caused it (a node for report-driven events). }
+        type:
+          type: string
+          enum: [principal_created, credential_added, credential_revoked, grant_issued, grant_revoked,
+            agent_created, adopted, agent_changed, agent_retired, session_recorded,
+            channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
+            channel_gone, address_changed, status_changed, conflict, untracked_seen,
+            launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
+            node_enrolled, node_connected, node_disconnected, node_stale, node_offline]
+        data: { type: object, description: Type-specific. }
+    EventPage:
+      type: object
+      additionalProperties: false
+      required: [events, next]
+      properties:
+        events: { type: array, items: { $ref: '#/components/schemas/Event' } }
+        next: { type: integer, description: Last seq scanned; pass as `since` for the next page. }
+
+    # ---- ops
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status, issues]
+      properties:
+        status: { type: string, enum: [ok, degraded, critical] }
+        issues: { type: array, items: { $ref: '#/components/schemas/HealthIssue' } }
+    HealthIssue:
+      description: '`agent` and `detail_reason` are omitted when ROSTR_HEALTH_DETAIL=0.'
+      type: object
+      additionalProperties: false
+      required: [reason, node, agent_id]
+      properties:
+        reason: { type: string, enum: [node_offline, missing, node_stale, conflict, launch_refused, channel_not_attached] }
+        node: { type: [string, 'null'], description: Node name. }
+        agent: { type: [string, 'null'], description: Agent name. }
+        agent_id: { type: [string, 'null'] }
+        channel_type: { type: string, description: channel_not_attached only. }
+        state: { $ref: '#/components/schemas/ChannelState' }
+        detail_reason: { type: [string, 'null'], description: channel_not_attached only. }
+
+    # ---- request bodies
+    SpaceCreate:
+      type: object
+      required: [slug, name]
+      properties:
+        slug: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
+        name: { type: string, minLength: 1, maxLength: 64 }
+        join_rules: { $ref: '#/components/schemas/JoinRules' }
+    NodeCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64 }
+        ssh_target: { type: [string, 'null'] }
+    PrincipalCreate:
+      type: object
+      required: [type, name]
+      properties:
+        type: { type: string, enum: [person, service] }
+        name: { type: string, minLength: 1, maxLength: 64 }
+        tailscale_login: { type: [string, 'null'], minLength: 1, description: Links a Tailscale identity (409 if already linked). }
+        scope: { $ref: '#/components/schemas/Scope' }
+    TokenCreate:
+      type: object
+      properties:
+        principal: { type: string, description: Principal id; default the caller. }
+        scope: { $ref: '#/components/schemas/Scope' }
+    GrantCreate:
+      type: object
+      required: [subject_type, subject, role, object_type, object]
+      properties:
+        subject_type: { type: string, enum: [principal, claim] }
+        subject: { $ref: '#/components/schemas/GrantSubject' }
+        role: { $ref: '#/components/schemas/Role' }
+        object_type: { type: string, enum: [space, agent, tag, node] }
+        object: { $ref: '#/components/schemas/GrantObject' }
+        expires_at: { type: [string, 'null'], description: ISO time. }
+
+    # ---- /v1/node WebSocket frames (reference; see GET /v1/node)
+    NodeHello:
+      description: node → server, first frame. Unknown fields are ignored.
+      type: object
+      required: [type]
+      properties:
+        type: { const: hello }
+        versions: { type: object, additionalProperties: { type: string } }
+        plugins: { type: array, items: { type: string }, description: Channel types the node has plug-ins for. }
+        profiles: { type: array, items: { type: string } }
+        accepted_spaces: { type: array, items: { type: string }, description: Space slugs. }
+        ssh_target: { type: [string, 'null'] }
+        last_revision: { type: [integer, 'null'] }
+    NodeReport:
+      description: node → server, after every pass. The server applies only items about the node's own live agents.
+      type: object
+      required: [type]
+      properties:
+        type: { const: report }
+        instances:
+          description: Every pane with an agent, plus bound panes whose agent exited.
+          type: array
+          items:
+            type: object
+            required: [pane_id]
+            properties:
+              pane_id: { type: string }
+              address: { type: object }
+              workspace_label: { type: [string, 'null'] }
+              cwd: { type: [string, 'null'] }
+              kind: { type: [string, 'null'] }
+              herdr_name: { type: [string, 'null'] }
+              status: { $ref: '#/components/schemas/InstanceStatus' }
+              session_id: { type: [string, 'null'] }
+              agent_id: { type: [string, 'null'], description: The agent bound to this pane. }
+        conflicts: { type: array, items: { $ref: '#/components/schemas/Conflict' } }
+        channels:
+          type: array
+          items:
+            oneOf:
+              - type: object
+                required: [agent_id, type, source, config]
+                properties:
+                  agent_id: { type: string }
+                  type: { $ref: '#/components/schemas/ChannelType' }
+                  source: { const: observed }
+                  config: { $ref: '#/components/schemas/ChannelConfig' }
+                  display: { type: object }
+              - type: object
+                required: [channel_id, source, state]
+                properties:
+                  channel_id: { type: string }
+                  source: { const: configured }
+                  state: { type: string, enum: [attached, detached, failed] }
+                  detail:
+                    type: object
+                    properties:
+                      display: { type: object }
+                      reason: { type: string }
+        sessions:
+          type: array
+          items:
+            type: object
+            required: [agent_id, session_id]
+            properties:
+              agent_id: { type: string }
+              session_id: { type: string }
+        channel_changes:
+          description: Channels attached or detached by hand in herdr.
+          type: array
+          items:
+            oneOf:
+              - type: object
+                required: [op, agent_id, type, config]
+                properties:
+                  op: { const: add }
+                  agent_id: { type: string }
+                  type: { $ref: '#/components/schemas/ChannelType' }
+                  config: { $ref: '#/components/schemas/ChannelConfig' }
+              - type: object
+                required: [op, agent_id, channel_id]
+                properties:
+                  op: { const: remove }
+                  agent_id: { type: string }
+                  channel_id: { type: string }
+        results:
+          description: Numbered outcomes; only those above the last recorded seq become events.
+          type: array
+          items:
+            type: object
+            required: [seq, type]
+            properties:
+              seq: { type: integer }
+              agent_id: { type: [string, 'null'] }
+              type: { type: string, enum: [launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited] }
+              detail: { type: object }
+    NodeAck:
+      description: node → server, after applying a desired state.
+      type: object
+      required: [type, revision]
+      properties:
+        type: { const: ack }
+        revision: { type: integer }
+    NodeDesired:
+      description: server → node. The full desired state for the node.
+      type: object
+      additionalProperties: false
+      required: [type, revision, agents, bindings]
+      properties:
+        type: { const: desired }
+        revision: { type: integer, description: Highest agent revision on the node; may drop when an agent moves away. }
+        agents: { type: array, items: { $ref: '#/components/schemas/DesiredAgent' } }
+        bindings:
+          description: Agent id → the pane it is bound to.
+          type: object
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            required: [pane_id]
+            properties:
+              pane_id: { type: string }
+    DesiredAgent:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/AgentRecord'
+        - required: [channels]
+          properties:
+            channels:
+              description: Configured channels.
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [id, type, config, ord]
+                properties:
+                  id: { type: string }
+                  type: { $ref: '#/components/schemas/ChannelType' }
+                  config: { $ref: '#/components/schemas/ChannelConfig' }
+                  ord: { type: integer }
+      unevaluatedProperties: false
+    NodeError:
+      description: server → node, then the server closes with 1008.
+      type: object
+      additionalProperties: false
+      required: [type, error, detail]
+      properties:
+        type: { const: error }
+        error: { type: string, enum: [hello_required, bad_frame, revoked] }
+        detail: { type: string }

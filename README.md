@@ -110,6 +110,9 @@ Agents already running in herdr can be adopted instead: `bin/rostr adopt --node 
 
 ## API
 
+The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served by the server at
+`GET /openapi.yaml`; `server/openapi.test.js` checks the server against it. In short:
+
 | | |
 |---|---|
 | `GET /v1/me`, `GET/POST /v1/spaces` | the caller; spaces |
@@ -120,7 +123,7 @@ Agents already running in herdr can be adopted instead: `bin/rostr adopt --node 
 | `POST /v1/principals`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, tokens, grants |
 | `GET /v1/events`, `GET /v1/stream` | the event log; Server-Sent Events of the same |
 | `GET /v1/node` | the nodes' WebSocket (node tokens only) |
-| `GET /health`, `GET /metrics`, `GET /` | health, Prometheus metrics, status page (no token) |
+| `GET /health`, `GET /metrics`, `GET /`, `GET /openapi.yaml` | health, Prometheus metrics, status page, this contract (no token) |
 
 ## Monitoring
 

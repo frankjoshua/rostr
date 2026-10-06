@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends jq curl procps 
 WORKDIR /rostr
 COPY --from=deps /rostr/node_modules ./node_modules
 COPY package.json ./
+COPY openapi.yaml ./
 COPY shared ./shared
 COPY server ./server
 COPY web ./web

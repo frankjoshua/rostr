@@ -1,0 +1,351 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const YAML = require('yaml');
+const Ajv2020 = require('ajv/dist/2020');
+const WebSocket = require('ws');
+const { openDb } = require('./db');
+const { createModel } = require('./model');
+const { createApp, routes } = require('./app');
+const { attachNodeHub } = require('./ws');
+const { resolvePrincipal } = require('./auth');
+const { STATUS } = require('./model/errors');
+
+// The contract (openapi.yaml) against the server: every route documented, every documented operation
+// served, and every response body valid against the schema the spec declares for its status.
+
+const SPEC_TEXT = fs.readFileSync(path.join(__dirname, '../openapi.yaml'), 'utf8');
+const SPEC = YAML.parse(SPEC_TEXT);
+const SPEC_ID = 'https://rostr.example.net/openapi.yaml';
+const METHODS = ['get', 'put', 'post', 'delete', 'patch'];
+// Served by app.js / ws.js outside the route table.
+const EXTRA = [['GET', '/v1/stream'], ['GET', '/v1/node'], ['GET', '/health'], ['GET', '/metrics'], ['GET', '/'], ['GET', '/openapi.yaml']];
+const opKey = (method, p) => `${method.toUpperCase()} ${p}`;
+
+// Strict, except `required` in allOf/if-then branches that name properties declared beside them.
+const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
+ajv.addVocabulary(['openapi', 'info', 'servers', 'paths', 'components', 'security', 'tags', 'webhooks', 'externalDocs', 'jsonSchemaDialect']);
+ajv.addSchema({ ...SPEC, $id: SPEC_ID });
+
+const seg = (s) => encodeURIComponent(String(s).replace(/~/g, '~0').replace(/\//g, '~1'));
+// Follows an OpenAPI $ref (responses are often refs); returns the node and its pointer.
+function deref(node, pointer) {
+  if (!node.$ref) return { node, pointer };
+  const parts = node.$ref.replace(/^#\//, '').split('/').map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+  return deref(parts.reduce((o, p) => o[p], SPEC), `#/${parts.map(seg).join('/')}`);
+}
+function validate(pointer, value, label) {
+  const v = ajv.getSchema(`${SPEC_ID}${pointer}`);
+  assert.ok(v, `${label}: no schema at ${pointer}`);
+  if (v(value)) return;
+  const errors = v.errors.map((e) => {
+    const extra = e.params.additionalProperty ?? e.params.unevaluatedProperty;
+    return `${e.instancePath || '/'} ${e.message}${extra ? ` (${extra})` : ''} [${e.schemaPath}]`;
+  });
+  assert.fail(`${label}:\n  ${errors.join('\n  ')}\n  body: ${JSON.stringify(value).slice(0, 2000)}`);
+}
+const schemaOf = (name) => `#/components/schemas/${name}`;
+
+test('every route is in openapi.yaml and every operation in it is served', () => {
+  const spec = Object.entries(SPEC.paths).flatMap(([p, item]) => METHODS.filter((m) => item[m]).map((m) => opKey(m, p)));
+  const served = [...routes({}).map((r) => opKey(r.method, r.path.replace(/:(\w+)/g, '{$1}'))), ...EXTRA.map(([m, p]) => opKey(m, p))];
+  assert.deepEqual(spec.filter((k) => !served.includes(k)), [], 'in openapi.yaml, not served');
+  assert.deepEqual(served.filter((k) => !spec.includes(k)), [], 'served, not in openapi.yaml');
+  assert.equal(new Set(served).size, served.length);
+});
+
+test('every component schema compiles', () => {
+  for (const name of Object.keys(SPEC.components.schemas)) assert.ok(ajv.getSchema(`${SPEC_ID}${schemaOf(name)}`), name);
+});
+
+// ---- conformance: a real server, a real node WebSocket, every operation at least once
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, ms = 3000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    if (await fn()) return;
+    if (Date.now() > end) throw new Error('condition not met');
+    await sleep(10);
+  }
+}
+
+test('responses conform to openapi.yaml', async (t) => {
+  const db = openDb(':memory:');
+  const model = createModel(db);
+  const boot = model.init({ owner: 'alice', spaces: [{ slug: 'personal', name: 'Personal' }, { slug: 'work', name: 'Work' }] });
+  const server = createApp({ db, model });
+  const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db) });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const sockets = [];
+  t.after(() => { sockets.forEach((ws) => ws.terminate()); hub.close(); server.closeAllConnections(); server.close(); });
+
+  const succeeded = new Set();
+  const errors = new Set();
+  function conform(method, specPath, status, contentType, body, reqBody) {
+    const label = `${method} ${specPath} → ${status}`;
+    const m = method.toLowerCase();
+    const op = SPEC.paths[specPath]?.[m];
+    assert.ok(op, `${method} ${specPath} is not in openapi.yaml`);
+    assert.ok(op.responses[status], `${label}: status not declared`);
+    const { node: resp, pointer } = deref(op.responses[status], `#/paths/${seg(specPath)}/${m}/responses/${status}`);
+    if (!resp.content) {
+      assert.equal(body, '', `${label}: declared without a body`);
+    } else {
+      const type = Object.keys(resp.content).find((ct) => ct === (contentType || '').split(';')[0].trim());
+      assert.ok(type, `${label}: content-type ${contentType} not declared`);
+      validate(`${pointer}/content/${seg(type)}/schema`, body, label);
+    }
+    if (body && typeof body === 'object' && body.error) {
+      assert.equal(STATUS[body.error] ?? 500, status, `${label}: ${body.error} has another status`);
+      errors.add(`${status} ${body.error}`);
+    }
+    if (status < 300) {
+      succeeded.add(opKey(method, specPath));
+      if (reqBody !== undefined && op.requestBody) validate(`#/paths/${seg(specPath)}/${m}/requestBody/content/application~1json/schema`, reqBody, `${label} request`);
+    }
+  }
+
+  async function call(method, specPath, { params = {}, query = '', body, token = boot.token } = {}) {
+    const url = specPath.replace(/\{(\w+)\}/g, (_, k) => encodeURIComponent(params[k])) + query;
+    const res = await fetch(base + url, {
+      method, body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    });
+    const text = await res.text();
+    const contentType = res.headers.get('content-type');
+    const parsed = (contentType || '').includes('application/json') ? JSON.parse(text) : text;
+    conform(method, specPath, res.status, contentType, parsed, body);
+    return { status: res.status, body: parsed };
+  }
+  const expect = async (status, ...args) => {
+    const r = await call(...args);
+    assert.equal(r.status, status, `${args[0]} ${args[1]}${args[2]?.query || ''}: ${JSON.stringify(r.body)}`);
+    return r.body;
+  };
+
+  // A node over the real WebSocket; every frame either way is checked against its component schema.
+  const frameErrors = [];
+  function connect(token) {
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/node`, { headers: { authorization: `Bearer ${token}` } });
+    sockets.push(ws);
+    const frames = [];
+    const waiters = [];
+    const SCHEMA = { desired: 'NodeDesired', error: 'NodeError' };
+    ws.on('message', (raw) => {
+      const f = JSON.parse(raw.toString());
+      try { validate(schemaOf(SCHEMA[f.type] ?? 'unknown frame'), f, `/v1/node ${f.type} frame`); } catch (e) { frameErrors.push(e.message); }
+      const i = waiters.findIndex((w) => w.type === f.type);
+      if (i >= 0) waiters.splice(i, 1)[0].resolve(f); else frames.push(f);
+    });
+    const next = (type) => {
+      const i = frames.findIndex((f) => f.type === type);
+      if (i >= 0) return Promise.resolve(frames.splice(i, 1)[0]);
+      return new Promise((resolve) => waiters.push({ type, resolve }));
+    };
+    const send = (name, f) => { validate(schemaOf(name), f, `/v1/node ${f.type} frame`); ws.send(JSON.stringify(f)); };
+    const opened = new Promise((resolve, reject) => {
+      ws.once('upgrade', (res) => conform('GET', '/v1/node', res.statusCode, null, ''));
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    return { ws, next, send, opened, frames };
+  }
+
+  // -- no credential
+  const health = await expect(200, 'GET', '/health', { token: null });
+  assert.equal(health.status, 'ok');
+  assert.match(await expect(200, 'GET', '/metrics', { token: null }), /^# TYPE rostr_agent_up gauge$/m);
+  assert.match(await expect(200, 'GET', '/', { token: null }), /<html/i);
+  assert.equal(await expect(200, 'GET', '/openapi.yaml', { token: null }), SPEC_TEXT);
+  await expect(401, 'GET', '/v1/me', { token: null });
+  await expect(401, 'GET', '/v1/agents', { token: 'rostr_nope' });
+
+  // -- access
+  const office = await expect(201, 'POST', '/v1/nodes', { body: { name: 'workstation', ssh_target: 'alice@workstation' } });
+  const laptop = await expect(201, 'POST', '/v1/nodes', { body: { name: 'laptop' } });
+  await expect(403, 'GET', '/v1/me', { token: office.token });
+  await expect(200, 'GET', '/v1/me');
+  await expect(201, 'POST', '/v1/spaces', { body: { slug: 'lab', name: 'Lab', join_rules: { tailscale: { domain: 'example.net' } } } });
+  await expect(400, 'POST', '/v1/spaces', { body: { slug: 'Lab', name: 'Lab' } });
+  await expect(409, 'POST', '/v1/spaces', { body: { slug: 'lab', name: 'Lab' } });
+  assert.deepEqual((await expect(200, 'GET', '/v1/spaces')).spaces.map((s) => s.slug), ['lab', 'personal', 'work']);
+  const bob = await expect(201, 'POST', '/v1/principals', { body: { type: 'person', name: 'bob', tailscale_login: 'bob@example.net' } });
+  await expect(201, 'POST', '/v1/principals', { body: { type: 'service', name: 'ci', scope: 'viewer' } });
+  await expect(409, 'POST', '/v1/principals', { body: { type: 'person', name: 'bob2', tailscale_login: 'bob@example.net' } });
+  await expect(400, 'POST', '/v1/principals', { body: { type: 'robot', name: 'r2' } });
+
+  // -- agents
+  const agentBody = (o = {}) => ({ space: 'work', name: 'reviewer', kind: 'claude', node: office.id, profile: 'claude', cwd: '/home/alice/src/app', ...o });
+  const reviewer = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ tags: ['review'], workspace_label: 'app' }) })).agent;
+  const twin = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'twin', kind: 'omp', profile: 'omp', cwd: '/home/alice/src/twin' }) })).agent;
+  const twin2 = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'twin', space: 'personal', kind: 'omp', profile: 'omp' }) })).agent;
+  const ambiguous = await expect(409, 'GET', '/v1/agents/{ref}', { params: { ref: 'twin' } });
+  assert.equal(ambiguous.error, 'ambiguous');
+  await expect(404, 'GET', '/v1/agents/{ref}', { params: { ref: 'nobody' } });
+  await expect(422, 'POST', '/v1/agents', { body: agentBody({ name: 'x', kind: 'gemini' }) });
+  await expect(400, 'POST', '/v1/agents', { body: agentBody({ name: 'x', cwd: 'relative' }) });
+
+  // -- the node: hello, desired, report (instances, an untracked pane, a conflict, an observed channel), ack
+  const unauthorized = await new Promise((resolve) => {
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/node`, { headers: { authorization: `Bearer ${boot.token}` } });
+    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.on('error', () => {});
+  });
+  conform('GET', '/v1/node', unauthorized, null, '');
+  assert.equal(unauthorized, 401);
+  const node = connect(office.token);
+  await node.opened;
+  node.send('NodeHello', { type: 'hello', versions: { node: '0.2.0', herdr: '0.8.2' }, plugins: ['herdr', 'herdr-pane', 'buzz'], profiles: ['claude', 'omp'],
+    accepted_spaces: ['work', 'personal'], ssh_target: 'alice@workstation', last_revision: 0 });
+  assert.equal((await node.next('desired')).agents.length, 3);
+  const address = (pane) => ({ herdr_session: 'default', socket_path: '/run/herdr.sock', workspace_id: 'w1', pane_id: pane, terminal_id: `t-${pane}` });
+  const paneConfig = { herdr_session: 'default', socket_path: '/run/herdr.sock', pane_id: 'w1:p1', herdr_name: 'reviewer' };
+  const report = (o = {}) => ({
+    type: 'report',
+    instances: [
+      { pane_id: 'w1:p1', address: address('w1:p1'), workspace_label: 'app', cwd: '/home/alice/src/app', kind: 'claude', herdr_name: 'reviewer',
+        status: 'working', session_id: 'S1', agent_id: reviewer.id },
+      { pane_id: 'w1:p2', address: address('w1:p2'), workspace_label: null, cwd: '/home/alice/src/other', kind: 'omp', herdr_name: 'other',
+        status: 'idle', session_id: 'S2', agent_id: null },
+    ],
+    conflicts: [{ agent_id: twin.id, pane_ids: ['w2:p1', 'w2:p2'] }],
+    channels: [{ agent_id: reviewer.id, type: 'herdr-pane', source: 'observed', config: paneConfig,
+      display: { text: 'pane w1:p1 on workstation', commands: { prompt: ['herdr', 'agent', 'prompt', 'reviewer', '<text>'], remote_prefix: ['ssh', 'alice@workstation'] } } }],
+    sessions: [{ agent_id: reviewer.id, session_id: 'S1' }],
+    channel_changes: [],
+    results: [{ seq: 1, agent_id: reviewer.id, type: 'launched', detail: { pane_id: 'w1:p1' } },
+      { seq: 2, agent_id: twin.id, type: 'launch_refused', detail: { reason: 'already in two panes' } }],
+    ...o,
+  });
+  node.send('NodeReport', report());
+  const desired = await node.next('desired');                         // the recorded session is pushed back
+  assert.deepEqual(desired.bindings, { [reviewer.id]: { pane_id: 'w1:p1' } });
+  node.send('NodeAck', { type: 'ack', revision: desired.revision });
+
+  // -- reads with a populated registry
+  const listed = await expect(200, 'GET', '/v1/agents', { query: '?node=workstation&status=working' });
+  assert.deepEqual(listed.agents.map((a) => a.id), [reviewer.id]);
+  await expect(200, 'GET', '/v1/agents', { query: `?space=work&tag=review&name=reviewer&node=${office.id}` });
+  const detail = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: 'reviewer' } })).agent;
+  assert.equal(detail.channels[0].node.name, 'workstation');
+  const nodes = (await expect(200, 'GET', '/v1/nodes')).nodes;
+  assert.deepEqual(nodes.map((n) => n.name), ['laptop', 'workstation']);
+  const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;
+  assert.deepEqual(officeNode.untracked.map((u) => u.pane_id), ['w1:p2']);
+  assert.equal(officeNode.conflicts.length, 1);
+  await expect(404, 'GET', '/v1/nodes/{id}', { params: { id: 'nope' } });
+
+  // -- channels and contact
+  const contactNone = await expect(409, 'GET', '/v1/agents/{ref}/contact', { params: { ref: twin.id } });
+  assert.equal(contactNone.error, 'no_channel');
+  const buzz = (await expect(201, 'POST', '/v1/agents/{ref}/channels', { params: { ref: reviewer.id },
+    body: { type: 'buzz', config: { identity: 'reviewer', relay: 'wss://buzz.example.net' } } })).channel;
+  await expect(400, 'POST', '/v1/agents/{ref}/channels', { params: { ref: reviewer.id }, body: { type: 'Buzz', config: {} } });
+  await expect(200, 'PUT', '/v1/agents/{ref}/channels/{id}', { params: { ref: reviewer.id, id: buzz.id }, body: { ord: 1 } });
+  await expect(404, 'PUT', '/v1/agents/{ref}/channels/{id}', { params: { ref: reviewer.id, id: 'nope' }, body: { ord: 1 } });
+  const buzzState = async (state) => (await call('GET', '/v1/agents/{ref}/contact', { params: { ref: reviewer.id }, query: '?type=buzz' })).body.channels?.[0]?.state === state;
+  node.send('NodeReport', report({ sessions: [], results: [],
+    channels: [...report().channels, { channel_id: buzz.id, source: 'configured', state: 'failed', detail: { reason: 'relay unreachable' } }] }));
+  await waitFor(() => buzzState('failed'));
+  const degraded = await expect(200, 'GET', '/health', { token: null });
+  assert.deepEqual(degraded.issues.map((i) => i.reason).sort(), ['channel_not_attached', 'conflict', 'launch_refused']);
+  node.send('NodeReport', report({ sessions: [], results: [],
+    channels: [...report().channels, { channel_id: buzz.id, source: 'configured', state: 'attached', detail: { display: { text: 'Buzz #reviewer' } } }] }));
+  await waitFor(() => buzzState('attached'));
+  const contact = await expect(200, 'GET', '/v1/agents/{ref}/contact', { params: { ref: 'reviewer' } });
+  assert.deepEqual(contact.channels.map((c) => c.type), ['buzz', 'herdr-pane']);   // by ord: configured 1, observed 100
+  await expect(200, 'GET', '/metrics', { token: null });
+
+  // -- adopt the untracked pane
+  const adopted = (await expect(201, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w1:p2', space: 'work', name: 'other', profile: 'omp' } })).agent;
+  assert.equal(adopted.session_id, 'S2');
+  await expect(409, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w1:p2', space: 'work', name: 'other', profile: 'omp' } });
+  await expect(404, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w9:p9', space: 'work', name: 'ghost', profile: 'omp' } });
+
+  // -- edits
+  await expect(200, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { notes: 'reviews pull requests', tags: ['review', 'ci'] } });
+  await expect(200, 'PUT', '/v1/agents/{ref}', { params: { ref: twin2.id }, body: agentBody({ name: 'twin', space: 'personal', kind: 'omp', profile: 'omp', enabled: false }) });
+  await expect(400, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { colour: 'red' } });
+  await expect(200, 'POST', '/v1/agents/{ref}/retire', { params: { ref: twin2.id } });
+  await expect(409, 'POST', '/v1/agents/{ref}/retire', { params: { ref: twin2.id } });
+  await expect(200, 'GET', '/v1/agents', { query: '?status=retired' });
+
+  // -- grants and a second person
+  const viewerGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'principal', subject: { principal: bob.principal.id }, role: 'viewer',
+    object_type: 'agent', object: { agent: reviewer.id } } })).grant;
+  const asViewer = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id }, token: bob.token.token })).agent;
+  assert.ok(asViewer.channels.every((c) => !('config' in c)), 'a viewer sees channel summaries');
+  await expect(403, 'GET', '/v1/agents/{ref}/contact', { params: { ref: reviewer.id }, token: bob.token.token });
+  await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { notes: 'mine now' }, token: bob.token.token });
+  const claimGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'claim', subject: { provider: 'tailscale', claim: 'domain', value: 'example.net' },
+    role: 'viewer', object_type: 'space', object: { space: 'lab' }, expires_at: '2099-01-01T00:00:00Z' } })).grant;
+  await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'principal', subject: { principal: bob.principal.id }, role: 'member',
+    object_type: 'tag', object: { space: 'work', tag: 'review' } } });
+  await expect(422, 'POST', '/v1/grants', { body: { subject_type: 'claim', subject: { provider: 'tailscale', claim: 'domain', value: 'other.example' },
+    role: 'viewer', object_type: 'space', object: { space: 'lab' } } });
+  assert.equal((await expect(200, 'GET', '/v1/grants', { query: '?object=space:lab' })).grants.length, 2);
+  await expect(200, 'GET', '/v1/grants', { query: `?object=agent:${reviewer.id}` });
+  await expect(400, 'GET', '/v1/grants');
+  await expect(204, 'DELETE', '/v1/grants/{id}', { params: { id: claimGrant.id } });
+  await expect(404, 'DELETE', '/v1/grants/{id}', { params: { id: claimGrant.id } });
+  const asMember = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id }, token: bob.token.token })).agent;
+  assert.ok(asMember.channels.every((c) => 'config' in c), 'a member sees full channels');
+  assert.equal((await expect(200, 'GET', '/v1/me', { token: bob.token.token })).grants.length, 2);
+  await expect(204, 'DELETE', '/v1/grants/{id}', { params: { id: viewerGrant.id } });
+
+  // -- tokens
+  const scoped = await expect(201, 'POST', '/v1/tokens', { body: { scope: 'viewer' } });
+  await expect(201, 'POST', '/v1/tokens', { body: { principal: laptop.id } });
+  await expect(201, 'POST', '/v1/tokens');
+  await expect(403, 'POST', '/v1/tokens', { body: { principal: boot.principal_id }, token: bob.token.token });
+  await expect(403, 'POST', '/v1/tokens', { body: { scope: 'owner' }, token: scoped.token });
+  await expect(204, 'DELETE', '/v1/tokens/{id}', { params: { id: scoped.id } });
+  await expect(404, 'DELETE', '/v1/tokens/{id}', { params: { id: scoped.id } });
+
+  // -- channel removal
+  await expect(204, 'DELETE', '/v1/agents/{ref}/channels/{id}', { params: { ref: reviewer.id, id: buzz.id } });
+  await expect(404, 'DELETE', '/v1/agents/{ref}/channels/{id}', { params: { ref: reviewer.id, id: buzz.id } });
+
+  // -- events: the page and the stream
+  const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });
+  const types = new Set(page.events.map((e) => e.type));
+  for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
+    'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
+    'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created']) assert.ok(types.has(type), type);
+  await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
+  await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
+
+  const ac = new AbortController();
+  const res = await fetch(`${base}/v1/stream?since=0`, { headers: { authorization: `Bearer ${boot.token}` }, signal: ac.signal });
+  conform('GET', '/v1/stream', res.status, res.headers.get('content-type'), '');
+  const reader = res.body.getReader();
+  const last = page.events.at(-1).seq;
+  let text = '';
+  while (!text.includes(`id: ${last}\n`)) text += Buffer.from((await reader.read()).value).toString();
+  ac.abort();
+  const frames = text.split('\n\n').filter((f) => f.startsWith('id: '));
+  assert.ok(frames.length >= page.events.length);
+  for (const f of frames) {
+    const [, id, type, data] = /^id: (\d+)\nevent: (\w+)\ndata: (.*)$/.exec(f);
+    const event = JSON.parse(data);
+    assert.equal(event.seq, Number(id));
+    assert.equal(event.type, type);
+    validate(schemaOf('Event'), event, `GET /v1/stream event ${type}`);
+  }
+
+  // -- a frame error over the socket
+  const early = connect(laptop.token);
+  await early.opened;
+  early.ws.send(JSON.stringify({ type: 'report', instances: [] }));
+  assert.equal((await early.next('error')).error, 'hello_required');
+
+  assert.deepEqual(frameErrors, []);
+  const ops = Object.entries(SPEC.paths).flatMap(([p, item]) => METHODS.filter((m) => item[m]).map((m) => opKey(m, p)));
+  assert.deepEqual(ops.filter((k) => !succeeded.has(k)), [], 'operations without a validated success response');
+  for (const e of ['400 bad_request', '401 unauthorized', '403 forbidden', '404 not_found', '409 conflict', '409 ambiguous', '409 no_channel', '422 invalid']) {
+    assert.ok(errors.has(e), `no ${e} response exercised`);
+  }
+});

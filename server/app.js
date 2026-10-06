@@ -38,7 +38,7 @@ function routes(model) {
   ].map(([method, path, handler, status = 200]) => {
     const keys = [];
     const re = new RegExp(`^${path.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; })}$`);
-    return { method, re, keys, handler, status };
+    return { method, path, re, keys, handler, status };
   });
 }
 
@@ -110,8 +110,8 @@ function createApp({ db, model, opts = {} }) {
     req.on('close', () => { unsubscribe(); clearInterval(keepalive); });
   }
 
-  // The status page (web/index.html): a static page that calls the API with the user's token. Read per
-  // request, so an edited page shows without a restart; not_found when the image ships without it.
+  // Static files read per request, so an edit shows without a restart; not_found when the image ships without them.
+  // The status page (web/index.html) is a static page that calls the API with the user's token.
   function statusPage(res) {
     let html;
     try { html = fs.readFileSync(path.join(__dirname, '../web/index.html')); } catch { fail('not_found', 'no status page in this install'); }
@@ -120,6 +120,14 @@ function createApp({ db, model, opts = {} }) {
       'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
     });
     res.end(html);
+  }
+
+  // The API contract (openapi.yaml at the repo root).
+  function openApi(req, res) {
+    let yaml;
+    try { yaml = fs.readFileSync(path.join(__dirname, '../openapi.yaml')); } catch { fail('not_found', 'no openapi.yaml in this install'); }
+    res.writeHead(200, { ...corsHeaders(req), 'content-type': 'application/yaml', 'cache-control': 'no-cache' });
+    res.end(yaml);
   }
 
   async function handle(req, res) {
@@ -132,6 +140,7 @@ function createApp({ db, model, opts = {} }) {
       return res.end(prometheus(model.metrics()));
     }
     if (req.method === 'GET' && url.pathname === '/') return statusPage(res);
+    if (req.method === 'GET' && url.pathname === '/openapi.yaml') return openApi(req, res);
     if (!url.pathname.startsWith('/v1/')) fail('not_found', 'no such route');
     const caller = resolvePrincipal(req, db, { trustedProxy, clock });
     if (!caller) fail('unauthorized', 'missing or invalid credential');
@@ -156,4 +165,4 @@ function createApp({ db, model, opts = {} }) {
   });
 }
 
-module.exports = { createApp };
+module.exports = { createApp, routes };
