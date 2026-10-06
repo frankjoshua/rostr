@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>rostr status</title>
+<link rel="icon" href="data:,">
+<!-- rostr's status page (served by the server at /). Plain HTML and JS, no build, read-only: it only calls
+     /v1/* and /health with a token pasted by the user, and follows /v1/stream for live updates. -->
+<style>
+:root{
+  --bg:#f3f5f2;--surface:#fbfcfa;--sunk:#eaeee8;--ink:#17201b;--muted:#5b6960;--line:#d9dfd8;
+  --accent:#0d6b66;--accent-ink:#ffffff;
+  --ok:#2a7d45;--ok-bg:#e1f1e5;--work:#2459b8;--work-bg:#e2eafa;--warn:#9a5b00;--warn-bg:#fbeed6;
+  --bad:#b3261e;--bad-bg:#f9e1df;--idle:#5b6960;--idle-bg:#e6eae5;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0f1411;--surface:#161c18;--sunk:#1c241f;--ink:#e2e9e3;--muted:#8e9c93;--line:#27312b;
+  --accent:#4cbfb5;--accent-ink:#0b1210;
+  --ok:#6fd08f;--ok-bg:#183323;--work:#7fa7f0;--work-bg:#1a2742;--warn:#e9b45a;--warn-bg:#382a12;
+  --bad:#f08a80;--bad-bg:#3d1b18;--idle:#9aa79f;--idle-bg:#232c26;color-scheme:dark;
+}}
+:root[data-theme="dark"]{
+  --bg:#0f1411;--surface:#161c18;--sunk:#1c241f;--ink:#e2e9e3;--muted:#8e9c93;--line:#27312b;
+  --accent:#4cbfb5;--accent-ink:#0b1210;
+  --ok:#6fd08f;--ok-bg:#183323;--work:#7fa7f0;--work-bg:#1a2742;--warn:#e9b45a;--warn-bg:#382a12;
+  --bad:#f08a80;--bad-bg:#3d1b18;--idle:#9aa79f;--idle-bg:#232c26;color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 var(--sans);padding-inline:max(16px,env(safe-area-inset-left));padding-block:0 32px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding-block:14px;border-bottom:1px solid var(--line)}
+.brand{font:600 17px/1 var(--mono);letter-spacing:-.01em}
+.brand small{font:12px var(--sans);color:var(--muted);margin-left:8px;letter-spacing:0}
+header .right{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,input{font:inherit;color:inherit}
+button{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:5px 10px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=search],input[type=password]{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 10px;min-width:0}
+.pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:600;white-space:nowrap;background:var(--idle-bg);color:var(--idle)}
+.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.pill.plain::before{display:none}
+.s-idle,.s-ok,.s-online,.s-attached{background:var(--ok-bg);color:var(--ok)}
+.s-working{background:var(--work-bg);color:var(--work)}
+.s-blocked,.s-degraded,.s-stale,.s-pending,.s-detached,.s-reconnecting{background:var(--warn-bg);color:var(--warn)}
+.s-missing,.s-exited,.s-critical,.s-offline,.s-failed,.s-gone,.s-node_offline,.s-unreachable{background:var(--bad-bg);color:var(--bad)}
+.summary{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;padding-block:14px}
+.summary .count{font:600 22px/1 var(--sans);font-variant-numeric:tabular-nums}
+.summary .label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+.summary .group{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+main{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:20px;align-items:start}
+@media (max-width:900px){main{grid-template-columns:minmax(0,1fr)}}
+section h2{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0 0 8px;font-weight:600;display:flex;gap:8px;align-items:center}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:8px}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.toolbar input{flex:1 1 200px}
+.space{margin-bottom:16px}
+.rows{list-style:none;margin:0;padding:0}
+.rows li{display:grid;grid-template-columns:96px minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.4fr);gap:10px;align-items:center;padding:9px 12px;border-top:1px solid var(--line);cursor:pointer}
+.rows li:first-child{border-top:0}
+.rows li:hover{background:var(--sunk)}
+.rows li[aria-selected=true]{background:var(--sunk);box-shadow:inset 3px 0 0 var(--accent)}
+.name{font:600 13px var(--mono);overflow-wrap:anywhere}
+.meta{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.chips{display:flex;gap:4px;flex-wrap:wrap}
+.chip{font:11px var(--mono);border:1px solid var(--line);border-radius:4px;padding:1px 6px;color:var(--muted)}
+.chip.s-ok,.chip.s-attached{border-color:transparent}
+.chip.s-gone,.chip.s-failed,.chip.s-detached,.chip.s-pending{border-color:transparent}
+@media (max-width:560px){.rows li{grid-template-columns:auto minmax(0,1fr);grid-template-areas:"st nm" "st mt" "ch ch"}.rows li>:nth-child(1){grid-area:st;align-self:start}.rows li>:nth-child(2){grid-area:nm}.rows li>:nth-child(3){grid-area:mt}.rows li>:nth-child(4){grid-area:ch}}
+.detail{padding:14px}
+.detail h3{margin:0 0 4px;font:600 16px var(--mono);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 14px;margin:12px 0}
+dt{color:var(--muted);font-size:12px}
+dd{margin:0;font:12.5px var(--mono);overflow-wrap:anywhere}
+.channel{border-top:1px solid var(--line);padding-block:10px;display:grid;gap:6px}
+.channel .head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/1.4 var(--mono);overflow-x:auto;white-space:pre}
+.cmd{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:center}
+.cmd button{font-size:12px;padding:3px 8px}
+.events{list-style:none;margin:0;padding:0;max-height:60vh;overflow-y:auto}
+.events li{display:grid;grid-template-columns:62px minmax(0,1fr);gap:8px;padding:7px 12px;border-top:1px solid var(--line);font-size:12.5px}
+.events li:first-child{border-top:0}
+.events time{color:var(--muted);font:12px var(--mono);font-variant-numeric:tabular-nums}
+.events .what{overflow-wrap:anywhere}
+.events .type{font:600 12px var(--mono)}
+.events li.fresh{animation:fresh 2s ease-out}
+@keyframes fresh{from{background:var(--work-bg)}to{background:transparent}}
+@media (prefers-reduced-motion:reduce){.events li.fresh{animation:none}}
+.empty{color:var(--muted);padding:14px;font-size:13px}
+.nodes{display:flex;flex-wrap:wrap;gap:8px}
+.node{display:flex;gap:8px;align-items:center;font-size:12.5px}
+.node b{font-family:var(--mono)}
+#signin{max-width:520px;margin:40px auto;padding:20px;display:grid;gap:10px}
+#signin p{margin:0;color:var(--muted)}
+#signin form{display:flex;gap:8px;flex-wrap:wrap}
+#signin input{flex:1 1 260px}
+.error{color:var(--bad)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">rostr<small id="origin"></small></div>
+  <div class="right">
+    <span id="health" class="pill">health …</span>
+    <span id="live" class="pill">offline</span>
+    <span id="me" class="meta"></span>
+    <button id="theme" type="button" title="Switch light / dark">Theme</button>
+    <button id="signout" type="button" hidden>Forget token</button>
+  </div>
+</header>
+
+<div id="signin" class="panel" hidden>
+  <h2 style="margin:0;font-size:16px">Sign in with a rostr token</h2>
+  <p>Paste a token (<code>rostr_…</code>, e.g. <code>ROSTR_TOKEN</code> from <code>~/.config/rostr/owner.env</code>). It stays in this browser and is sent only to this server.</p>
+  <form id="signin-form">
+    <input id="token" type="password" autocomplete="off" placeholder="rostr_…" aria-label="rostr token" required>
+    <button class="primary" type="submit">Sign in</button>
+  </form>
+  <p id="signin-error" class="error" hidden></p>
+</div>
+
+<div id="app" hidden>
+  <div class="summary" id="summary"></div>
+  <main>
+    <section aria-labelledby="agents-h">
+      <h2 id="agents-h">Agents</h2>
+      <div class="toolbar"><input id="filter" type="search" placeholder="Filter by name, folder, node…" aria-label="Filter agents"></div>
+      <div id="agents"></div>
+    </section>
+    <div style="display:grid;gap:20px">
+      <section aria-labelledby="detail-h">
+        <h2 id="detail-h">Selected agent</h2>
+        <div id="detail" class="panel"><div class="empty">Pick an agent to see where it runs and how to reach it.</div></div>
+      </section>
+      <section aria-labelledby="events-h">
+        <h2 id="events-h">Live events <span class="meta" style="text-transform:none;letter-spacing:0;font-weight:400">since this page opened</span></h2>
+        <div class="panel"><ul id="events" class="events"><li class="empty" style="display:block">Waiting for the next event…</li></ul></div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const KEY = 'rostr.token';
+const state = { token: null, agents: [], nodes: [], selected: null, lastSeq: null, stream: null };
+
+// Build DOM without innerHTML: every value from the API is text.
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v; else if (k.startsWith('on')) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+const pill = (text, cls = text) => h('span', { class: `pill s-${cls}` }, text);
+const ago = (iso) => {
+  if (!iso) return 'never';
+  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
+};
+const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
+class AuthError extends Error {}
+async function api(path) {
+  const r = await fetch(path, { headers: { authorization: `Bearer ${state.token}` } });
+  if (r.status === 401 || r.status === 403) throw new AuthError(`HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(`${path}: HTTP ${r.status}`), { status: r.status });
+  return r.json();
+}
+
+function showSignin(message) {
+  $('app').hidden = true; $('signout').hidden = true; $('signin').hidden = false;
+  $('signin-error').hidden = !message; $('signin-error').textContent = message || '';
+  $('token').focus();
+}
+$('signin-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  state.token = $('token').value.trim();
+  localStorage.setItem(KEY, state.token);
+  start();
+});
+$('signout').addEventListener('click', () => { localStorage.removeItem(KEY); state.stream?.abort(); location.reload(); });
+$('theme').addEventListener('click', () => {
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const cur = document.documentElement.dataset.theme || (dark ? 'dark' : 'light');
+  document.documentElement.dataset.theme = cur === 'dark' ? 'light' : 'dark';
+});
+
+async function refresh() {
+  const [{ agents }, { nodes }] = await Promise.all([api('/v1/agents'), api('/v1/nodes')]);
+  state.agents = agents.filter((a) => !a.retired_at);
+  state.nodes = nodes;
+  renderSummary(); renderAgents();
+  if (state.selected) renderDetail();
+}
+// The event log pages forward from a seq; an agent's log is short, so read it to the end for its latest events.
+async function agentEvents(id) {
+  let next = 0, events = [];
+  for (let i = 0; i < 20; i++) {
+    const page = await api(`/v1/events?agent=${id}&since=${next}&limit=1000`);
+    events = [...events, ...page.events].slice(-50);
+    if (page.next === next || !page.events.length) break;
+    next = page.next;
+  }
+  return { events };
+}
+async function refreshHealth() {
+  try {
+    const r = await fetch('/health');
+    const hlt = r.ok ? await r.json() : null;
+    const el = $('health');
+    el.className = `pill s-${hlt ? hlt.status : 'unreachable'}`;
+    el.textContent = hlt ? `health ${hlt.status}${hlt.issues.length ? ` · ${hlt.issues.length} issue${hlt.issues.length > 1 ? 's' : ''}` : ''}` : 'health n/a';
+    el.title = hlt ? hlt.issues.map((i) => `${i.reason}${i.agent ? ` ${i.agent}` : ''}${i.node ? ` on ${i.node}` : ''}`).join('\n') : '/health answers only on the LAN and tailnet';
+  } catch { $('health').className = 'pill s-unreachable'; $('health').textContent = 'health n/a'; }
+}
+let refreshTimer = null;
+const refreshSoon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => { refresh().catch(fatal); refreshHealth(); }, 400); };
+
+// /v1/stream is SSE; fetch, not EventSource, so the token can go in a header
+async function follow() {
+  let delay = 1000;
+  for (;;) {
+    const ctl = new AbortController(); state.stream = ctl;
+    try {
+      const since = state.lastSeq ?? '';
+      const r = await fetch(`/v1/stream${since !== '' ? `?since=${since}` : ''}`, { headers: { authorization: `Bearer ${state.token}` }, signal: ctl.signal });
+      if (r.status === 401 || r.status === 403) return showSignin('The server no longer accepts this token.');
+      if (!r.ok || !r.body) throw new Error(`stream HTTP ${r.status}`);
+      setLive('live', 'ok');
+      delay = 1000;
+      const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += value;
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i); buf = buf.slice(i + 2);
+          const data = block.split('\n').filter((l) => l.startsWith('data: ')).map((l) => l.slice(6)).join('\n');
+          if (data) onEvent(JSON.parse(data));
+        }
+      }
+    } catch (e) {
+      if (ctl.signal.aborted) return;
+    }
+    setLive('reconnecting', 'reconnecting');
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(delay * 2, 30000);
+  }
+}
+function setLive(text, cls) { const el = $('live'); el.textContent = text; el.className = `pill s-${cls}`; }
+
+const AGENT_EVENTS = /^(launched|resumed|renamed|relabeled|exited|launch_failed|launch_refused|status_changed|address_changed|conflict|channel_|agent_|adopted|session_recorded|untracked_seen)/;
+function onEvent(e) {
+  state.lastSeq = e.seq;
+  addEvent(e, true);
+  if (AGENT_EVENTS.test(e.type) || e.type.startsWith('node_')) refreshSoon();
+}
+
+function renderSummary() {
+  const by = {};
+  for (const a of state.agents) by[a.status] = (by[a.status] || 0) + 1;
+  const order = ['working', 'idle', 'blocked', 'unknown', 'missing', 'exited', 'node_offline'];
+  const rank = (s) => (order.indexOf(s) + 1) || 99;
+  const statuses = Object.keys(by).sort((a, b) => rank(a) - rank(b));
+  $('summary').replaceChildren(
+    h('div', { class: 'group' }, h('span', { class: 'count' }, String(state.agents.length)), h('span', { class: 'label' }, 'agents')),
+    h('div', { class: 'group' }, statuses.map((s) => pill(`${by[s]} ${s.replace('_', ' ')}`, s))),
+    h('div', { class: 'nodes' }, state.nodes.map((n) => h('span', { class: 'node' },
+      pill(n.state, n.state), h('b', {}, n.name), h('span', { class: 'meta' }, `${n.agent_count} agents · seen ${ago(n.last_seen_at)}`),
+      n.conflicts?.length ? pill(`${n.conflicts.length} conflict`, 'failed') : null))),
+  );
+}
+
+function renderAgents() {
+  const q = $('filter').value.trim().toLowerCase();
+  const shown = state.agents.filter((a) => !q || [a.name, a.cwd, a.node_name, a.space_slug, a.kind].some((v) => String(v).toLowerCase().includes(q)));
+  const spaces = [...new Set(shown.map((a) => a.space_slug))].sort();
+  if (!shown.length) return $('agents').replaceChildren(h('div', { class: 'panel empty' }, q ? `No agent matches “${q}”.` : 'No agents registered yet: rostr agent add …, or adopt a running pane.'));
+  $('agents').replaceChildren(...spaces.map((sp) => {
+    const rows = shown.filter((a) => a.space_slug === sp).sort((a, b) => a.name.localeCompare(b.name));
+    return h('div', { class: 'space' },
+      h('h2', {}, sp, h('span', { class: 'meta', style: 'text-transform:none;letter-spacing:0;font-weight:400' }, `${rows.length}`)),
+      h('ul', { class: 'rows panel' }, rows.map((a) => h('li', {
+        tabindex: '0', role: 'button', 'aria-selected': String(state.selected === a.id),
+        onclick: () => select(a.id), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(a.id); } },
+      },
+      h('div', {}, pill(a.status.replace('_', ' '), a.status)),
+      h('div', {}, h('div', { class: 'name' }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`)),
+      h('div', { class: 'meta' }, a.node_name, h('br'), a.workspace_label ? `label ${a.workspace_label}` : ''),
+      h('div', { class: 'chips' }, (a.channels || []).map((c) => h('span', { class: `chip s-${c.state}`, title: `${c.source} ${c.type}: ${c.state}` }, `${c.type} ${c.state}`)))))));
+  }));
+}
+
+function select(id) {
+  state.selected = id;
+  renderAgents();
+  renderDetail();
+  if (matchMedia('(max-width: 900px)').matches) $('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function renderDetail() {
+  const a = state.agents.find((x) => x.id === state.selected);
+  if (!a) return $('detail').replaceChildren(h('div', { class: 'empty' }, 'That agent is gone (retired?).'));
+  const [contact, ev] = await Promise.all([
+    // 409 no_channel: not running and no configured channel, shown as such below
+    api(`/v1/agents/${a.id}/contact`).catch((e) => (e.status === 409 ? { channels: [] } : { channels: [], error: e.message })),
+    agentEvents(a.id).catch(() => ({ events: [] })),
+  ]);
+  if (state.selected !== a.id) return;
+  $('detail').replaceChildren(h('div', { class: 'detail' },
+    h('h3', {}, a.name, pill(a.status.replace('_', ' '), a.status)),
+    h('div', { class: 'meta' }, `${a.space_slug} · ${a.kind} on ${a.node_name}`),
+    h('dl', {},
+      h('dt', {}, 'id'), h('dd', {}, a.id),
+      h('dt', {}, 'folder'), h('dd', {}, a.cwd),
+      h('dt', {}, 'profile'), h('dd', {}, `${a.profile} (launch command stays on ${a.node_name})`),
+      h('dt', {}, 'workspace'), h('dd', {}, a.workspace_label || '(herdr name)'),
+      h('dt', {}, 'session'), h('dd', {}, a.session_id || (a.resume ? 'none recorded: relaunch continues the newest session in the folder' : 'none (resume off)')),
+      h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'no relaunch on exit'].join(' · ')),
+    ),
+    h('h2', {}, 'How to reach it'),
+    contact.error ? h('div', { class: 'error' }, contact.error) : null,
+    (contact.channels || []).map((c) => channelView(c)),
+    !contact.error && !(contact.channels || []).length ? h('div', { class: 'meta' }, 'No channel: the agent is not running and has no configured channel.') : null,
+    h('h2', { style: 'margin-top:12px' }, 'Recent events'),
+    h('ul', { class: 'events panel' }, ev.events.slice(-12).reverse().map((e) => eventRow(e))),
+  ));
+}
+
+function channelView(c) {
+  const cmds = c.display?.commands || {};
+  const prefix = cmds.remote_prefix ? `${cmds.remote_prefix.join(' ')} ` : '';
+  const shell = (argv) => argv.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(' ');
+  const lines = Object.entries(cmds).filter(([k]) => k !== 'remote_prefix').map(([k, argv]) => [k, prefix + shell(argv)]);
+  return h('div', { class: 'channel' },
+    h('div', { class: 'head' }, h('b', { class: 'name' }, c.type), pill(c.state, c.state), h('span', { class: 'meta' }, `${c.source} · checked ${ago(c.verified_at)}`)),
+    h('div', { class: 'meta' }, c.display?.text || JSON.stringify(c.config)),
+    c.reason ? h('div', { class: 'error' }, c.reason) : null,
+    lines.map(([k, line]) => h('div', { class: 'cmd' }, h('pre', { title: k }, line),
+      h('button', { type: 'button', onclick: (e) => { navigator.clipboard?.writeText(line); e.target.textContent = 'Copied'; setTimeout(() => { e.target.textContent = k; }, 1200); } }, k))),
+  );
+}
+
+function describe(e) {
+  const d = e.data || {};
+  const bits = [];
+  if (d.pane_id) bits.push(d.pane_id);
+  if (d.herdr_name && e.type === 'renamed') bits.push(`→ ${d.herdr_name}`);
+  if (d.label) bits.push(`label ${d.label}`);
+  if (d.type && (e.type.startsWith('channel_') || e.type === 'address_changed')) bits.push(d.new?.identity ? `${d.type} #${d.new.identity}` : d.type);
+  if (d.from || d.to) bits.push(`${d.from ?? '–'} → ${d.to ?? '–'}`);
+  if (e.type === 'status_changed') bits.push(`${d.old ?? '–'} → ${d.new ?? '–'}`);
+  if (e.type === 'address_changed' && d.new?.pane_id) bits.push(`now ${d.new.pane_id}${d.old?.pane_id ? ` (was ${d.old.pane_id})` : ''}`);
+  if (e.type === 'session_recorded') bits.push(d.old ? 'session changed' : 'first session recorded');
+  if (d.continued) bits.push('continued its newest session');
+  if (e.type === 'resumed') bits.push(d.session_changed ? 'new session' : 'same session');
+  if (d.resume_failed) bits.push('nothing to resume, started fresh');
+  if (d.by === 'hand') bits.push('by hand in herdr');
+  if (d.reason) bits.push(String(d.reason));
+  if (d.error) bits.push(String(d.error));
+  return bits.join(' · ');
+}
+function eventRow(e, fresh) {
+  const agent = state.agents.find((a) => a.id === e.agent_id);
+  const node = state.nodes.find((n) => n.id === e.node_id);
+  const who = agent?.name || (e.type.startsWith('node_') ? node?.name : null) || e.data?.agent?.name || '';
+  const cls = /failed|refused|conflict|exited|disconnected/.test(e.type) ? 'bad' : /launched|resumed|attached|connected/.test(e.type) ? 'ok' : '';
+  return h('li', { class: fresh ? 'fresh' : null },
+    h('time', { datetime: e.at, title: e.at }, clock(e.at)),
+    h('div', { class: 'what' }, h('span', { class: 'type', style: cls ? `color:var(--${cls})` : null }, e.type.replace(/_/g, ' ')), ' ',
+      who ? h('b', { class: 'name' }, who) : null, ' ', h('span', { class: 'meta' }, describe(e))));
+}
+function addEvent(e, fresh) {
+  const list = $('events');
+  if (list.firstElementChild?.classList.contains('empty')) list.replaceChildren();
+  list.prepend(eventRow(e, fresh));
+  while (list.children.length > 100) list.lastElementChild.remove();
+}
+
+function fatal(e) {
+  if (e instanceof AuthError) return showSignin('This token was refused. Paste a current one.');
+  console.error(e);
+}
+
+async function start() {
+  try {
+    const me = await api('/v1/me');
+    $('me').textContent = `signed in as ${me.principal.name}`;
+    $('signin').hidden = true; $('app').hidden = false; $('signout').hidden = false;
+    await refresh();
+    refreshHealth();
+    follow();
+    setInterval(() => { refresh().catch(fatal); refreshHealth(); }, 10000); // nodes' "seen … ago" needs fresh last_seen_at
+  } catch (e) { fatal(e); }
+}
+
+$('origin').textContent = location.host;
+$('filter').addEventListener('input', renderAgents);
+const fromHash = new URLSearchParams(location.hash.slice(1)).get('token');
+if (fromHash) { localStorage.setItem(KEY, fromHash); history.replaceState(null, '', location.pathname); }
+state.token = localStorage.getItem(KEY);
+if (state.token) start(); else showSignin();
+</script>
+</body>
+</html>

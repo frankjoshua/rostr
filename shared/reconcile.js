@@ -1,0 +1,80 @@
+'use strict';
+const { KINDS } = require('./kinds');
+
+// Pure. No I/O, no Date.now(); time and backoff come in via opts.
+// Everything is keyed by agent id; `agent.name` is the herdr name the node derived (shared/names.js).
+// Reads as the spec: match by binding, then by session id, then by unique cwd; then act per agent.
+function reconcile(desired, observed, bindings, { now, backoff = {} }) {
+  const m = { byPane: new Map(observed.map((p) => [p.pane_id, p])), claimed: new Set(), matches: {}, conflicts: [], actions: [], bindActions: [] };
+
+  for (const agent of desired) matchByBinding(m, agent, bindings[agent.id]);
+  for (const agent of desired) matchBySession(m, agent, observed);
+  for (const agent of desired) matchByCwd(m, agent, observed, desired);
+  m.actions.push(...m.bindActions);
+
+  const conflicted = new Set(m.conflicts.map((c) => c.id));
+  for (const agent of desired) {
+    if (conflicted.has(agent.id)) continue;
+    m.actions.push(...actionsFor(agent, m.byPane.get(m.matches[agent.id]), backoff[agent.id], now));
+  }
+  const untracked = observed.filter((p) => p.kind && !m.claimed.has(p.pane_id))
+    .map((p) => ({ pane_id: p.pane_id, kind: p.kind, agent_name: p.agent_name, cwd: p.cwd }));
+  return { actions: m.actions, conflicts: m.conflicts, untracked, matches: m.matches };
+}
+
+const claim = (m, agent, pane) => { m.matches[agent.id] = pane.pane_id; m.claimed.add(pane.pane_id); };
+const conflict = (m, agent, panes) => m.conflicts.push({ id: agent.id, pane_ids: panes.map((p) => p.pane_id) });
+const isConflicted = (m, agent) => m.conflicts.some((c) => c.id === agent.id);
+const unclaimed = (m, observed, agent, pred) => observed.filter((p) => !m.claimed.has(p.pane_id) && p.kind === agent.kind && pred(p));
+
+// Rule 1: the remembered pane is still there with the same kind and cwd. Otherwise forget it.
+function matchByBinding(m, agent, binding) {
+  if (!binding) return;
+  const pane = m.byPane.get(binding.pane_id);
+  if (pane && pane.kind === agent.kind && pane.cwd === agent.cwd && !m.claimed.has(pane.pane_id)) claim(m, agent, pane);
+  else m.actions.push({ type: 'unbind', id: agent.id });
+}
+
+// Rule 2: herdr kept the native session id across restart; a unique match is the strongest signal.
+function matchBySession(m, agent, observed) {
+  if (m.matches[agent.id] || !agent.session_id) return;
+  const panes = unclaimed(m, observed, agent, (p) => p.session_id === agent.session_id);
+  if (panes.length === 1) { claim(m, agent, panes[0]); m.bindActions.push({ type: 'bind', id: agent.id, pane_id: panes[0].pane_id }); }
+  else if (panes.length > 1) conflict(m, agent, panes);
+}
+
+// Rule 3: exactly one pane with this kind and cwd, and no other unmatched desired agent wants the same cwd.
+function matchByCwd(m, agent, observed, desired) {
+  if (m.matches[agent.id] || isConflicted(m, agent)) return;
+  const panes = unclaimed(m, observed, agent, (p) => p.cwd === agent.cwd);
+  const rivals = desired.filter((d) => d !== agent && !m.matches[d.id] && d.kind === agent.kind && d.cwd === agent.cwd);
+  if (panes.length === 1 && rivals.length === 0) { claim(m, agent, panes[0]); m.bindActions.push({ type: 'bind', id: agent.id, pane_id: panes[0].pane_id }); }
+  else if (panes.length > 1 || (panes.length === 1 && rivals.length > 0)) conflict(m, agent, panes);
+}
+
+// The spec's action table for one desired agent and its matched pane (or none).
+function actionsFor(agent, pane, backoff, now) {
+  const actions = [];
+  if (pane) {
+    if (pane.agent_name !== agent.name) actions.push({ type: 'rename', id: agent.id, pane_id: pane.pane_id, name: agent.name });
+    if (pane.workspace_label !== agent.workspace_label) actions.push({ type: 'relabel', id: agent.id, workspace_id: pane.workspace_id, label: agent.workspace_label });
+    if (pane.session_id && pane.session_id !== agent.session_id) actions.push({ type: 'record_session', id: agent.id, session_id: pane.session_id });
+    if (pane.agent_status === 'exited' && agent.relaunch_on_exit && agent.enabled) actions.push(launchAction(agent));
+  } else if (agent.enabled && (!backoff || backoff.until <= now)) {
+    actions.push(launchAction(agent));
+  }
+  return actions;
+}
+
+// resume_args: the tail appended to the profile's argv, so the launcher can retry without it when the
+// agent cannot resume (a session it never saved, nothing to continue in a new folder).
+function launchAction(a) {
+  const k = KINDS[a.kind];
+  const resume = !a.resume ? [] : a.session_id ? k.resumeArgs(a.session_id) : k.continueArgs;
+  return {
+    type: 'launch', id: a.id, name: a.name, kind: a.kind, cwd: a.cwd,
+    workspace_label: a.workspace_label, argv: [...a.launch, ...resume], resume_args: resume, env: a.env || {},
+  };
+}
+
+module.exports = { reconcile };

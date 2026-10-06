@@ -1,0 +1,54 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { observe, toObserved } = require('./observe');
+
+// herdr 0.8.2 CLI stdout of `herdr workspace list`, `herdr pane list`, `herdr agent list`.
+const FIXTURE = {
+  'workspace list': { id: 'cli:workspace:list', result: { type: 'workspace_list', workspaces: [
+    { workspace_id: 'w1', number: 1, label: 'cio', focused: true, pane_count: 2, tab_count: 1, active_tab_id: 'w1:t1', agent_status: 'idle' },
+    { workspace_id: 'w2', number: 2, label: 'scratch', focused: false, pane_count: 1, tab_count: 1, active_tab_id: 'w2:t1', agent_status: 'done' },
+  ] } },
+  'pane list': { id: 'cli:pane:list', result: { type: 'pane_list', panes: [
+    { pane_id: 'w1:p1', terminal_id: 't7', workspace_id: 'w1', tab_id: 'w1:t1', focused: false, agent_status: 'done', revision: 3, cwd: '/home/alice/agents/CIO' },
+    { pane_id: 'w1:p2', terminal_id: 't8', workspace_id: 'w1', tab_id: 'w1:t1', focused: true, agent_status: 'working', revision: 9, cwd: '/home/alice/agents/CIO',
+      agent: 'omp', agent_session: { source: 'herdr:omp', agent: 'omp', kind: 'id', value: 'S-omp-1' } },
+    { pane_id: 'w2:p1', terminal_id: 't9', workspace_id: 'w2', tab_id: 'w2:t1', focused: false, agent_status: 'idle', revision: 1, cwd: '/tmp', agent: 'gemini' },
+  ] } },
+  'agent list': { id: 'cli:agent:list', result: { type: 'agent_list', agents: [
+    { name: 'cio', agent: 'omp', terminal_id: 't8', agent_status: 'working', workspace_id: 'w1', tab_id: 'w1:t1', pane_id: 'w1:p2', focused: true,
+      state_change_seq: 4, revision: 9, cwd: '/home/alice/agents/CIO', agent_session: { source: 'herdr:omp', agent: 'omp', kind: 'id', value: 'S-omp-1' } },
+    { agent: 'gemini', terminal_id: 't9', agent_status: 'idle', workspace_id: 'w2', tab_id: 'w2:t1', pane_id: 'w2:p1', focused: false, state_change_seq: 1, revision: 1, cwd: '/tmp' },
+  ] } },
+};
+const cli = (args) => FIXTURE[args.join(' ')].result; // what node/herdr.js cli() returns
+
+test('observe maps herdr lists to the reconcile observed shape', () => {
+  const { observed, workspaces } = observe(cli);
+  assert.deepEqual(workspaces, [{ workspace_id: 'w1', label: 'cio' }, { workspace_id: 'w2', label: 'scratch' }]);
+  assert.deepEqual(observed, [
+    { pane_id: 'w1:p1', workspace_id: 'w1', workspace_label: 'cio', tab_id: 'w1:t1', terminal_id: 't7', cwd: '/home/alice/agents/CIO',
+      kind: null, agent_name: null, agent_status: null, session_id: null },
+    { pane_id: 'w1:p2', workspace_id: 'w1', workspace_label: 'cio', tab_id: 'w1:t1', terminal_id: 't8', cwd: '/home/alice/agents/CIO',
+      kind: 'omp', agent_name: 'cio', agent_status: 'working', session_id: 'S-omp-1' },
+    { pane_id: 'w2:p1', workspace_id: 'w2', workspace_label: 'scratch', tab_id: 'w2:t1', terminal_id: 't9', cwd: '/tmp',
+      kind: 'gemini', agent_name: null, agent_status: 'idle', session_id: null },
+  ]);
+});
+
+test('unknown herdr kinds are kept (they become untracked, never dropped)', () => {
+  const o = toObserved([{ pane_id: 'w1:p1', workspace_id: 'w1', agent: 'cursor', agent_status: 'idle' }], [], []);
+  assert.equal(o[0].kind, 'cursor');
+  assert.equal(o[0].workspace_label, null);
+});
+
+test('a pane missing from agent list keeps its pane-list agent fields', () => {
+  const o = toObserved([{ pane_id: 'w1:p1', workspace_id: 'w1', agent: 'claude', agent_status: 'blocked', agent_session: { value: 'S2' } }], [], []);
+  assert.deepEqual([o[0].kind, o[0].agent_status, o[0].session_id, o[0].agent_name], ['claude', 'blocked', 'S2', null]);
+});
+
+test("a session ref left by another agent in the pane is not this agent's session", () => {
+  // herdr 0.8.2 keeps a claude session ref on a pane after omp replaced claude there
+  const stale = { agent: 'claude', kind: 'id', source: 'herdr:claude', value: 'C1' };
+  const o = toObserved([{ pane_id: 'w1:p1', workspace_id: 'w1', agent: 'omp', agent_session: stale }], [], []);
+  assert.equal(o[0].session_id, null);
+});

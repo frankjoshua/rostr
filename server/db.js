@@ -1,0 +1,145 @@
+'use strict';
+const Database = require('better-sqlite3');
+
+// Spec §4: eight tables plus the event log. JSON columns are TEXT holding JSON.
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS principals (
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL CHECK (type IN ('person','agent','node','service')),
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  disabled_at TEXT
+);
+CREATE TABLE IF NOT EXISTS credentials (
+  id TEXT PRIMARY KEY,
+  principal_id TEXT NOT NULL REFERENCES principals(id),
+  provider TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  claims TEXT,
+  scope TEXT CHECK (scope IS NULL OR scope IN ('viewer','member','operator','owner')),
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT,
+  UNIQUE (provider, subject)
+);
+CREATE INDEX IF NOT EXISTS credentials_principal ON credentials(principal_id);
+CREATE TABLE IF NOT EXISTS spaces (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  join_rules TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grants (
+  id TEXT PRIMARY KEY,
+  subject_type TEXT NOT NULL CHECK (subject_type IN ('principal','claim')),
+  subject TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('viewer','member','operator','owner')),
+  object_type TEXT NOT NULL CHECK (object_type IN ('space','agent','tag','node')),
+  object TEXT NOT NULL,
+  expires_at TEXT,
+  issued_by TEXT NOT NULL REFERENCES principals(id),
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS grants_subject ON grants(subject_type, subject);
+CREATE INDEX IF NOT EXISTS grants_object ON grants(object_type, object);
+CREATE TABLE IF NOT EXISTS nodes (
+  id TEXT PRIMARY KEY REFERENCES principals(id),
+  name TEXT NOT NULL,
+  owner_id TEXT NOT NULL REFERENCES principals(id),
+  ssh_target TEXT,
+  versions TEXT NOT NULL DEFAULT '{}',
+  plugins TEXT NOT NULL DEFAULT '[]',
+  profiles TEXT NOT NULL DEFAULT '[]',
+  accepted_spaces TEXT NOT NULL DEFAULT '[]',
+  conflicts TEXT NOT NULL DEFAULT '[]',
+  connected INTEGER NOT NULL DEFAULT 0,
+  last_seen_at TEXT
+);
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id),
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  node_id TEXT NOT NULL REFERENCES nodes(id),
+  launcher TEXT NOT NULL DEFAULT 'herdr',
+  profile TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  workspace_label TEXT,
+  session_id TEXT,
+  resume INTEGER NOT NULL DEFAULT 1,
+  relaunch_on_exit INTEGER NOT NULL DEFAULT 1,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  tags TEXT NOT NULL DEFAULT '[]',
+  notes TEXT NOT NULL DEFAULT '',
+  revision INTEGER NOT NULL DEFAULT 1,
+  principal_id TEXT NOT NULL REFERENCES principals(id),
+  created_at TEXT NOT NULL,
+  retired_at TEXT
+);
+CREATE INDEX IF NOT EXISTS agents_node ON agents(node_id);
+CREATE INDEX IF NOT EXISTS agents_space ON agents(space_id);
+CREATE INDEX IF NOT EXISTS agents_name ON agents(name);
+CREATE TABLE IF NOT EXISTS instances (
+  node_id TEXT NOT NULL REFERENCES nodes(id),
+  pane_id TEXT NOT NULL,
+  address TEXT NOT NULL,
+  workspace_label TEXT,
+  cwd TEXT,
+  kind TEXT,
+  herdr_name TEXT,
+  status TEXT NOT NULL DEFAULT 'unknown',
+  session_id TEXT,
+  agent_id TEXT REFERENCES agents(id),
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY (node_id, pane_id)
+);
+CREATE INDEX IF NOT EXISTS instances_agent ON instances(agent_id);
+CREATE TABLE IF NOT EXISTS channels (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  type TEXT NOT NULL,
+  config TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('configured','observed')),
+  node_id TEXT REFERENCES nodes(id),
+  state TEXT NOT NULL CHECK ((source = 'configured' AND state IN ('pending','attached','detached','failed'))
+    OR (source = 'observed' AND state IN ('ok','gone'))),
+  detail TEXT NOT NULL DEFAULT '{}',
+  ord INTEGER NOT NULL DEFAULT 0,
+  verified_at TEXT,
+  changed_at TEXT,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS channels_agent ON channels(agent_id);
+CREATE INDEX IF NOT EXISTS channels_node ON channels(node_id, source);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  space_id TEXT,
+  node_id TEXT,
+  agent_id TEXT,
+  actor_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE INDEX IF NOT EXISTS events_agent ON events(agent_id, seq);
+-- The highest result seq recorded per node: a node resends results it could not confirm, so a report's
+-- results are idempotent (spec §8.2).
+CREATE TABLE IF NOT EXISTS report_cursors (
+  node_id TEXT PRIMARY KEY REFERENCES nodes(id),
+  result_seq INTEGER NOT NULL
+);
+`;
+
+function openDb(path = ':memory:') {
+  const db = new Database(path);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.exec(SCHEMA);
+  return db;
+}
+
+module.exports = { openDb };

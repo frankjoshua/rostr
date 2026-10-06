@@ -1,0 +1,173 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { reconcile } = require('./reconcile');
+
+const NOW = 1_000_000;
+// Agent ids are UUIDv7 in production; reconcile only needs them to be distinct strings.
+const agent = (o = {}) => ({
+  id: 'id-cio', name: 'cio', kind: 'claude', cwd: '/a/cio', launch: ['cl'], env: {},
+  workspace_label: 'cio', session_id: null, resume: true,
+  relaunch_on_exit: true, enabled: true, ...o,
+});
+const pane = (o = {}) => ({
+  pane_id: 'w1:p1', workspace_id: 'w1', workspace_label: 'cio', cwd: '/a/cio',
+  kind: 'claude', agent_name: 'cio', agent_status: 'idle', session_id: 'S1', ...o,
+});
+const run = (d, o, b = {}, opts = {}) => reconcile(d, o, b, { now: NOW, backoff: {}, ...opts });
+const types = (r) => r.actions.map((a) => a.type);
+
+test('rule 1: valid binding matches, nothing to do', () => {
+  const r = run([agent({ session_id: 'S1' })], [pane()], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(r.actions, []);
+  assert.deepEqual(r.matches, { 'id-cio': 'w1:p1' });
+});
+
+test('rule 1: valid binding to an unnamed pane → rename only', () => {
+  const r = run([agent({ session_id: 'S1' })], [pane({ pane_id: 'w9:p1', workspace_id: 'w9', agent_name: null, session_id: 'S1' })], { 'id-cio': { pane_id: 'w9:p1' } });
+  assert.deepEqual(types(r), ['rename']);
+});
+
+test('rule 1: binding to a pane whose cwd changed is dropped', () => {
+  const r = run([agent()], [pane({ cwd: '/other', agent_name: 'cio' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(types(r), ['unbind', 'launch']);
+  assert.deepEqual(r.actions[0], { type: 'unbind', id: 'id-cio' });
+});
+
+test('rule 1: binding whose pane is gone is unbound and agent relaunched', () => {
+  const r = run([agent()], [], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(types(r), ['unbind', 'launch']);
+});
+
+test('rule 1: binding is keyed by id, so a changed herdr name keeps the pane and renames it', () => {
+  const r = run([agent({ name: 'chief', session_id: 'S1' })], [pane({ agent_name: 'cio' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(r.matches, { 'id-cio': 'w1:p1' });
+  assert.deepEqual(r.actions, [{ type: 'rename', id: 'id-cio', pane_id: 'w1:p1', name: 'chief' }]);
+});
+
+test('rule 2: session_id match beats cwd, produces bind', () => {
+  const r = run([agent({ session_id: 'S1' })], [
+    pane({ pane_id: 'w1:p1', cwd: '/elsewhere', agent_name: null, session_id: 'S1' }),
+    pane({ pane_id: 'w1:p2', agent_name: null, session_id: 'S2' }),
+  ]);
+  assert.equal(r.matches['id-cio'], 'w1:p1');
+  assert.ok(r.actions.some((a) => a.type === 'bind' && a.id === 'id-cio' && a.pane_id === 'w1:p1'));
+});
+
+test('rule 3: exactly one pane with same kind+cwd and no other claimant', () => {
+  const r = run([agent()], [pane({ agent_name: null, session_id: 'X' })]);
+  assert.equal(r.matches['id-cio'], 'w1:p1');
+  assert.deepEqual(types(r).sort(), ['bind', 'record_session', 'rename']);
+});
+
+test('rule 3: two candidate panes is a conflict, no actions on either', () => {
+  const r = run([agent()], [
+    pane({ pane_id: 'w1:p1', agent_name: null }),
+    pane({ pane_id: 'w1:p2', agent_name: null }),
+  ]);
+  assert.deepEqual(r.conflicts, [{ id: 'id-cio', pane_ids: ['w1:p1', 'w1:p2'] }]);
+  assert.deepEqual(r.actions, []);
+  assert.equal(r.matches['id-cio'], undefined);
+});
+
+test('rule 3: two desired agents claiming the same cwd → both conflicted, no actions', () => {
+  const r = run([agent({ id: 'id-a', name: 'a' }), agent({ id: 'id-b', name: 'b' })], [pane({ agent_name: null })]);
+  assert.deepEqual(r.matches, {});
+  assert.deepEqual(r.conflicts.map((c) => c.id).sort(), ['id-a', 'id-b']);
+  assert.deepEqual(r.actions, []);
+});
+
+test('matched, herdr name differs → rename to the herdr name', () => {
+  const r = run([agent({ session_id: 'S1' })], [pane({ agent_name: 'wrong' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(r.actions, [{ type: 'rename', id: 'id-cio', pane_id: 'w1:p1', name: 'cio' }]);
+});
+
+test('matched, workspace label differs → relabel', () => {
+  const r = run([agent({ session_id: 'S1' })], [pane({ workspace_label: 'old' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(r.actions, [{ type: 'relabel', id: 'id-cio', workspace_id: 'w1', label: 'cio' }]);
+});
+
+test('matched, session_id differs → record_session', () => {
+  const r = run([agent({ session_id: 'OLD' })], [pane({ session_id: 'NEW' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(r.actions, [{ type: 'record_session', id: 'id-cio', session_id: 'NEW' }]);
+});
+
+test('matched, stored session null, pane has one → record_session', () => {
+  const r = run([agent({ session_id: null })], [pane()], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(r.actions, [{ type: 'record_session', id: 'id-cio', session_id: 'S1' }]);
+});
+
+test('rule 2: two panes with same session_id → conflict', () => {
+  const r = run([agent({ session_id: 'S1' })], [
+    pane({ pane_id: 'w1:p1', agent_name: null, session_id: 'S1' }),
+    pane({ pane_id: 'w1:p2', agent_name: null, session_id: 'S1' }),
+  ]);
+  assert.deepEqual(r.conflicts, [{ id: 'id-cio', pane_ids: ['w1:p1', 'w1:p2'] }]);
+  assert.deepEqual(r.actions, []);
+  assert.equal(r.matches['id-cio'], undefined);
+});
+
+test('rule 2 conflict not rescued by rule 3', () => {
+  const r = run([agent({ session_id: 'S1' })], [
+    pane({ pane_id: 'w1:p1', agent_name: null, session_id: 'S1' }),
+    pane({ pane_id: 'w1:p2', agent_name: null, session_id: 'S1' }),
+    pane({ pane_id: 'w1:p3', agent_name: null, session_id: 'X', cwd: '/a/cio' }),
+  ]);
+  assert.deepEqual(r.conflicts, [{ id: 'id-cio', pane_ids: ['w1:p1', 'w1:p2'] }]);
+  assert.equal(r.matches['id-cio'], undefined);
+  assert.ok(r.untracked.some((u) => u.pane_id === 'w1:p3'));
+});
+
+test('matched, status exited, relaunch_on_exit → launch with resume args', () => {
+  const r = run([agent({ session_id: 'S1' })], [pane({ agent_status: 'exited' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  const launch = r.actions.find((a) => a.type === 'launch');
+  assert.equal(launch.id, 'id-cio');
+  assert.deepEqual(launch.argv, ['cl', '--resume', 'S1']);
+  assert.deepEqual(launch.resume_args, ['--resume', 'S1']);
+  assert.equal(launch.workspace_label, 'cio');
+});
+
+test('resume with no recorded session → the kind\'s continue-latest args', () => {
+  // An agent that never reported a session (no herdr integration when it started) still comes back
+  // with its conversation: the most recent session in its folder.
+  for (const [kind, launch, tail] of [['claude', ['cl'], ['--continue']], ['omp', ['omp'], ['--continue']],
+    ['codex', ['co'], ['resume', '--last']], ['pi', ['pi'], ['--continue']]]) {
+    const a = run([agent({ kind, launch })], []).actions[0];
+    assert.deepEqual([a.argv, a.resume_args], [[...launch, ...tail], tail], kind);
+  }
+});
+
+test('matched, status exited, relaunch_on_exit=false → no launch', () => {
+  const r = run([agent({ relaunch_on_exit: false })], [pane({ agent_status: 'exited' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.ok(!types(r).includes('launch'));
+});
+
+test('unmatched, enabled → launch; resume=false → no resume args', () => {
+  const r = run([agent({ session_id: 'S1', resume: false })], []);
+  assert.deepEqual(r.actions, [{
+    type: 'launch', id: 'id-cio', name: 'cio', kind: 'claude', cwd: '/a/cio',
+    workspace_label: 'cio', argv: ['cl'], resume_args: [], env: {},
+  }]);
+});
+
+test('unmatched, enabled, in backoff → no launch', () => {
+  const r = run([agent()], [], {}, { backoff: { 'id-cio': { until: NOW + 1 } } });
+  assert.deepEqual(r.actions, []);
+});
+
+test('disabled: never launch, still rename if matched', () => {
+  assert.deepEqual(run([agent({ enabled: false })], []).actions, []);
+  const r = run([agent({ enabled: false, session_id: 'S1' })], [pane({ agent_name: null })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.deepEqual(types(r), ['rename']);
+});
+
+test('observed agents matched to nothing are untracked; shell panes are not', () => {
+  const r = run([], [pane({ agent_name: 'stray' }), pane({ pane_id: 'w1:p2', kind: null, agent_name: null, agent_status: null })]);
+  assert.deepEqual(r.untracked, [{ pane_id: 'w1:p1', kind: 'claude', agent_name: 'stray', cwd: '/a/cio' }]);
+});
+
+test('a pane bound to one agent is not a rule-3 candidate for another', () => {
+  const r = run([agent({ id: 'id-a', name: 'a' }), agent({ id: 'id-b', name: 'b', cwd: '/a/cio' })],
+    [pane({ agent_name: 'a' })], { 'id-a': { pane_id: 'w1:p1' } });
+  assert.equal(r.matches['id-a'], 'w1:p1');
+  assert.ok(r.actions.some((x) => x.type === 'launch' && x.id === 'id-b' && x.name === 'b'));
+});

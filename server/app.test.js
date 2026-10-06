@@ -1,0 +1,183 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { openDb } = require('./db');
+const { createModel } = require('./model');
+const { createApp } = require('./app');
+
+let server, base, model, boot, office;
+test.before(async () => {
+  const db = openDb(':memory:');
+  model = createModel(db);
+  boot = model.init({ owner: 'alice', spaces: [{ slug: 'personal', name: 'Personal' }, { slug: 'work', name: 'Work' }] });
+  server = createApp({ db, model, opts: { corsOrigins: ['https://front.example'] } });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  office = (await call('POST', '/v1/nodes', { name: 'workstation', ssh_target: 'alice@workstation' })).body;
+});
+test.after(() => { server.closeAllConnections(); server.close(); });
+
+async function call(method, path, body, token = boot.token, headers = {}) {
+  const res = await fetch(base + path, {
+    method, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
+  });
+  const text = await res.text();
+  const json = (res.headers.get('content-type') || '').includes('json');
+  return { status: res.status, headers: res.headers, body: json && text ? JSON.parse(text) : text };
+}
+const agentBody = (o = {}) => ({ space: 'work', name: 'CIO', kind: 'omp', node: office.id, profile: 'omp', cwd: '/a/cio', ...o });
+
+test('/v1 needs a credential: 401 without or with a bad token; node tokens are refused on REST', async () => {
+  assert.equal((await call('GET', '/v1/me', undefined, null)).status, 401);
+  const bad = await call('GET', '/v1/agents', undefined, 'rostr_nope');
+  assert.equal(bad.status, 401);
+  assert.deepEqual(bad.body, { error: 'unauthorized', detail: 'missing or invalid credential' });
+  assert.equal((await call('GET', '/v1/agents', undefined, office.token)).status, 403);
+});
+
+test('/health and /metrics need no credential', async () => {
+  const h = await call('GET', '/health', undefined, null);
+  assert.equal(h.status, 200);
+  assert.ok(['ok', 'degraded', 'critical'].includes(h.body.status));
+  const m = await call('GET', '/metrics', undefined, null);
+  assert.equal(m.status, 200);
+  assert.match(m.body, /# TYPE rostr_node_connected gauge\nrostr_node_connected\{node="workstation"\} 0\n/);
+});
+
+test('GET /v1/me and /v1/spaces', async () => {
+  const me = await call('GET', '/v1/me');
+  assert.equal(me.body.principal.id, boot.principal_id);
+  const spaces = await call('GET', '/v1/spaces');
+  assert.deepEqual(spaces.body.spaces.map((s) => s.slug), ['personal', 'work']);
+});
+
+test('POST /v1/agents creates (201); GET by id and by name; PATCH bumps revision; bad input 400/422', async () => {
+  const created = await call('POST', '/v1/agents', agentBody({ name: 'creator' }));
+  assert.equal(created.status, 201);
+  const a = created.body.agent;
+  assert.equal(a.node_id, office.id);
+  assert.equal(a.status, 'node_offline');
+  assert.equal((await call('GET', `/v1/agents/${a.id}`)).body.agent.name, 'creator');
+  assert.equal((await call('GET', '/v1/agents/creator')).body.agent.id, a.id);
+  const patched = await call('PATCH', '/v1/agents/creator', { notes: 'hi' });
+  assert.equal(patched.body.agent.notes, 'hi');
+  assert.ok(patched.body.agent.revision > a.revision);
+  assert.equal((await call('POST', '/v1/agents', agentBody({ kind: 'gemini' }))).status, 422);
+  assert.equal((await call('POST', '/v1/agents', agentBody({ cwd: 'rel' }))).status, 400);
+  assert.equal((await call('POST', '/v1/agents', '{not json')).status, 400);
+  assert.ok((await call('GET', '/v1/agents')).body.agents.some((x) => x.id === a.id));
+  assert.equal((await call('GET', '/v1/nope')).status, 404);
+});
+
+test('ambiguous name → 409 with candidates; ids still work', async () => {
+  const one = (await call('POST', '/v1/agents', agentBody({ name: 'twin' }))).body.agent;
+  const two = (await call('POST', '/v1/agents', agentBody({ name: 'twin', space: 'personal' }))).body.agent;
+  const r = await call('GET', '/v1/agents/twin');
+  assert.equal(r.status, 409);
+  assert.equal(r.body.error, 'ambiguous');
+  assert.deepEqual(r.body.candidates.map((c) => c.id), [one.id, two.id]);
+  assert.deepEqual(r.body.candidates[0], { id: one.id, name: 'twin', space: 'work', node: 'workstation' });
+  assert.equal((await call('GET', `/v1/agents/${two.id}`)).body.agent.space_slug, 'personal');
+});
+
+test('contact: 404 unknown, 403 without contact, 409 {status} without a channel, 200 with a pending buzz channel', async () => {
+  const a = (await call('POST', '/v1/agents', agentBody({ name: 'reach' }))).body.agent;
+  assert.equal((await call('GET', '/v1/agents/nobody/contact')).status, 404);
+  const none = await call('GET', `/v1/agents/${a.id}/contact`);
+  assert.equal(none.status, 409);
+  assert.deepEqual(none.body, { error: 'no_channel', detail: 'agent has no channel', status: 'node_offline' });
+  const { body: viewer } = await call('POST', '/v1/principals', { type: 'person', name: 'viewer' });
+  await call('POST', '/v1/grants', { subject_type: 'principal', subject: { principal: viewer.principal.id }, role: 'viewer', object_type: 'agent', object: { agent: a.id } });
+  assert.equal((await call('GET', `/v1/agents/${a.id}/contact`, undefined, viewer.token.token)).status, 403);
+  const config = { identity: 'reach', npub: 'npub1abc', relay: 'wss://buzz.example' };
+  const ch = await call('POST', `/v1/agents/${a.id}/channels`, { type: 'buzz', config });
+  assert.equal(ch.status, 201);
+  const ok = await call('GET', `/v1/agents/${a.id}/contact?type=buzz`);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body.agent, { id: a.id, name: 'reach', space: 'work' });
+  assert.deepEqual(ok.body.channels, [{ id: ch.body.channel.id, type: 'buzz', source: 'configured', config, display: null, state: 'pending',
+    verified_at: null, changed_at: ch.body.channel.changed_at }]);
+  assert.equal((await call('GET', `/v1/agents/${a.id}/contact?type=herdr-pane`)).status, 409);
+  assert.equal((await call('DELETE', `/v1/agents/${a.id}/channels/${ch.body.channel.id}`)).status, 204);
+});
+
+test('channels: opaque config stored as-is; 400 for a bad type, a non-object or oversized config; PUT edits; 404 unknown id', async () => {
+  const a = (await call('POST', '/v1/agents', agentBody({ name: 'chan' }))).body.agent;
+  const path = `/v1/agents/${a.id}/channels`;
+  for (const body of [{ type: 'Buzz', config: {} }, { type: 'buzz', config: [] }, { type: 'buzz', config: 'x' }, { type: 'buzz' },
+    { type: 'buzz', config: { x: 'a'.repeat(16377) } }, { type: 'buzz', config: {}, address: {} }]) {
+    const r = await call('POST', path, body);
+    assert.equal(r.status, 400, JSON.stringify(body).slice(0, 60));
+    assert.equal(r.body.error, 'bad_request');
+  }
+  const ch = (await call('POST', path, { type: 'matrix', config: { room: '!x:y', deep: { a: [1] } }, ord: 2 })).body.channel;
+  assert.deepEqual(ch.config, { room: '!x:y', deep: { a: [1] } });
+  const put = await call('PUT', `${path}/${ch.id}`, { config: { room: '!z:y' } });
+  assert.equal(put.status, 200);
+  assert.deepEqual(put.body.channel.config, { room: '!z:y' });
+  assert.equal((await call('PUT', `${path}/no-such`, { ord: 1 })).status, 404);
+  assert.equal((await call('DELETE', `${path}/${ch.id}`)).status, 204);
+  assert.equal((await call('DELETE', `${path}/${ch.id}`)).status, 404);
+  const types = (await call('GET', `/v1/events?agent=${a.id}`)).body.events.map((e) => e.type);
+  assert.deepEqual(types, ['agent_created', 'channel_added', 'channel_changed', 'channel_removed']);
+});
+
+test('retire, tokens, grants, nodes, events round trip', async () => {
+  const a = (await call('POST', '/v1/agents', agentBody({ name: 'short-lived' }))).body.agent;
+  assert.equal((await call('POST', `/v1/agents/${a.id}/retire`)).body.agent.status, 'retired');
+  const tok = await call('POST', '/v1/tokens', { scope: 'viewer' });
+  assert.equal(tok.status, 201);
+  assert.equal((await call('GET', '/v1/me', undefined, tok.body.token)).status, 200);
+  assert.equal((await call('DELETE', `/v1/tokens/${tok.body.id}`)).status, 204);
+  assert.equal((await call('GET', '/v1/me', undefined, tok.body.token)).status, 401);
+  const grants = await call('GET', '/v1/grants?object=space:work');
+  assert.equal(grants.body.grants[0].role, 'owner');
+  const nodes = await call('GET', '/v1/nodes');
+  assert.ok(nodes.body.nodes.some((n) => n.id === office.id && n.state === 'offline'));
+  assert.equal((await call('GET', `/v1/nodes/${office.id}`)).body.node.name, 'workstation');
+  const ev = await call('GET', `/v1/events?agent=${a.id}`);
+  assert.deepEqual(ev.body.events.map((e) => e.type), ['agent_created', 'agent_retired']);
+});
+
+test('CORS: allowed origin echoed, preflight answered without a credential', async () => {
+  const pre = await call('OPTIONS', '/v1/agents', undefined, null, { origin: 'https://front.example', 'access-control-request-method': 'POST' });
+  assert.equal(pre.status, 204);
+  assert.equal(pre.headers.get('access-control-allow-origin'), 'https://front.example');
+  const other = await call('GET', '/v1/me', undefined, boot.token, { origin: 'https://evil.example' });
+  assert.equal(other.headers.get('access-control-allow-origin'), null);
+});
+
+test('SSE /v1/stream delivers agent_created to a caller who can see it, and replays with since=', async () => {
+  const ac = new AbortController();
+  const res = await fetch(`${base}/v1/stream`, { headers: { authorization: `Bearer ${boot.token}` }, signal: ac.signal });
+  assert.equal(res.headers.get('content-type'), 'text/event-stream');
+  const reader = res.body.getReader();
+  const created = (await call('POST', '/v1/agents', agentBody({ name: 'streamed' }))).body.agent;
+  let text = '';
+  while (!text.includes('event: agent_created')) text += Buffer.from((await reader.read()).value).toString();
+  const frame = text.split('\n\n').find((f) => f.includes('event: agent_created'));
+  const data = JSON.parse(/data: (.*)/.exec(frame)[1]);
+  assert.equal(data.agent_id, created.id);
+  assert.equal(data.data.agent.name, 'streamed');
+  ac.abort();
+
+  const replay = new AbortController();
+  const again = await fetch(`${base}/v1/stream?since=${data.seq - 1}`, { headers: { authorization: `Bearer ${boot.token}` }, signal: replay.signal });
+  const r2 = again.body.getReader();
+  let t2 = '';
+  while (!t2.includes(`id: ${data.seq}\n`)) t2 += Buffer.from((await r2.read()).value).toString();
+  replay.abort();
+});
+
+test('SSE hides events the caller may not see', async () => {
+  const { body: stranger } = await call('POST', '/v1/principals', { type: 'person', name: 'stranger' });
+  const ac = new AbortController();
+  const res = await fetch(`${base}/v1/stream?since=0`, { headers: { authorization: `Bearer ${stranger.token.token}` }, signal: ac.signal });
+  const reader = res.body.getReader();
+  await call('POST', '/v1/agents', agentBody({ name: 'secret' }));
+  await call('POST', '/v1/tokens', {}, stranger.token.token);   // an event the stranger caused: visible to them
+  let text = '';
+  while (!text.includes('event: credential_added')) text += Buffer.from((await reader.read()).value).toString();
+  assert.ok(!text.includes('secret'));
+  ac.abort();
+});

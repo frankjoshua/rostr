@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Stand-in for herdr-buzz's bin/bridge with the same CLI and marks: `attach` starts a long-lived process
+# named like herdr-buzz's (`herdr-buzz <identity> <pane> <channel>`), writes its pid to the pane's mark and
+# returns; `detach` kills it and deletes the mark (as the popup's detach and herdr-buzz's pane-closed hook
+# do). The channel comes from the identity file, as in herdr-buzz. Every call goes to calls.log in the marks.
+set -eu
+cmd=$1 pane=$2
+marks=${HERDR_PLUGIN_STATE_DIR:?}; mark="$marks/${pane//:/_}"
+echo "$cmd $pane ${BUZZ_AGENT_NAME:-}" >>"$marks/calls.log"
+case $cmd in
+  attach)
+    channel=$(sed -n "s/^BUZZ_CHANNEL=//p" "$HOME/.config/buzz-acp/agents/$BUZZ_AGENT_NAME.env" 2>/dev/null | tr -d "'\"")
+    setsid bash -c 'while sleep 1; do :; done' herdr-buzz "$BUZZ_AGENT_NAME" "$pane" "${channel:-none}" </dev/null >/dev/null 2>&1 &
+    echo $! >"$mark"; echo "attached to #$BUZZ_AGENT_NAME" ;;
+  detach) if [ -s "$mark" ]; then kill "$(cat "$mark")" 2>/dev/null || true; fi; rm -f "$mark"; echo detached ;;
+esac

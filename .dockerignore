@@ -1,0 +1,8 @@
+# Build context for deploy/Dockerfile and test/harness/Dockerfile: both COPY only what they need.
+.git
+.claude
+node_modules
+docs
+gui
+*.db
+*.db-*

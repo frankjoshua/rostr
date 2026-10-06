@@ -1,0 +1,184 @@
+# rostr
+
+A registry, reconciler and address book for long-running coding agents (Claude Code, Codex, Pi, omp)
+that live in [herdr](https://github.com/herdrdev/herdr) panes on one or more computers.
+
+You tell rostr which agents should exist — in which folder, on which computer, launched how. A small
+client on each computer makes herdr match: it launches what is missing, puts agents back after a
+herdr restart or a crash with their own session, name and label, and never starts a duplicate. rostr
+also keeps the current way to reach every agent (its pane, its Buzz channel, ready-made commands), so
+scripts look addresses up instead of guessing them.
+
+rostr never sends prompts or carries messages, and never starts or stops herdr itself.
+
+```mermaid
+flowchart LR
+  subgraph computer[each computer]
+    H[herdr server] -- "startup hook" --> C[rostr-node]
+    C -- "herdr socket: observe, launch, rename" --> H
+    C -- "channel plug-ins (e.g. Buzz bridge)" --> B[bridges]
+  end
+  C <-- "WebSocket: desired state ⇄ report" --> S[rostr server<br/>REST API · SQLite]
+  S --> U[status page · rostr CLI · your scripts]
+```
+
+## What it does
+
+- **Registry.** Agents, the computers (nodes) that run them, and spaces that group them. Each agent
+  has a kind (`claude`, `codex`, `pi`, `omp`), a folder, a launch profile, an optional workspace label
+  and the last session it reported.
+- **Reconciler.** `rostr-node` runs next to herdr on every computer. On every herdr event and at
+  least every 30 s it compares what should run with what herdr shows, then launches, renames,
+  relabels or relaunches. It resumes the recorded session, or continues the newest session in the
+  folder when none was recorded. Conflicts (one agent in two panes) and untracked agents are reported,
+  never resolved for you.
+- **Address book.** `GET /v1/agents/:ref/contact` returns every channel of an agent with its state
+  and, for herdr panes, runnable commands (`herdr agent prompt …`, prefixed with `ssh` for other
+  computers).
+- **Channels.** A channel type is a plug-in on the client. `herdr-pane` is observed (the agent's
+  current pane). `buzz` is configured: the node runs a [herdr-buzz](https://github.com/frankjoshua/herdr-buzz)
+  bridge on the agent's pane, keeps it attached across restarts and relaunches, and reports its state.
+  The server stores channel settings as opaque JSON and never interprets them.
+- **Hand changes are kept.** The client may change what should be only from a deliberate action it
+  saw in herdr: a Buzz bridge attached by hand on an agent's pane is saved as that agent's channel,
+  one detached by hand is removed. Crashes, restarts and closed panes are never read as decisions.
+- **Access.** Spaces hold agents. Grants give a person, a service or a claim (e.g. a Tailscale
+  domain) a role on a space, a tag, an agent or a node: `viewer` (see), `member` (+ contact),
+  `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or Tailscale identity
+  behind `tailscale serve`.
+- **Status page.** `GET /` serves a read-only page: every agent with its status and channels, the
+  computers, copyable herdr commands and the live event stream. Paste a token to use it.
+
+## Quick start
+
+Requirements: Node.js 22 (or Docker) for the server; herdr ≥ 0.8.2 and Node.js 22 on each computer.
+
+**1. Run the server.**
+
+```bash
+git clone <this repo> rostr && cd rostr
+ROSTR_SPACES="personal:Personal,work:Work" docker compose -f deploy/docker-compose.yml up -d --build
+docker exec rostr node server/index.js init --owner alice     # prints the owner token once
+```
+
+Without Docker: `npm ci`, then `ROSTR_DB=rostr.db node server/index.js init --owner alice` and
+`ROSTR_DB=rostr.db node server/index.js`. Put it behind a TLS proxy with WebSocket support and a read
+timeout above 20 s if nodes connect from other machines.
+
+**2. Enrol a computer.**
+
+```bash
+export ROSTR_URL=https://rostr.example.net ROSTR_TOKEN=<owner token>
+curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"workstation","ssh_target":"alice@workstation"}' $ROSTR_URL/v1/nodes   # → {id, token}
+bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>     # writes ~/.config/rostr/node.toml
+```
+
+Edit `~/.config/rostr/node.toml`: list the spaces this computer runs agents for and its launch
+profiles (see [Configuration](#configuration)). Then turn off herdr's own agent restore, so agents
+start with your profiles rather than a bare `claude --resume`:
+
+```toml
+# ~/.config/herdr/config.toml
+[session]
+resume_agents_on_restore = false
+```
+
+and link the plugin, whose startup hook starts `rostr-node` with every herdr server:
+
+```bash
+herdr plugin link "$PWD/plugin"
+```
+
+**3. Add agents.**
+
+```bash
+bin/rostr agent add --space work --name reviewer --kind claude --node <node id> --profile claude --cwd ~/src/app
+bin/rostr agents
+bin/rostr contact reviewer
+```
+
+Agents already running in herdr can be adopted instead: `bin/rostr adopt --node <id> --pane w3:p1
+--space work --name reviewer --profile claude`, or the herdr action *rostr: adopt this pane*.
+
+## CLI
+
+`bin/rostr` is a thin client of the REST API (`ROSTR_URL`, `ROSTR_TOKEN`): `contact`, `agents`,
+`agent add|edit|retire`, `adopt`, `channel add|rm`, `principal add`, `token create`, `grant add|rm`.
+`bin/rostr --help` lists the options. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden,
+64 usage.
+
+## API
+
+| | |
+|---|---|
+| `GET /v1/me`, `GET/POST /v1/spaces` | the caller; spaces |
+| `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name) |
+| `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
+| `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
+| `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
+| `POST /v1/principals`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, tokens, grants |
+| `GET /v1/events`, `GET /v1/stream` | the event log; Server-Sent Events of the same |
+| `GET /v1/node` | the nodes' WebSocket (node tokens only) |
+| `GET /health`, `GET /metrics`, `GET /` | health, Prometheus metrics, status page (no token) |
+
+## Monitoring
+
+rostr sends no alerts. Point your monitoring at `GET /health`, which answers HTTP 200 with
+`{"status":"ok"|"degraded"|"critical","issues":[{reason, node, agent, …}]}`:
+
+| status | when |
+|---|---|
+| `ok` | nothing below |
+| `degraded` | an enabled agent missing for > 5 min, a conflict, a node disconnected or silent for 90 s (`stale`), a launch refused in the last hour, a configured channel of a running agent not attached for > 5 min |
+| `critical` | a node silent for 10 min (`offline`) with enabled agents |
+
+`GET /metrics` serves `rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds`,
+`rostr_conflicts`, `rostr_untracked` and `rostr_channels` in Prometheus text format. Both endpoints
+are unauthenticated: expose them only where your monitoring needs them.
+
+## Configuration
+
+**Server** (environment): `ROSTR_DB` (SQLite file), `PORT` (8787), `HOST`, `ROSTR_SPACES`
+(`slug:Name,…`, read by `init`), `ROSTR_CORS_ORIGINS`, `ROSTR_TRUSTED_PROXY` (address of a `tailscale
+serve` proxy whose `Tailscale-User-Login` header is trusted), `ROSTR_HEALTH_DETAIL` (`0` hides agent
+names and attach errors in `/health`), `ROSTR_EVENT_RETENTION_DAYS` (90).
+
+**Node** (`~/.config/rostr/node.toml`, written by `rostr-node enroll`; launch profiles and channel
+settings never leave the computer):
+
+```toml
+server = "https://rostr.example.net"
+node_id = "…"
+token_file = "~/.config/rostr/node.token"
+ssh_target = "alice@workstation"     # optional: contact commands for other computers start with ssh
+herdr_session = "default"
+accepted_spaces = ["personal", "work"]
+
+[profiles.claude]
+argv = ["claude"]
+[profiles.claude-work]
+argv = ["claude"]
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+
+[channels.buzz]                      # only for agents with Buzz channels
+bridge = "~/herdr-buzz/bin/bridge"
+```
+
+## Development
+
+```bash
+npm ci && npm test           # unit tests
+test/harness/run             # end-to-end scenarios in throwaway Docker containers
+test/harness/run --shell     # a sandbox with its own herdr, rostr server and node
+```
+
+The harness bind-mounts this computer's `herdr` binary and runs each scenario in its own container
+with fake agents and a fake Buzz bridge; it touches nothing else on the machine.
+`test/harness/trial up|check|down` runs real agents (your `omp` and `claude` logins) in a separate
+herdr session and checks they survive a herdr kill. GitHub Actions runs the unit tests and the
+harness on every push and pull request.
+
+Layout: `shared/` (pure policy: reconcile, access, names, kinds), `server/` (API, WebSocket hub,
+SQLite model), `node/` (the client: loop, herdr adapters, channel plug-ins), `plugin/` (herdr plugin
+manifest), `bin/` (CLI and `rostr-node`), `web/` (status page), `deploy/` (Docker), `test/harness/`.

@@ -1,0 +1,26 @@
+'use strict';
+// Observed channel: the pane the node bound the agent to. Display only; rostr never runs these commands.
+const FIELDS = ['herdr_session', 'socket_path', 'pane_id', 'herdr_name'];
+
+function validate(config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('herdr-pane config must be an object');
+  for (const f of FIELDS) {
+    if (typeof config[f] !== 'string' || config[f] === '') throw new Error(`herdr-pane config needs ${f} (non-empty string)`);
+  }
+}
+
+// ctx.node: {name, ssh_target /* or null */} of this node.
+function display(config, { node }) {
+  const { herdr_session: session, pane_id: pane, herdr_name: name } = config;
+  const base = session !== 'default' ? ['herdr', '--session', session] : ['herdr'];
+  const commands = {
+    prompt: [...base, 'agent', 'prompt', name, '<text>'],
+    read: [...base, 'agent', 'read', name, '--source', 'recent-unwrapped'],
+    status: [...base, 'agent', 'get', name],
+    attach: [...base, 'terminal', 'session', 'control', name],
+  };
+  if (node.ssh_target) commands.remote_prefix = ['ssh', node.ssh_target];
+  return { text: `pane ${pane} on ${node.name}`, commands };
+}
+
+module.exports = { id: 'herdr-pane', version: 1, source: 'observed', validate, display };

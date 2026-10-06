@@ -1,0 +1,66 @@
+#!/usr/bin/env node
+'use strict';
+// Test double for a coding agent in the rostr harness, installed as `omp` and `claude` (symlinks).
+// herdr detects it by name; it reports its native session ref over the herdr socket with the same
+// requests herdr's official integrations send (omp: a session file path, claude: an id); and it keeps
+// the behaviour rostr depends on: resuming a session it never saved exits at once (Claude Code prints
+// "No conversation found"), and `--continue` picks the newest session saved in its folder. Every start
+// is logged with its argv, so a scenario can check which command line launched it.
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const kind = path.basename(process.argv[1]);
+const args = process.argv.slice(2);
+const pane = process.env.HERDR_PANE_ID;
+const home = path.join(process.env.HOME, '.fake-agent');
+const sessions = path.join(home, kind);
+fs.mkdirSync(sessions, { recursive: true });
+fs.appendFileSync(path.join(home, 'launches.log'), `${pane} ${kind} ${args.join(' ')}\n`);
+
+const at = args.indexOf('--resume');
+const resume = kind === 'omp'
+  ? args.find((a) => a.startsWith('--resume='))?.slice('--resume='.length)
+  : at >= 0 ? args[at + 1] : undefined;
+const fileOf = (ref) => (path.isAbsolute(ref) ? ref : path.join(sessions, ref));
+if (resume && !fs.existsSync(fileOf(resume))) {
+  console.error(`No conversation found with session ID: ${resume}`);
+  process.exit(1);
+}
+// --continue: the most recent session saved in this folder. With none, claude exits ("No conversation
+// found to continue"); omp starts a new one.
+const latestHere = () => fs.readdirSync(sessions).map((f) => path.join(sessions, f))
+  .filter((f) => fs.readFileSync(f, 'utf8').split('\n')[0] === process.cwd())
+  .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+let file = resume ? fileOf(resume) : args.includes('--continue') ? latestHere() : undefined;
+if (!file && args.includes('--continue') && kind === 'claude') {
+  console.error('No conversation found to continue');
+  process.exit(1);
+}
+file ??= path.join(sessions, crypto.randomUUID());
+fs.writeFileSync(file, `${process.cwd()}\n${pane}\n`); // folder, then the pane it last ran in
+const ref = kind === 'omp' ? { agent_session_path: file } : { agent_session_id: path.basename(file) };
+
+process.title = kind; // herdr identifies the agent by process name
+const source = `herdr:${kind}`;
+let seq = Date.now() * 1000;
+const send = (method, params) => new Promise((resolve) => {
+  const s = net.createConnection(process.env.HERDR_SOCKET_PATH);
+  s.on('connect', () => s.write(`${JSON.stringify({ id: `${source}:${seq}`, method, params })}\n`));
+  s.on('data', () => { s.destroy(); resolve(); });
+  s.on('error', resolve);
+  s.on('end', resolve);
+});
+// FAKE_AGENT_SILENT=1: an agent without its herdr integration, which never reports a session.
+if (!process.env.FAKE_AGENT_SILENT) {
+  (async () => {
+    await send('pane.report_agent_session', { pane_id: pane, source, agent: kind, seq: ++seq, session_start_source: resume ? 'resume' : 'startup', ...ref });
+    await send('pane.report_agent', { pane_id: pane, source, agent: kind, state: 'idle', seq: ++seq, ...ref });
+  })();
+}
+console.log(`${kind} (fake): session ${Object.values(ref)[0]}`);
+
+process.on('SIGTERM', () => process.exit(0));
+process.on('SIGHUP', () => process.exit(0));
+setInterval(() => {}, 1 << 30);

@@ -1,0 +1,303 @@
+'use strict';
+const { isKind } = require('../../shared/kinds');
+const { uuidv7, UUID_RE } = require('../ids');
+const { fail } = require('./errors');
+const { requireName } = require('./access');
+
+// Spec §4: the server checks a channel's type id and that config is a small JSON object, nothing more.
+const CHANNEL_TYPE_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const MAX_CONFIG_BYTES = 16384;
+const isConfig = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && Buffer.byteLength(JSON.stringify(v)) <= MAX_CONFIG_BYTES;
+
+const ONLINE_MS = 90_000;
+const STALE_MS = 600_000;
+const parse = (s) => (s == null ? null : JSON.parse(s));
+
+// online: connected and a frame < 90 s ago · stale: otherwise, < 10 min · offline.
+function nodeState(node, nowMs) {
+  if (!node || !node.last_seen_at) return 'offline';
+  const age = nowMs - Date.parse(node.last_seen_at);
+  if (node.connected && age < ONLINE_MS) return 'online';
+  return age < STALE_MS ? 'stale' : 'offline';
+}
+
+function agentStatus(row, state, instance) {
+  if (row.retired_at) return 'retired';
+  if (state === 'offline') return 'node_offline';
+  if (instance) return instance.status;
+  return row.enabled ? 'missing' : 'disabled';
+}
+
+// Fields the API accepts on create/PUT/PATCH; keys a client may echo back from GET are ignored.
+const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
+const DEFAULTS = { workspace_label: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', notes: '' };
+const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
+  'created_at', 'retired_at', 'status', 'node_state', 'channels']);
+const ALIASES = { space_id: 'space', node_id: 'node' };
+
+function agentsModel(ctx) {
+  const { db, now, clock, m } = ctx;
+  const callerId = (caller) => caller.principal.id;
+  const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id) || null;
+  const visible = (caller, row) => m.canDo(caller, 'see', m.agentTarget(row));
+  const nextRevision = () => db.prepare('SELECT COALESCE(MAX(revision), 0) + 1 r FROM agents').get().r;
+  const boundInstance = (row) => db.prepare('SELECT * FROM instances WHERE agent_id = ? AND node_id = ? ORDER BY observed_at DESC LIMIT 1')
+    .get(row.id, row.node_id) || null;
+
+  // The row a node receives in `desired.agents[]`.
+  function desiredRow(row) {
+    return {
+      id: row.id, space_id: row.space_id, space_slug: db.prepare('SELECT slug FROM spaces WHERE id = ?').get(row.space_id).slug,
+      name: row.name, kind: row.kind, launcher: row.launcher, profile: row.profile, cwd: row.cwd,
+      workspace_label: row.workspace_label, session_id: row.session_id, resume: !!row.resume,
+      relaunch_on_exit: !!row.relaunch_on_exit, enabled: !!row.enabled, tags: parse(row.tags), revision: row.revision,
+    };
+  }
+
+  // Configured channels as a node receives them in desired.agents[i].channels.
+  const desiredChannels = (agentId) => db.prepare("SELECT id, type, config, ord FROM channels WHERE agent_id = ? AND source = 'configured' ORDER BY ord, id")
+    .all(agentId).map((c) => ({ ...c, config: parse(c.config) }));
+
+  // Address-book entries for one agent, ordered: ord, configured before observed, oldest first.
+  // Observed channels count only from the agent's current node. Every state is listed:
+  // the caller decides what a `gone` pane or a `failed` attachment means to it.
+  function channelEntries(row) {
+    const rows = db.prepare(`SELECT * FROM channels WHERE agent_id = ? AND (source = 'configured' OR node_id = ?)
+      ORDER BY ord, CASE source WHEN 'configured' THEN 0 ELSE 1 END, created_at, id`).all(row.id, row.node_id);
+    return rows.map((c) => {
+      const detail = parse(c.detail);
+      const entry = { id: c.id, type: c.type, source: c.source, config: parse(c.config), display: detail.display ?? null, state: c.state };
+      if (typeof detail.reason === 'string') entry.reason = detail.reason;
+      if (c.source === 'observed') { const node = m.nodeRow(c.node_id); entry.node = { id: node.id, name: node.name }; }
+      return Object.assign(entry, { verified_at: c.verified_at, changed_at: c.changed_at });
+    });
+  }
+
+  function view(caller, row, { detail = false } = {}) {
+    const node = m.nodeRow(row.node_id);
+    const state = nodeState(node, clock());
+    const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
+      ? channelEntries(row)
+      : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
+    return {
+      ...desiredRow(row), node_id: row.node_id, node_name: node.name, notes: row.notes, principal_id: row.principal_id,
+      created_at: row.created_at, retired_at: row.retired_at,
+      status: agentStatus(row, state, boundInstance(row)), node_state: state, channels,
+    };
+  }
+
+  function listAgents(caller, q = {}) {
+    const rows = db.prepare('SELECT * FROM agents ORDER BY name, id').all().filter((row) =>
+      (q.status === 'retired' ? !!row.retired_at : !row.retired_at)
+      && (!q.space || row.space_id === m.spaceRow(q.space)?.id)
+      && (!q.node || row.node_id === q.node || m.nodeRow(row.node_id).name === q.node)
+      && (!q.tag || parse(row.tags).includes(q.tag))
+      && (!q.name || row.name === q.name)
+      && visible(caller, row));
+    const agents = rows.map((row) => view(caller, row));
+    return { agents: q.status ? agents.filter((a) => a.status === q.status) : agents };
+  }
+
+  // An id, or a name exactly one visible live agent has. Invisible agents are reported as unknown.
+  function resolveRef(caller, ref) {
+    if (UUID_RE.test(ref)) {
+      const row = agentRow(ref);
+      if (row && visible(caller, row)) return row;
+      return fail('not_found', `unknown agent ${ref}`);
+    }
+    const rows = db.prepare('SELECT * FROM agents WHERE name = ? AND retired_at IS NULL ORDER BY id').all(ref).filter((r) => visible(caller, r));
+    if (rows.length === 1) return rows[0];
+    if (!rows.length) return fail('not_found', `unknown agent ${ref}`);
+    return fail('ambiguous', `${rows.length} agents are named ${ref}; use an id`, {
+      candidates: rows.map((r) => ({ id: r.id, name: r.name, space: m.spaceRow(r.space_id).slug, node: m.nodeRow(r.node_id).name })),
+    });
+  }
+
+  const getAgent = (caller, ref) => ({ agent: view(caller, resolveRef(caller, ref), { detail: true }) });
+
+  function normalize(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) fail('bad_request', 'body must be an object');
+    const out = {};
+    for (const [rawKey, v] of Object.entries(body)) {
+      const key = ALIASES[rawKey] || rawKey;
+      if (READ_ONLY.has(key)) continue;
+      switch (key) {
+        case 'space': { const s = m.spaceRow(v); if (!s) fail('not_found', `unknown space ${v}`); out.space_id = s.id; break; }
+        case 'node': { if (!m.nodeRow(v)) fail('not_found', `unknown node ${v}`); out.node_id = v; break; }
+        case 'name': out.name = requireName(v); break;
+        case 'kind': if (!isKind(v)) fail('invalid', `unknown kind ${v}`); out.kind = v; break;
+        case 'profile':
+          if (typeof v !== 'string' || !v || v.length > 64) fail('bad_request', 'profile must be 1..64 characters');
+          out.profile = v; break;
+        case 'cwd': if (typeof v !== 'string' || !v.startsWith('/')) fail('bad_request', 'cwd must be an absolute path'); out.cwd = v; break;
+        case 'workspace_label':
+          if (v !== null && (typeof v !== 'string' || !v || v.length > 64)) fail('bad_request', 'workspace_label must be null or 1..64 characters');
+          out.workspace_label = v; break;
+        case 'enabled': case 'resume': case 'relaunch_on_exit':
+          if (typeof v !== 'boolean') fail('bad_request', `${key} must be true or false`);
+          out[key] = v ? 1 : 0; break;
+        case 'tags':
+          if (!Array.isArray(v) || !v.every((t) => typeof t === 'string' && t && t.length <= 64)) fail('bad_request', 'tags must be an array of strings');
+          out.tags = JSON.stringify([...new Set(v)]); break;
+        case 'notes': if (typeof v !== 'string') fail('bad_request', 'notes must be a string'); out.notes = v; break;
+        default: fail('bad_request', `unknown field ${rawKey}`);
+      }
+    }
+    return out;
+  }
+
+  function requireAll(body) {
+    const missing = REQUIRED.filter((k) => body[k] == null && body[`${k}_id`] == null);
+    if (missing.length) fail('bad_request', `missing ${missing.join(', ')}`);
+  }
+
+  // Spec §5: operator on the space, and node owner or operator on the node.
+  function requirePlacement(caller, spaceId, nodeId) {
+    if (!m.canDo(caller, 'manage', { space: spaceId })) fail('forbidden', 'operator on the space required');
+    if (!m.isNodeOwner(caller, nodeId) && !m.canDo(caller, 'manage', { node: nodeId })) fail('forbidden', 'node owner or operator on the node required');
+  }
+
+  function insertAgent(caller, cols, eventType, eventData = {}) {
+    const p = m.insertPrincipal('agent', cols.name, callerId(caller));
+    const row = { ...DEFAULTS, session_id: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
+    db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, launcher, profile, cwd, workspace_label, session_id, resume,
+      relaunch_on_exit, enabled, tags, notes, revision, principal_id, created_at) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
+      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @notes, @revision, @principal_id, @created_at)`).run(row);
+    const stored = agentRow(row.id);
+    m.append({ type: eventType, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { ...eventData, agent: desiredRow(stored) } });
+    return stored;
+  }
+
+  function createAgent(caller, body) {
+    requireAll(body || {});
+    const cols = normalize(body);
+    requirePlacement(caller, cols.space_id, cols.node_id);
+    const row = m.tx(() => insertAgent(caller, cols, 'agent_created'));
+    return { agent: view(caller, row, { detail: true }) };
+  }
+
+  // PATCH merges into the stored row; PUT (replace) resets every optional field to its default.
+  function updateAgent(caller, ref, body, { replace = false } = {}) {
+    const row = resolveRef(caller, ref);
+    if (!m.canDo(caller, 'manage', m.agentTarget(row))) fail('forbidden', 'operator on the agent required');
+    if (row.retired_at) fail('conflict', 'agent is retired');
+    if (replace) requireAll(body || {});
+    const cols = { ...(replace ? DEFAULTS : {}), ...normalize(body) };
+    const next = { ...row, ...cols };
+    if (next.space_id !== row.space_id && !m.canDo(caller, 'manage', { space: next.space_id })) fail('forbidden', 'operator on the new space required');
+    if (next.node_id !== row.node_id) requirePlacement(caller, next.space_id, next.node_id);
+    const changes = {};
+    for (const k of Object.keys(cols)) {
+      if (next[k] !== row[k]) changes[k] = k === 'tags' ? { old: parse(row[k]), new: parse(next[k]) } : { old: row[k], new: next[k] };
+    }
+    if (!Object.keys(changes).length) return { agent: view(caller, row, { detail: true }) };
+    const updated = m.tx(() => {
+      const sets = Object.keys(changes).map((k) => `${k} = @${k}`).join(', ');
+      db.prepare(`UPDATE agents SET ${sets}, revision = @revision WHERE id = @id`).run({ ...next, revision: nextRevision() });
+      m.append({ type: 'agent_changed', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: row.id, data: { changes } });
+      return agentRow(row.id);
+    });
+    return { agent: view(caller, updated, { detail: true }) };
+  }
+
+  function retireAgent(caller, ref) {
+    const row = resolveRef(caller, ref);
+    if (!m.canDo(caller, 'manage', m.agentTarget(row))) fail('forbidden', 'operator on the agent required');
+    if (row.retired_at) fail('conflict', 'agent is already retired');
+    const retired = m.tx(() => {
+      db.prepare('UPDATE agents SET retired_at = ?, revision = ? WHERE id = ?').run(now(), nextRevision(), row.id);
+      m.append({ type: 'agent_retired', actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: {} });
+      return agentRow(row.id);
+    });
+    return { agent: view(caller, retired, { detail: true }) };
+  }
+
+  // Build a record from an untracked instance the node reported, and bind that instance to it.
+  function adoptAgent(caller, body = {}) {
+    for (const k of ['node', 'pane_id', 'space', 'name', 'profile']) if (body[k] == null) fail('bad_request', `missing ${k}`);
+    if (!m.nodeRow(body.node)) fail('not_found', `unknown node ${body.node}`);
+    const inst = db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(body.node, body.pane_id);
+    if (!inst || !inst.kind) fail('not_found', `no observed agent in pane ${body.pane_id}`);
+    if (inst.agent_id) fail('conflict', `pane ${body.pane_id} is already bound to ${inst.agent_id}`);
+    if (!inst.cwd || !inst.cwd.startsWith('/')) fail('invalid', 'observed pane has no absolute cwd');
+    const cols = normalize({ space: body.space, node: body.node, name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd,
+      workspace_label: inst.workspace_label || null });
+    requirePlacement(caller, cols.space_id, cols.node_id);
+    const row = m.tx(() => {
+      const agent = insertAgent(caller, { ...cols, session_id: inst.session_id }, 'adopted', { pane_id: inst.pane_id });
+      db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND pane_id = ?').run(agent.id, inst.node_id, inst.pane_id);
+      return agent;
+    });
+    return { agent: view(caller, row, { detail: true }) };
+  }
+
+  // Body of POST (all of type and config required) or PUT (each optional) on a configured channel.
+  function channelBody(body, { partial }) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) fail('bad_request', 'body must be an object');
+    for (const k of Object.keys(body)) if (!['type', 'config', 'ord'].includes(k)) fail('bad_request', `unknown field ${k}`);
+    if (!(partial && body.type === undefined) && !CHANNEL_TYPE_RE.test(body.type ?? '')) fail('bad_request', 'type must match ^[a-z][a-z0-9-]{0,31}$');
+    if (!(partial && body.config === undefined) && !isConfig(body.config)) fail('bad_request', `config must be a JSON object of at most ${MAX_CONFIG_BYTES} bytes`);
+    if (body.ord !== undefined && !Number.isInteger(body.ord)) fail('bad_request', 'ord must be an integer');
+    return body;
+  }
+
+  function manageable(caller, ref) {
+    const row = resolveRef(caller, ref);
+    if (!m.canDo(caller, 'manage', m.agentTarget(row))) fail('forbidden', 'operator on the agent required');
+    return row;
+  }
+
+  const entryFor = (row, channelId) => channelEntries(row).find((c) => c.id === channelId);
+  // Channel events carry the agent's node so the hub pushes it a new desired state.
+  const channelEvent = (caller, row, type, data) => m.append({ type, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data });
+
+  function addChannel(caller, ref, body) {
+    const row = manageable(caller, ref);
+    const { type, config, ord = 0 } = channelBody(body, { partial: false });
+    const id = uuidv7();
+    m.tx(() => {
+      db.prepare(`INSERT INTO channels (id, agent_id, type, config, source, state, ord, changed_at, created_by, created_at)
+        VALUES (?,?,?,?,'configured','pending',?,?,?,?)`).run(id, row.id, type, JSON.stringify(config), ord, now(), callerId(caller), now());
+      channelEvent(caller, row, 'channel_added', { channel_id: id, type, config, ord });
+    });
+    return { channel: entryFor(row, id) };
+  }
+
+  function configuredChannel(row, id) {
+    const c = db.prepare("SELECT * FROM channels WHERE id = ? AND agent_id = ? AND source = 'configured'").get(id, row.id);
+    if (!c) fail('not_found', `unknown configured channel ${id}`);
+    return c;
+  }
+
+  // State, detail and changed_at belong to node reports (spec §4); an edit changes type, config and ord only.
+  function updateChannel(caller, ref, id, body) {
+    const row = manageable(caller, ref);
+    const c = configuredChannel(row, id);
+    const patch = channelBody(body, { partial: true });
+    const old = { type: c.type, config: parse(c.config), ord: c.ord };
+    const next = { type: patch.type ?? old.type, config: patch.config ?? old.config, ord: patch.ord ?? old.ord };
+    if (JSON.stringify(next) !== JSON.stringify(old)) {
+      m.tx(() => {
+        db.prepare('UPDATE channels SET type = ?, config = ?, ord = ? WHERE id = ?').run(next.type, JSON.stringify(next.config), next.ord, id);
+        channelEvent(caller, row, 'channel_changed', { channel_id: id, old, new: next });
+      });
+    }
+    return { channel: entryFor(row, id) };
+  }
+
+  function removeChannel(caller, ref, id) {
+    const row = manageable(caller, ref);
+    const c = configuredChannel(row, id);
+    m.tx(() => {
+      db.prepare('DELETE FROM channels WHERE id = ?').run(id);
+      channelEvent(caller, row, 'channel_removed', { channel_id: id, type: c.type, config: parse(c.config) });
+    });
+  }
+
+  return {
+    agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, boundInstance, resolveRef, listAgents, getAgent,
+    createAgent, updateAgent, retireAgent, adoptAgent, addChannel, updateChannel, removeChannel,
+  };
+}
+
+module.exports = { agentsModel, nodeState, agentStatus, CHANNEL_TYPE_RE, isConfig };

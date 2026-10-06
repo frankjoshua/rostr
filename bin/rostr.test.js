@@ -1,0 +1,220 @@
+'use strict';
+const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+
+const CLI = path.join(__dirname, 'rostr');
+const CIO = '0192f1c4-7a10-7c3e-9b1d-5e8f0aa3f9c2';
+const CONTACT = {
+  agent: { id: CIO, name: 'CIO', space: 'work' },
+  status: 'working',
+  channels: [{
+    id: '0192f1c4-5555-7000-8000-000000000001',
+    type: 'herdr-pane', source: 'observed', node: { id: '0192f1c4-0000-7000-8000-000000000001', name: 'workstation' },
+    config: { herdr_session: 'default', socket_path: '/home/alice/.config/herdr/herdr.sock', pane_id: 'w25:p4', herdr_name: 'cio' },
+    display: {
+      text: 'pane w25:p4 on workstation',
+      commands: {
+        prompt: ['herdr', 'agent', 'prompt', 'cio', '<text>'],
+        status: ['herdr', 'agent', 'get', 'cio'],
+        remote_prefix: ['ssh', 'alice@workstation'],
+      },
+    },
+    state: 'ok', verified_at: '2026-10-06T14:02:11Z', changed_at: '2026-10-06T09:40:02Z',
+  }, {
+    id: '0192f1c4-5555-7000-8000-000000000002',
+    type: 'buzz', source: 'configured',
+    config: { identity: 'CIO', npub: 'npub1cio', relay: 'wss://relay.example.net', channel: 'f896c12d' },
+    display: { text: 'Buzz #CIO (npub1cio) on wss://relay.example.net' },
+    state: 'attached', verified_at: '2026-10-06T14:02:11Z', changed_at: '2026-10-06T09:40:05Z',
+  }],
+};
+
+let base;
+let routes;
+let requests;
+const server = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (c) => { raw += c; });
+  req.on('end', () => {
+    requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+    const [status, payload] = routes[`${req.method} ${req.url}`] || [404, { error: 'not_found', detail: 'no such route' }];
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(payload === undefined ? '' : JSON.stringify(payload));
+  });
+});
+
+before(() => new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
+  base = `http://127.0.0.1:${server.address().port}`;
+  resolve();
+})));
+after(() => server.close());
+beforeEach(() => { routes = {}; requests = []; });
+
+// execFile, not execFileSync: the stub server runs in this process's event loop.
+function run(args, env = {}) {
+  return new Promise((resolve) => {
+    execFile(process.execPath, [CLI, ...args],
+      { env: { ...process.env, ROSTR_URL: base, ROSTR_TOKEN: 'rostr_test', ...env } },
+      (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr }));
+  });
+}
+
+test('contact --json prints the contact and sends the token', async () => {
+  routes[`GET /v1/agents/${CIO}/contact?type=herdr-pane`] = [200, CONTACT];
+  const r = await run(['contact', CIO, '--type', 'herdr-pane', '--json']);
+  assert.equal(r.code, 0);
+  assert.deepEqual(JSON.parse(r.stdout), CONTACT);
+  assert.equal(requests[0].auth, 'Bearer rostr_test');
+});
+
+test('contact without --json prints type, state and text per channel, and runnable commands', async () => {
+  routes['GET /v1/agents/cio/contact'] = [200, CONTACT];
+  const r = await run(['contact', 'cio']);
+  assert.equal(r.code, 0);
+  assert.match(r.stdout, /^CIO \(0192f1c4-.*\) in work: working$/m);
+  assert.match(r.stdout, /^ {2}herdr-pane ok pane w25:p4 on workstation$/m);
+  assert.match(r.stdout, /^ {4}prompt: ssh alice@workstation herdr agent prompt cio '<text>'$/m);
+  assert.match(r.stdout, /^ {2}buzz attached Buzz #CIO \(npub1cio\) on wss:\/\/relay\.example\.net$/m);
+});
+
+test('contact without --json shows a channel with no display yet, and why one failed', async () => {
+  routes['GET /v1/agents/ops/contact'] = [200, {
+    agent: { id: CIO, name: 'ops', space: 'work' },
+    status: 'missing',
+    channels: [
+      { id: '0192f1c4-5555-7000-8000-000000000003', type: 'buzz', source: 'configured', config: { identity: 'ops' },
+        display: null, state: 'pending', verified_at: null, changed_at: '2026-10-06T14:00:00Z' },
+      { id: '0192f1c4-5555-7000-8000-000000000004', type: 'slack', source: 'configured', config: { channel: '#ops' },
+        display: null, state: 'failed', reason: 'no plug-in "slack" on this node',
+        verified_at: '2026-10-06T14:00:30Z', changed_at: '2026-10-06T14:00:30Z' },
+    ],
+  }];
+  const r = await run(['contact', 'ops']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `ops (${CIO}) in work: missing\n  buzz pending -\n  slack failed - (no plug-in "slack" on this node)\n`);
+});
+
+test('contact 404 exits 1 with the error on stderr', async () => {
+  const r = await run(['contact', 'nobody', '--json']);
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /HTTP 404 .*not_found/);
+});
+
+test('contact 409 ambiguous exits 1 and shows the candidates', async () => {
+  routes['GET /v1/agents/cio/contact'] = [409, {
+    error: 'ambiguous', detail: 'cio matches 2 agents',
+    candidates: [{ id: CIO, name: 'cio', space: 'work', node: 'workstation' },
+      { id: '0192f1c4-7a10-7c3e-9b1d-000000b0b0b0', name: 'cio', space: 'personal', node: 'workstation' }],
+  }];
+  const r = await run(['contact', 'cio', '--json']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /HTTP 409/);
+  assert.match(r.stderr, /0192f1c4-7a10-7c3e-9b1d-000000b0b0b0/);
+});
+
+test('contact 409 with no usable channel exits 1', async () => {
+  routes['GET /v1/agents/cio/contact?type=herdr-pane'] = [409, { error: 'no_channel', detail: 'cio has no usable herdr-pane channel', status: 'missing' }];
+  const r = await run(['contact', 'cio', '--type', 'herdr-pane', '--json']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /missing/);
+});
+
+test('contact 403 exits 2', async () => {
+  routes['GET /v1/agents/cio/contact'] = [403, { error: 'forbidden', detail: 'needs contact' }];
+  const r = await run(['contact', 'cio']);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /HTTP 403/);
+});
+
+test('agent add posts the agent and prints its id', async () => {
+  routes['POST /v1/agents'] = [201, { agent: { id: CIO, name: 'CIO', revision: 1 } }];
+  const r = await run(['agent', 'add', '--space', 'work', '--name', 'CIO', '--kind', 'omp',
+    '--node', '0192f1c4-0000-7000-8000-000000000001', '--profile', 'omp',
+    '--cwd', '/home/alice/agents/CIO', '--label', 'CIO', '--tag', 'exec', '--tag', 'ops']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `created ${CIO} CIO\n`);
+  assert.deepEqual(requests[0].body, {
+    space: 'work', name: 'CIO', kind: 'omp', node: '0192f1c4-0000-7000-8000-000000000001', profile: 'omp',
+    cwd: '/home/alice/agents/CIO', workspace_label: 'CIO', tags: ['exec', 'ops'],
+    enabled: true, resume: true, relaunch_on_exit: true,
+  });
+});
+
+test('agent add without a required flag is a usage error and sends nothing', async () => {
+  const r = await run(['agent', 'add', '--space', 'work', '--name', 'CIO']);
+  assert.equal(r.code, 64);
+  assert.match(r.stderr, /missing --kind, --node, --profile, --cwd/);
+  assert.equal(requests.length, 0);
+});
+
+test('grant add sends a principal grant on a space (slug resolved by the server)', async () => {
+  routes['POST /v1/grants'] = [201, { grant: { id: '0192f1c4-2222-7000-8000-000000000001' } }];
+  const r = await run(['grant', 'add', '--principal', CIO, '--role', 'member', '--space', 'personal']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, '0192f1c4-2222-7000-8000-000000000001\n');
+  assert.deepEqual(requests[0].body, {
+    role: 'member', subject_type: 'principal', subject: { principal: CIO },
+    object_type: 'space', object: { space: 'personal' },
+  });
+});
+
+test('unreachable server exits 1', async () => {
+  const closed = http.createServer();
+  await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+  const { port } = closed.address();
+  await new Promise((resolve) => closed.close(resolve));
+  const r = await run(['agents'], { ROSTR_URL: `http://127.0.0.1:${port}` });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /ECONNREFUSED/);
+});
+
+test('principal add prints the new id and its first token', async () => {
+  routes['POST /v1/principals'] = [201, {
+    principal: { id: '0192f1c4-3333-7000-8000-000000000001', type: 'service', name: 'waker' },
+    token: { id: '0192f1c4-4444-7000-8000-000000000001', token: 'rostr_abc', scope: 'member' },
+  }];
+  const r = await run(['principal', 'add', '--type', 'service', '--name', 'waker', '--scope', 'member']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, '0192f1c4-3333-7000-8000-000000000001 rostr_abc\n');
+  assert.deepEqual(requests[0].body, { type: 'service', name: 'waker', scope: 'member' });
+});
+
+const CHAN = '0192f1c4-5555-7000-8000-000000000009';
+
+test('channel add posts the type, the config object and ord, and prints the id', async () => {
+  routes['POST /v1/agents/ops/channels'] = [201, { channel: { id: CHAN, type: 'buzz', state: 'pending' } }];
+  const r = await run(['channel', 'add', 'ops', '--type', 'buzz',
+    '--config', '{"identity":"ops","relay":"wss://relay.example.net"}', '--ord', '2']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `added channel ${CHAN}\n`);
+  assert.deepEqual(requests[0].body, {
+    type: 'buzz', config: { identity: 'ops', relay: 'wss://relay.example.net' }, ord: 2,
+  });
+});
+
+test('channel add with a config that is not a JSON object, or a bad ord, is a usage error and sends nothing', async () => {
+  for (const config of ['identity=ops', '[1,2]', 'null', '"ops"', '42']) {
+    const r = await run(['channel', 'add', 'ops', '--type', 'buzz', '--config', config]);
+    assert.equal(r.code, 64, config);
+    assert.match(r.stderr, /--config must be a JSON object/);
+  }
+  const noConfig = await run(['channel', 'add', 'ops', '--type', 'buzz']);
+  assert.equal(noConfig.code, 64);
+  assert.match(noConfig.stderr, /missing --config/);
+  const badOrd = await run(['channel', 'add', 'ops', '--type', 'buzz', '--config', '{}', '--ord', 'first']);
+  assert.equal(badOrd.code, 64);
+  assert.match(badOrd.stderr, /--ord must be an integer/);
+  assert.equal(requests.length, 0);
+});
+
+test('channel rm deletes the channel', async () => {
+  routes[`DELETE /v1/agents/ops/channels/${CHAN}`] = [204, undefined];
+  const r = await run(['channel', 'rm', 'ops', CHAN]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `removed channel ${CHAN}\n`);
+  assert.equal(requests[0].method, 'DELETE');
+});

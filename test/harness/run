@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# rostr test harness. Each scenario runs in its own throwaway container (test/harness/Dockerfile): its own
+# herdr server, rostr server and rostr-node, fake agents and a fake Buzz bridge. Nothing it does can reach
+# this computer's herdr sessions, agents, Buzz bridges, systemd units or the live rostr server.
+#
+#   test/harness/run                  every scenario in test/harness/scenarios/
+#   test/harness/run restart …        the named scenarios
+#   test/harness/run --shell          a shell in a fresh harness: `setup; herdr_start` brings up the
+#                                     computer (see test/harness/lib.sh), `herdr`, `rostr`, `api` work
+#
+# herdr is the host's binary (static), bind-mounted, so scenarios run the version this computer runs.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+HERDR=$(readlink -f "$(command -v "${HERDR_BIN:-herdr}")")
+docker build -q -f "$ROOT/test/harness/Dockerfile" -t rostr-harness "$ROOT" >/dev/null
+RUN=(docker run --rm --init -v "$HERDR:/usr/local/bin/herdr:ro")
+
+if [ "${1:-}" = --shell ]; then
+  exec "${RUN[@]}" -it rostr-harness bash --rcfile /rostr/test/harness/shellrc
+fi
+
+if [ $# -eq 0 ]; then set -- $(cd "$ROOT/test/harness/scenarios" && ls *.sh | sed 's/\.sh$//'); fi
+failed=()
+for s in "$@"; do
+  echo "### $s"
+  if "${RUN[@]}" rostr-harness bash "/rostr/test/harness/scenarios/$s.sh"; then :; else failed+=("$s"); fi
+done
+if [ ${#failed[@]} -gt 0 ]; then echo "### FAILED: ${failed[*]}"; exit 1; fi
+echo "### all passed: $*"

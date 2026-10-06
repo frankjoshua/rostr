@@ -1,0 +1,59 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { openDb } = require('./db');
+
+test('foreign keys are enforced', () => {
+  const db = openDb(':memory:');
+  assert.equal(db.pragma('foreign_keys', { simple: true }), 1);
+  assert.throws(() => db.prepare("INSERT INTO credentials (id, principal_id, provider, subject, created_at) VALUES ('c', 'nobody', 'token', 'x', 'now')").run(),
+    /FOREIGN KEY/);
+});
+
+test('credentials are unique per (provider, subject); space slugs are unique', () => {
+  const db = openDb(':memory:');
+  db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('p', 'person', 'alice', 'now')").run();
+  const cred = db.prepare("INSERT INTO credentials (id, principal_id, provider, subject, created_at) VALUES (?, 'p', 'token', 'h', 'now')");
+  cred.run('c1');
+  assert.throws(() => cred.run('c2'), /UNIQUE/);
+  const space = db.prepare("INSERT INTO spaces (id, name, slug, created_at) VALUES (?, 'P', 'personal', 'now')");
+  space.run('s1');
+  assert.throws(() => space.run('s2'), /UNIQUE/);
+});
+
+test('events get increasing seq; WAL on a file database; reopening keeps data', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-db-')), 'r.db');
+  let db = openDb(file);
+  assert.equal(db.pragma('journal_mode', { simple: true }), 'wal');
+  const ins = db.prepare("INSERT INTO events (at, actor_id, type) VALUES ('now', 'p', 'x')");
+  const a = ins.run().lastInsertRowid;
+  const b = ins.run().lastInsertRowid;
+  assert.ok(b > a);
+  db.close();
+  db = openDb(file);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM events').get().n, 2);
+  db.close();
+});
+
+test('channels: state must fit the source; detail defaults to {}', () => {
+  const db = openDb(':memory:');
+  db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('p', 'person', 'alice', 'now')").run();
+  db.prepare("INSERT INTO spaces (id, name, slug, created_at) VALUES ('s', 'S', 's', 'now')").run();
+  db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('n', 'node', 'office', 'now')").run();
+  db.prepare("INSERT INTO nodes (id, name, owner_id) VALUES ('n', 'office', 'p')").run();
+  db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('a', 'agent', 'cio', 'now')").run();
+  db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, profile, cwd, principal_id, created_at)
+    VALUES ('a', 's', 'cio', 'omp', 'n', 'omp', '/a', 'a', 'now')`).run();
+  const ins = db.prepare("INSERT INTO channels (id, agent_id, type, config, source, state, created_by, created_at) VALUES (?, 'a', 'buzz', '{}', ?, ?, 'p', 'now')");
+  for (const [i, state] of ['pending', 'attached', 'detached', 'failed'].entries()) ins.run(`c${i}`, 'configured', state);
+  ins.run('o1', 'observed', 'ok');
+  ins.run('o2', 'observed', 'gone');
+  assert.throws(() => ins.run('x1', 'configured', 'ok'), /CHECK/);
+  assert.throws(() => ins.run('x2', 'observed', 'attached'), /CHECK/);
+  assert.throws(() => ins.run('x3', 'observed', 'stale'), /CHECK/);
+  assert.equal(db.prepare("SELECT detail FROM channels WHERE id = 'c0'").get().detail, '{}');
+  const cols = db.prepare("SELECT name FROM pragma_table_info('channels')").all().map((c) => c.name);
+  assert.ok(cols.includes('config') && !cols.includes('address') && !cols.includes('checked_at'));
+});

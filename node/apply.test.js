@@ -1,0 +1,240 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { applyActions, shellLine, isFreeShell } = require('./apply');
+const { HerdrError } = require('./herdr');
+
+const ID = '0192f1c4-5a6b-7c8d-9e0f-00000000a3f9'; // last 6 hex characters: 00a3f9
+const SHELL = { process_info: { pane_id: 'x', shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [{ pid: 100, name: 'bash' }] } };
+const BUSY = { process_info: { pane_id: 'x', shell_pid: 100, foreground_process_group_id: 200, foreground_processes: [{ pid: 200, name: 'vim' }] } };
+
+// A scripted herdr: script(args) returns the CLI result or throws; every call is recorded as one string.
+function fakeHerdr(script) {
+  const calls = [];
+  const cli = (args) => { calls.push(args.join(' ')); return script(args) ?? {}; };
+  return { cli, calls };
+}
+const base = { observed: [], workspaces: [], desired: [], bindings: {}, backoff: {}, clock: () => 0, sleep: async () => {} };
+const launchCio = { type: 'launch', id: ID, name: 'cio', kind: 'claude', cwd: '/a', workspace_label: 'cio', argv: ['cl'], resume_args: [], env: {} };
+
+test('shellLine: env K=V then argv, single-quoted', () => {
+  assert.equal(shellLine(['cl', '--resume', "a'b"], { CLAUDE_CONFIG_DIR: '/home/j/.claude-x' }),
+    "env 'CLAUDE_CONFIG_DIR=/home/j/.claude-x' 'cl' '--resume' 'a'\\''b'");
+  assert.equal(shellLine(['cl'], {}), "'cl'");
+});
+
+test('isFreeShell: the shell alone owns the foreground', () => {
+  assert.equal(isFreeShell(SHELL.process_info), true);
+  assert.equal(isFreeShell(BUSY.process_info), false);
+  assert.equal(isFreeShell({ pane_id: 'x' }), false);
+});
+
+test('bind, unbind, record_session, rename, relabel', async () => {
+  const { cli, calls } = fakeHerdr(() => ({}));
+  const r = await applyActions([
+    { type: 'unbind', id: 'old' },
+    { type: 'bind', id: ID, pane_id: 'w1:p1' },
+    { type: 'rename', id: ID, pane_id: 'w1:p1', name: 'cio' },
+    { type: 'relabel', id: ID, workspace_id: 'w1', label: 'cio' },
+    { type: 'record_session', id: ID, session_id: 'S1' },
+  ], { ...base, cli, bindings: { old: { pane_id: 'w9:p9' } } });
+  assert.deepEqual(calls, ['agent rename w1:p1 cio', 'workspace rename w1 cio']);
+  assert.deepEqual(r.bindings, { [ID]: { pane_id: 'w1:p1' } });
+  assert.deepEqual(r.sessions, [{ agent_id: ID, session_id: 'S1' }]);
+  assert.deepEqual(r.results, [
+    { agent_id: ID, type: 'renamed', detail: { pane_id: 'w1:p1', herdr_name: 'cio' } },
+    { agent_id: ID, type: 'relabeled', detail: { workspace_id: 'w1', label: 'cio' } },
+  ]);
+});
+
+test('rename: agent_name_taken → id-suffixed name, reported', async () => {
+  const { cli, calls } = fakeHerdr((args) => {
+    if (args[0] === 'agent' && args[1] === 'rename' && args[3] === 'cio') throw new HerdrError('herdr agent rename: agent_name_taken …', 'agent_name_taken');
+  });
+  const r = await applyActions([{ type: 'rename', id: ID, pane_id: 'w1:p1', name: 'cio' }], { ...base, cli });
+  assert.deepEqual(calls, ['agent rename w1:p1 cio', 'agent rename w1:p1 cio-00a3f9']);
+  assert.deepEqual(r.results[0].detail, { pane_id: 'w1:p1', herdr_name: 'cio-00a3f9', wanted: 'cio', reason: 'agent_name_taken' });
+});
+
+test('rename: other herdr errors are logged, not reported, and do not stop later actions', async () => {
+  const logs = [];
+  const { cli, calls } = fakeHerdr((args) => { if (args[1] === 'rename' && args[0] === 'agent') throw new HerdrError('x', 'agent_not_found'); });
+  const r = await applyActions([
+    { type: 'rename', id: ID, pane_id: 'w1:p1', name: 'cio' },
+    { type: 'relabel', id: ID, workspace_id: 'w1', label: 'cio' },
+  ], { ...base, cli, log: (m) => logs.push(m) });
+  assert.deepEqual(calls, ['agent rename w1:p1 cio', 'workspace rename w1 cio']);
+  assert.deepEqual(r.results.map((x) => x.type), ['relabeled']);
+  assert.match(logs[0], /^rename .* failed: x$/);
+});
+
+test('launch in a new workspace: create → root pane → run → detect → rename → bind → session', async () => {
+  let detected = false;
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { type: 'workspace_created', workspace: { workspace_id: 'w7' }, tab: { tab_id: 'w7:t1' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'agent list') return { agents: detected ? [{ pane_id: 'w7:p1', agent: 'claude', agent_status: 'idle', agent_session: { value: 'NEW' } }] : [] };
+  });
+  const r = await applyActions([launchCio], { ...base, cli, sleep: async () => { detected = true; } });
+  assert.deepEqual(calls, [
+    'workspace create --cwd /a --label cio --no-focus',
+    "pane run w7:p1 'cl'",
+    'agent list', 'agent list',
+    'agent rename w7:p1 cio',
+  ]);
+  assert.deepEqual(r.bindings, { [ID]: { pane_id: 'w7:p1' } });
+  assert.deepEqual(r.sessions, [{ agent_id: ID, session_id: 'NEW' }]);
+  assert.deepEqual(r.results, [{ agent_id: ID, type: 'launched', detail: { pane_id: 'w7:p1', workspace_id: 'w7', herdr_name: 'cio' } }]);
+});
+
+test('launch reuses a free shell pane with the same cwd; busy or other-cwd panes are skipped', async () => {
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'pane process-info') return args[3] === 'w1:p1' ? BUSY : SHELL;
+    if (c === 'agent list') return { agents: [{ pane_id: 'w1:p3', agent: 'claude' }] };
+  });
+  await applyActions([launchCio], {
+    ...base, cli,
+    workspaces: [{ workspace_id: 'w1', label: 'cio' }],
+    observed: [
+      { pane_id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: null },
+      { pane_id: 'w1:p2', workspace_id: 'w1', cwd: '/elsewhere', kind: null },
+      { pane_id: 'w1:p3', workspace_id: 'w1', cwd: '/a', kind: null },
+    ],
+  });
+  assert.deepEqual(calls.slice(0, 3), ['pane process-info --pane w1:p1', 'pane process-info --pane w1:p3', "pane run w1:p3 'cl'"]);
+  assert.ok(!calls.some((c) => c.startsWith('pane split') || c.startsWith('workspace create')));
+});
+
+test('launch splits the first pane when no free shell exists; a resume reports resumed', async () => {
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'pane split') return { type: 'pane_info', pane: { pane_id: 'w1:p2' } };
+    if (c === 'agent list') return { agents: [{ pane_id: 'w1:p2', agent: 'claude', agent_session: { value: 'S1' } }] };
+  });
+  const r = await applyActions([{ ...launchCio, argv: ['cl', '--resume', 'S1'], resume_args: ['--resume', 'S1'], env: { A: '1' } }], {
+    ...base, cli,
+    workspaces: [{ workspace_id: 'w1', label: 'cio' }],
+    observed: [{ pane_id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: 'codex' }],
+    desired: [{ id: ID, session_id: 'S1' }],
+  });
+  assert.ok(calls.includes('pane split w1:p1 --direction right --cwd /a --no-focus'));
+  assert.ok(calls.includes("pane run w1:p2 env 'A=1' 'cl' '--resume' 'S1'"));
+  assert.deepEqual(r.sessions, []);
+  assert.deepEqual(r.results[0], { agent_id: ID, type: 'resumed', detail: { pane_id: 'w1:p2', workspace_id: 'w1', herdr_name: 'cio', session_changed: false } });
+});
+
+test('two launches into one new workspace: one create, the second splits the root pane', async () => {
+  const ID2 = '0192f1c4-5a6b-7c8d-9e0f-0000000bb001';
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'pane split') return { pane: { pane_id: 'w7:p2' } };
+    if (c === 'agent list') return { agents: [{ pane_id: 'w7:p1', agent: 'claude' }, { pane_id: 'w7:p2', agent: 'claude' }] };
+  });
+  const r = await applyActions([launchCio, { ...launchCio, id: ID2, name: 'cio-2' }], { ...base, cli });
+  assert.equal(calls.filter((c) => c.startsWith('workspace create')).length, 1);
+  assert.ok(calls.includes('pane split w7:p1 --direction right --cwd /a --no-focus'));
+  assert.deepEqual(r.bindings, { [ID]: { pane_id: 'w7:p1' }, [ID2]: { pane_id: 'w7:p2' } });
+});
+
+test('launch: rename clash after detection falls back to the suffixed name', async () => {
+  const { cli } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'agent list') return { agents: [{ pane_id: 'w7:p1', agent: 'claude' }] };
+    if (c === 'agent rename' && args[3] === 'cio') throw new HerdrError('taken', 'agent_name_taken');
+  });
+  const r = await applyActions([launchCio], { ...base, cli });
+  assert.equal(r.results[0].detail.herdr_name, 'cio-00a3f9');
+});
+
+test("launch: a session ref from another agent kind is not recorded", async () => {
+  const { cli } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'agent list') return { agents: [{ pane_id: 'w7:p1', agent: 'claude', agent_session: { agent: 'codex', value: 'X1' } }] };
+  });
+  const r = await applyActions([launchCio], { ...base, cli });
+  assert.deepEqual(r.sessions, []);
+});
+
+test('launch: a resume that exits at once is retried in the same pane without the resume args', async () => {
+  let runs = 0;
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'pane run') runs += 1;
+    if (c === 'pane process-info') return runs === 1 ? SHELL : BUSY; // the resume exited; the fresh start runs
+    if (c === 'agent list') return { agents: runs === 2 ? [{ pane_id: 'w7:p1', agent: 'claude', agent_session: { value: 'NEW' } }] : [] };
+  });
+  const r = await applyActions([{ ...launchCio, argv: ['cl', '--resume', 'OLD'], resume_args: ['--resume', 'OLD'] }], { ...base, cli, desired: [{ id: ID, session_id: 'OLD' }] });
+  assert.deepEqual(calls.filter((c) => c.startsWith('pane run')), ["pane run w7:p1 'cl' '--resume' 'OLD'", "pane run w7:p1 'cl'"]);
+  assert.deepEqual(r.sessions, [{ agent_id: ID, session_id: 'NEW' }]);
+  assert.deepEqual(r.results, [{ agent_id: ID, type: 'launched', detail: { pane_id: 'w7:p1', workspace_id: 'w7', herdr_name: 'cio', resume_failed: 'OLD' } }]);
+  assert.deepEqual(r.bindings, { [ID]: { pane_id: 'w7:p1' } });
+});
+
+test('launch: a continue with nothing to continue is retried fresh; a continue that runs is launched, continued', async () => {
+  let runs = 0;
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'pane run') runs += 1;
+    if (c === 'pane process-info') return runs === 1 ? SHELL : BUSY;
+    if (c === 'agent list') return { agents: runs === 2 ? [{ pane_id: 'w7:p1', agent: 'claude', agent_session: { value: 'NEW' } }] : [] };
+  });
+  const fresh = await applyActions([{ ...launchCio, argv: ['cl', '--continue'], resume_args: ['--continue'] }], { ...base, cli });
+  assert.deepEqual(calls.filter((c) => c.startsWith('pane run')), ["pane run w7:p1 'cl' '--continue'", "pane run w7:p1 'cl'"]);
+  assert.deepEqual(fresh.results[0].detail.resume_failed, '--continue');
+  assert.equal(fresh.results[0].type, 'launched');
+
+  const { cli: cli2 } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'agent list') return { agents: [{ pane_id: 'w7:p1', agent: 'claude', agent_session: { value: 'OLD-IN-FOLDER' } }] };
+  });
+  const continued = await applyActions([{ ...launchCio, argv: ['cl', '--continue'], resume_args: ['--continue'] }], { ...base, cli: cli2 });
+  assert.deepEqual(continued.results[0], { agent_id: ID, type: 'launched', detail: { pane_id: 'w7:p1', workspace_id: 'w7', herdr_name: 'cio', continued: true } });
+  assert.deepEqual(continued.sessions, [{ agent_id: ID, session_id: 'OLD-IN-FOLDER' }]);
+});
+
+test('launch: an agent that exits at once without resume args fails without waiting out the timeout', async () => {
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'pane process-info') return SHELL;
+    if (c === 'agent list') return { agents: [] };
+  });
+  const r = await applyActions([launchCio], { ...base, cli });
+  assert.equal(calls.filter((c) => c === 'agent list').length, 2);
+  assert.equal(r.results[0].type, 'launch_failed');
+  assert.equal(r.results[0].detail.error, 'claude exited before herdr detected it');
+});
+
+test('launch timeout → launch_failed, binding cleared, backoff 30 s doubling to a 10 min cap', async () => {
+  const { cli } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'agent list') return { agents: [] };
+  });
+  const ctx = { ...base, cli, waitMs: 0, bindings: { [ID]: { pane_id: 'gone' } } };
+  let r = await applyActions([launchCio], ctx);
+  assert.deepEqual(r.backoff[ID], { until: 30_000, fails: 1 });
+  assert.equal(r.bindings[ID], undefined);
+  assert.deepEqual(r.results, [{ agent_id: ID, type: 'launch_failed', detail: { pane_id: 'w7:p1', error: 'no claude agent detected within 0 s', retry_at: '1970-01-01T00:00:30.000Z' } }]);
+  r = await applyActions([launchCio], { ...ctx, backoff: { [ID]: { until: 0, fails: 1 } } });
+  assert.equal(r.backoff[ID].until, 60_000);
+  r = await applyActions([launchCio], { ...ctx, backoff: { [ID]: { until: 0, fails: 6 } } });
+  assert.deepEqual(r.backoff[ID], { until: 600_000, fails: 7 });
+});
+
+test('launch error from herdr → launch_failed with backoff; later actions still run', async () => {
+  const { cli, calls } = fakeHerdr((args) => {
+    if (args[0] === 'workspace' && args[1] === 'create') throw new HerdrError('herdr workspace create: invalid_cwd no such dir', 'invalid_cwd');
+  });
+  const r = await applyActions([launchCio, { type: 'relabel', id: 'x', workspace_id: 'w2', label: 'y' }], { ...base, cli });
+  assert.equal(r.results[0].type, 'launch_failed');
+  assert.equal(r.results[0].detail.pane_id, null);
+  assert.equal(r.backoff[ID].fails, 1);
+  assert.equal(calls.at(-1), 'workspace rename w2 y');
+});

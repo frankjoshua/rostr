@@ -1,0 +1,20 @@
+id = "rostr"
+name = "rostr"
+version = "0.2.0"
+min_herdr_version = "0.8.0"
+platforms = ["linux", "macos"]
+
+[[startup]]
+command = ["node", "../node/start.js"]
+
+[[actions]]
+id = "adopt"
+title = "rostr: adopt this pane as a registered agent"
+contexts = ["pane"]
+command = ["node", "../node/adopt.js"]
+
+[[actions]]
+id = "reconcile"
+title = "rostr: reconcile now"
+contexts = ["workspace"]
+command = ["node", "../node/reconcile-now.js"]

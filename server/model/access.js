@@ -1,0 +1,318 @@
+'use strict';
+const { createHash, randomBytes } = require('node:crypto');
+const { can, roleAllows } = require('../../shared/access');
+const { uuidv7 } = require('../ids');
+const { fail } = require('./errors');
+
+const ROLES = ['viewer', 'member', 'operator', 'owner'];
+const SLUG_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
+const TAILSCALE_CLAIMS_MS = 24 * 3600_000;
+
+const parse = (s) => (s == null ? null : JSON.parse(s));
+const hashToken = (token) => createHash('sha256').update(token).digest('hex');
+
+// RFC 4648 base32, lower case, no padding: 32 bytes → 52 characters.
+function base32(buf) {
+  let bits = 0, value = 0, out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) { out += B32[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+const newToken = () => `rostr_${base32(randomBytes(32))}`;
+
+function requireName(name, what = 'name') {
+  if (typeof name !== 'string' || !name.trim() || name.length > 64) fail('bad_request', `${what} must be 1..64 characters`);
+  return name.trim();
+}
+
+const rowToGrant = (r) => ({ ...r, subject: parse(r.subject), object: parse(r.object) });
+
+function findCredential(db, provider, subject) {
+  return db.prepare(`SELECT c.*, p.type principal_type, p.name principal_name, p.disabled_at principal_disabled_at
+    FROM credentials c JOIN principals p ON p.id = c.principal_id WHERE c.provider = ? AND c.subject = ?`).get(provider, subject) || null;
+}
+
+function touchCredential(db, id, at, claims) {
+  if (claims === undefined) db.prepare('UPDATE credentials SET last_used_at = ? WHERE id = ?').run(at, id);
+  else db.prepare('UPDATE credentials SET last_used_at = ?, claims = ? WHERE id = ?').run(at, JSON.stringify(claims), id);
+}
+
+// The `subject` shape shared/access can() takes: credentials, candidate grants, token scope.
+function subjectFor(db, principalId, scope = null) {
+  const credentials = db.prepare('SELECT provider, claims, revoked_at FROM credentials WHERE principal_id = ? AND revoked_at IS NULL')
+    .all(principalId).map((c) => ({ ...c, claims: parse(c.claims) }));
+  const grants = db.prepare(`SELECT * FROM grants WHERE revoked_at IS NULL
+    AND ((subject_type = 'principal' AND json_extract(subject, '$.principal') = ?) OR subject_type = 'claim')`)
+    .all(principalId).map(rowToGrant);
+  return { principalId, credentials, grants, scope };
+}
+
+function tailscaleClaims(login, nowMs) {
+  return { values: { email: login, domain: login.includes('@') ? login.split('@')[1] : null },
+    expires_at: new Date(nowMs + TAILSCALE_CLAIMS_MS).toISOString() };
+}
+
+function accessModel(ctx) {
+  const { db, now, m } = ctx;
+  const callerId = (caller) => caller.principal.id;
+  const canDo = (caller, verb, target) => can(caller.subject, verb, target, now());
+  const agentTarget = (row) => ({ agent: { id: row.id, space_id: row.space_id, node_id: row.node_id, tags: parse(row.tags) } });
+  const spaceRow = (ref) => db.prepare('SELECT * FROM spaces WHERE id = ? OR slug = ?').get(ref, ref) || null;
+  const principalRow = (id) => db.prepare('SELECT * FROM principals WHERE id = ?').get(id) || null;
+  const nodeRow = (id) => db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) || null;
+  const spaceView = (s) => ({ id: s.id, name: s.name, slug: s.slug, join_rules: parse(s.join_rules), created_at: s.created_at });
+
+  // ponytail: "server owner" (may create spaces) is the person `init` created: the oldest person principal.
+  function isServerOwner(caller) {
+    const first = db.prepare("SELECT id FROM principals WHERE type = 'person' ORDER BY created_at, id LIMIT 1").get();
+    return !!first && first.id === callerId(caller) && caller.subject.scope == null;
+  }
+  const isAnySpaceOwner = (caller) => db.prepare('SELECT id FROM spaces').all().some((s) => canDo(caller, 'admin', { space: s.id }));
+  const isNodeOwner = (caller, nodeId) => nodeRow(nodeId)?.owner_id === callerId(caller);
+
+  function insertPrincipal(type, name, actorId, id = uuidv7()) {
+    const p = { id, type, name, created_at: now(), disabled_at: null };
+    db.prepare('INSERT INTO principals (id, type, name, created_at) VALUES (?,?,?,?)').run(p.id, p.type, p.name, p.created_at);
+    m.append({ type: 'principal_created', actor_id: actorId || id, node_id: type === 'node' ? id : null, data: { principal_id: id, type, name } });
+    return p;
+  }
+
+  function insertCredential(principalId, provider, subject, { scope = null, claims = null }, actorId) {
+    const id = uuidv7();
+    db.prepare('INSERT INTO credentials (id, principal_id, provider, subject, claims, scope, created_at) VALUES (?,?,?,?,?,?,?)')
+      .run(id, principalId, provider, subject, claims && JSON.stringify(claims), scope, now());
+    m.append({ type: 'credential_added', actor_id: actorId, data: { credential_id: id, principal_id: principalId, provider, scope } });
+    return id;
+  }
+
+  function insertToken(principalId, scope, actorId) {
+    const token = newToken();
+    const id = insertCredential(principalId, 'token', hashToken(token), { scope }, actorId);
+    return { id, token, principal_id: principalId, scope };
+  }
+
+  function insertSpace({ slug, name, join_rules = {} }) {
+    const s = { id: uuidv7(), name, slug, join_rules: JSON.stringify(join_rules), created_at: now() };
+    db.prepare('INSERT INTO spaces (id, name, slug, join_rules, created_at) VALUES (@id,@name,@slug,@join_rules,@created_at)').run(s);
+    return s;
+  }
+
+  function insertGrant(g, actorId) {
+    const row = { id: uuidv7(), subject_type: g.subject_type, subject: JSON.stringify(g.subject), role: g.role,
+      object_type: g.object_type, object: JSON.stringify(g.object), expires_at: g.expires_at || null,
+      issued_by: actorId, created_at: now() };
+    db.prepare(`INSERT INTO grants (id, subject_type, subject, role, object_type, object, expires_at, issued_by, created_at)
+      VALUES (@id,@subject_type,@subject,@role,@object_type,@object,@expires_at,@issued_by,@created_at)`).run(row);
+    const grant = rowToGrant({ ...row, revoked_at: null });
+    m.append({ type: 'grant_issued', actor_id: actorId, ...grantEventIds(grant), data: grant });
+    return grant;
+  }
+
+  function grantEventIds(g) {
+    if (g.object_type === 'agent') return { agent_id: g.object.agent, space_id: db.prepare('SELECT space_id FROM agents WHERE id = ?').get(g.object.agent)?.space_id ?? null };
+    if (g.object_type === 'node') return { node_id: g.object.node };
+    return { space_id: g.object.space };
+  }
+
+  function init({ owner, spaces }) {
+    requireName(owner, 'owner');
+    for (const s of spaces) {
+      if (!SLUG_RE.test(s.slug)) fail('bad_request', `bad space slug ${s.slug}`);
+      requireName(s.name, 'space name');
+    }
+    return m.tx(() => {
+      if (db.prepare('SELECT 1 FROM principals LIMIT 1').get()) fail('conflict', 'already initialised');
+      const p = insertPrincipal('person', owner.trim(), null);
+      const { token } = insertToken(p.id, null, p.id);
+      const out = {};
+      for (const s of spaces) {
+        const space = insertSpace(s);
+        insertGrant({ subject_type: 'principal', subject: { principal: p.id }, role: 'owner', object_type: 'space', object: { space: space.id } }, p.id);
+        out[s.slug] = space.id;
+      }
+      return { principal_id: p.id, token, spaces: out };
+    });
+  }
+
+  function me(caller) {
+    const principal = principalRow(callerId(caller));
+    const credentials = db.prepare('SELECT id, provider, scope, created_at, last_used_at FROM credentials WHERE principal_id = ? AND revoked_at IS NULL ORDER BY id')
+      .all(callerId(caller));
+    // ponytail: claim grants are matched inside can(); /me lists the grants naming this principal.
+    const grants = caller.subject.grants.filter((g) => g.subject_type === 'principal');
+    return { principal: { id: principal.id, type: principal.type, name: principal.name, created_at: principal.created_at }, credentials, grants };
+  }
+
+  function createPrincipal(caller, body) {
+    if (!isAnySpaceOwner(caller)) fail('forbidden', 'owner of a space required');
+    if (!['person', 'service'].includes(body.type)) fail('bad_request', 'type must be person or service');
+    const name = requireName(body.name);
+    const login = body.tailscale_login;
+    if (login != null && (typeof login !== 'string' || !login)) fail('bad_request', 'tailscale_login must be a string');
+    const scope = body.scope ?? null;
+    if (scope !== null && !ROLES.includes(scope)) fail('bad_request', 'scope must be viewer, member, operator or owner');
+    return m.tx(() => {
+      if (login && findCredential(db, 'tailscale', login)) fail('conflict', 'tailscale login already linked');
+      const p = insertPrincipal(body.type, name, callerId(caller));
+      if (login) insertCredential(p.id, 'tailscale', login, {}, callerId(caller));
+      // The first token is handed to the person or service out of band; later ones they mint themselves.
+      const { id, token } = insertToken(p.id, scope, callerId(caller));
+      return { principal: { id: p.id, type: p.type, name: p.name, created_at: p.created_at }, token: { id, token, scope } };
+    });
+  }
+
+  const rank = (role) => ROLES.indexOf(role);
+
+  function tokenAllowed(caller, target) {
+    if (target.id === callerId(caller)) return true;
+    if (target.type === 'service') return isAnySpaceOwner(caller);
+    if (target.type === 'node') return isNodeOwner(caller, target.id);
+    return false;
+  }
+
+  function createToken(caller, body = {}) {
+    const scope = body.scope ?? null;
+    if (scope !== null && !ROLES.includes(scope)) fail('bad_request', 'scope must be viewer, member, operator or owner');
+    const capped = caller.subject.scope;
+    if (capped != null && (scope === null || rank(scope) > rank(capped))) fail('forbidden', `a ${capped}-scoped token can only create tokens scoped ${capped} or lower`);
+    const target = principalRow(body.principal || callerId(caller));
+    if (!target) fail('not_found', 'unknown principal');
+    if (!tokenAllowed(caller, target)) fail('forbidden', 'tokens only for yourself, your nodes, or (space owners) service principals');
+    return m.tx(() => insertToken(target.id, scope, callerId(caller)));
+  }
+
+  function revokeToken(caller, id) {
+    const cred = db.prepare("SELECT * FROM credentials WHERE id = ? AND provider = 'token'").get(id);
+    if (!cred || cred.revoked_at) fail('not_found', 'unknown token');
+    if (!tokenAllowed(caller, principalRow(cred.principal_id))) fail('forbidden', 'not your token');
+    m.tx(() => {
+      db.prepare('UPDATE credentials SET revoked_at = ? WHERE id = ?').run(now(), id);
+      m.append({ type: 'credential_revoked', actor_id: callerId(caller), data: { credential_id: id, principal_id: cred.principal_id } });
+    });
+  }
+
+  function credentialValid(id) {
+    return !!db.prepare(`SELECT 1 FROM credentials c JOIN principals p ON p.id = c.principal_id
+      WHERE c.id = ? AND c.revoked_at IS NULL AND p.disabled_at IS NULL`).get(id);
+  }
+
+  function listSpaces(caller) {
+    const ids = new Set(db.prepare('SELECT id FROM spaces').all().map((s) => s.id).filter((id) => canDo(caller, 'see', { space: id })));
+    for (const a of db.prepare('SELECT * FROM agents WHERE retired_at IS NULL').all()) {
+      if (!ids.has(a.space_id) && canDo(caller, 'see', agentTarget(a))) ids.add(a.space_id);
+    }
+    return { spaces: db.prepare('SELECT * FROM spaces ORDER BY slug').all().filter((s) => ids.has(s.id)).map(spaceView) };
+  }
+
+  function createSpace(caller, body) {
+    if (!isServerOwner(caller)) fail('forbidden', 'only the server owner creates spaces');
+    if (!SLUG_RE.test(body.slug || '')) fail('bad_request', 'slug must match ^[a-z][a-z0-9-]{0,31}$');
+    const name = requireName(body.name);
+    const joinRules = body.join_rules ?? {};
+    if (typeof joinRules !== 'object' || Array.isArray(joinRules)) fail('bad_request', 'join_rules must be an object');
+    return m.tx(() => {
+      if (spaceRow(body.slug)) fail('conflict', `space ${body.slug} exists`);
+      const s = insertSpace({ slug: body.slug, name, join_rules: joinRules });
+      insertGrant({ subject_type: 'principal', subject: { principal: callerId(caller) }, role: 'owner', object_type: 'space', object: { space: s.id } }, callerId(caller));
+      return { space: spaceView(s) };
+    });
+  }
+
+  // Grant objects are stored with a fixed key order so they compare as JSON text.
+  function normalizeObject(type, obj = {}) {
+    if (type === 'space' || type === 'tag') {
+      const s = spaceRow(obj.space);
+      if (!s) fail('not_found', 'unknown space');
+      if (type === 'space') return { space: s.id };
+      if (typeof obj.tag !== 'string' || !obj.tag) fail('bad_request', 'tag required');
+      return { space: s.id, tag: obj.tag };
+    }
+    if (type === 'agent') {
+      if (!db.prepare('SELECT 1 FROM agents WHERE id = ?').get(obj.agent)) fail('not_found', 'unknown agent');
+      return { agent: obj.agent };
+    }
+    if (type === 'node') {
+      if (!nodeRow(obj.node)) fail('not_found', 'unknown node');
+      return { node: obj.node };
+    }
+    return fail('bad_request', 'object_type must be space, agent, tag or node');
+  }
+
+  // "space:<id|slug>" · "agent:<id>" · "node:<id>" · "tag:<space>:<tag>"
+  function parseObjectQuery(q) {
+    const [type, a, ...rest] = String(q || '').split(':');
+    const raw = type === 'tag' ? { space: a, tag: rest.join(':') } : { [type]: a };
+    return { object_type: type, object: normalizeObject(type, raw) };
+  }
+
+  function requireAdmin(caller, type, obj) {
+    const ok = type === 'agent'
+      ? canDo(caller, 'admin', agentTarget(db.prepare('SELECT * FROM agents WHERE id = ?').get(obj.agent)))
+      : type === 'node' ? isNodeOwner(caller, obj.node) || canDo(caller, 'admin', { node: obj.node })
+      : canDo(caller, 'admin', { space: obj.space });
+    if (!ok) fail('forbidden', 'admin on the object required');
+  }
+
+  function checkJoinRules(type, obj, subject) {
+    if (type === 'node') fail('invalid', 'claim grants on nodes are not supported');
+    const spaceId = type === 'agent' ? db.prepare('SELECT space_id FROM agents WHERE id = ?').get(obj.agent).space_id : obj.space;
+    const rule = parse(db.prepare('SELECT join_rules FROM spaces WHERE id = ?').get(spaceId).join_rules)[subject.provider];
+    const allowed = rule && (Array.isArray(rule[subject.claim]) ? rule[subject.claim].includes(subject.value) : rule[subject.claim] === subject.value);
+    if (!allowed) fail('invalid', `space join_rules do not admit ${subject.provider} ${subject.claim}=${subject.value}`);
+  }
+
+  function normalizeSubject(type, subject = {}) {
+    if (type === 'principal') {
+      if (!principalRow(subject.principal)) fail('not_found', 'unknown principal');
+      return { principal: subject.principal };
+    }
+    if (type === 'claim') {
+      for (const k of ['provider', 'claim', 'value']) if (typeof subject[k] !== 'string' || !subject[k]) fail('bad_request', `subject.${k} required`);
+      return { provider: subject.provider, claim: subject.claim, value: subject.value };
+    }
+    return fail('bad_request', 'subject_type must be principal or claim');
+  }
+
+  function issueGrant(caller, body) {
+    if (!ROLES.includes(body.role)) fail('bad_request', 'role must be viewer, member, operator or owner');
+    if (body.expires_at != null && Number.isNaN(Date.parse(body.expires_at))) fail('bad_request', 'expires_at must be an ISO time');
+    const subject = normalizeSubject(body.subject_type, body.subject);
+    const object = normalizeObject(body.object_type, body.object);
+    requireAdmin(caller, body.object_type, object);
+    if (body.subject_type === 'claim') checkJoinRules(body.object_type, object, subject);
+    const g = { subject_type: body.subject_type, subject, role: body.role, object_type: body.object_type, object,
+      expires_at: body.expires_at ? new Date(body.expires_at).toISOString() : null };
+    return { grant: m.tx(() => insertGrant(g, callerId(caller))) };
+  }
+
+  function listGrants(caller, objectQuery) {
+    const { object_type, object } = parseObjectQuery(objectQuery);
+    requireAdmin(caller, object_type, object);
+    return { grants: db.prepare('SELECT * FROM grants WHERE object_type = ? AND object = ? AND revoked_at IS NULL ORDER BY id')
+      .all(object_type, JSON.stringify(object)).map(rowToGrant) };
+  }
+
+  function revokeGrant(caller, id) {
+    const row = db.prepare('SELECT * FROM grants WHERE id = ? AND revoked_at IS NULL').get(id);
+    if (!row) fail('not_found', 'unknown grant');
+    const g = rowToGrant(row);
+    requireAdmin(caller, g.object_type, g.object);
+    m.tx(() => {
+      db.prepare('UPDATE grants SET revoked_at = ? WHERE id = ?').run(now(), id);
+      m.append({ type: 'grant_revoked', actor_id: callerId(caller), ...grantEventIds(g), data: { grant_id: id } });
+    });
+  }
+
+  return {
+    canDo, agentTarget, spaceRow, principalRow, nodeRow, isNodeOwner, roleAllows,
+    insertPrincipal, insertToken, init, me, createPrincipal, createToken, revokeToken, credentialValid,
+    listSpaces, createSpace, issueGrant, listGrants, revokeGrant,
+  };
+}
+
+module.exports = { accessModel, requireName, hashToken, newToken, base32, findCredential, touchCredential, subjectFor, tailscaleClaims };

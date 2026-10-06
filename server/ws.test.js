@@ -1,0 +1,244 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const WebSocket = require('ws');
+const { openDb } = require('./db');
+const { createModel } = require('./model');
+const { createApp } = require('./app');
+const { attachNodeHub } = require('./ws');
+const { resolvePrincipal } = require('./auth');
+
+async function start({ pingMs } = {}) {
+  const db = openDb(':memory:');
+  const model = createModel(db);
+  const boot = model.init({ owner: 'alice', spaces: [{ slug: 'work', name: 'Work' }] });
+  const server = createApp({ db, model });
+  const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db), pingMs });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (method, path, body) => {
+    const res = await fetch(base + path, { method, body: body && JSON.stringify(body), headers: { authorization: `Bearer ${boot.token}`, 'content-type': 'application/json' } });
+    return { status: res.status, body: res.status === 204 ? null : await res.json() };
+  };
+  const office = (await call('POST', '/v1/nodes', { name: 'workstation', ssh_target: 'alice@workstation' })).body;
+  const laptop = (await call('POST', '/v1/nodes', { name: 'laptop' })).body;
+  const stop = () => { hub.close(); server.closeAllConnections(); server.close(); };
+  return { db, model, boot, server, base, call, office, laptop, stop, url: `${base.replace('http', 'ws')}/v1/node` };
+}
+
+// A node-side client that queues frames so a test can await the next one of a type.
+function connect(url, token, opts = {}) {
+  const ws = new WebSocket(url, { headers: { authorization: `Bearer ${token}` }, ...opts });
+  const frames = [];
+  const waiters = [];
+  ws.on('message', (raw) => {
+    const f = JSON.parse(raw.toString());
+    const i = waiters.findIndex((w) => w.type === f.type);
+    if (i >= 0) waiters.splice(i, 1)[0].resolve(f); else frames.push(f);
+  });
+  const next = (type, ms = 2000) => {
+    const i = frames.findIndex((f) => f.type === type);
+    if (i >= 0) return Promise.resolve(frames.splice(i, 1)[0]);
+    return new Promise((resolve, reject) => {
+      const w = { type, resolve };
+      waiters.push(w);
+      setTimeout(() => { if (waiters.includes(w)) { waiters.splice(waiters.indexOf(w), 1); reject(new Error(`no ${type} frame within ${ms} ms`)); } }, ms);
+    });
+  };
+  const send = (f) => ws.send(JSON.stringify(f));
+  const hello = () => send({ type: 'hello', versions: { node: '0.2.0' }, plugins: ['herdr'], profiles: ['omp'], accepted_spaces: ['work'], ssh_target: null, last_revision: 0 });
+  const opened = new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+  const closed = new Promise((resolve) => ws.once('close', (code) => resolve(code)));
+  return { ws, frames, next, send, hello, opened, closed };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!fn()) { if (Date.now() > end) throw new Error('condition not met'); await sleep(10); }
+}
+const agentBody = (node, o = {}) => ({ space: 'work', name: 'CIO', kind: 'omp', node, profile: 'omp', cwd: '/a/cio', ...o });
+
+test('upgrade without a node token is refused with 401', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  for (const token of ['rostr_nope', s.boot.token]) {
+    const status = await new Promise((resolve) => {
+      const ws = new WebSocket(s.url, { headers: { authorization: `Bearer ${token}` } });
+      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+      ws.on('error', () => {});
+    });
+    assert.equal(status, 401);
+  }
+});
+
+test('desired after hello: full set, revision, bindings; node marked connected', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const node = connect(s.url, s.office.token);
+  await node.opened;
+  node.hello();
+  const d = await node.next('desired');
+  assert.equal(d.revision, a.revision);
+  assert.deepEqual(d.agents.map((x) => x.id), [a.id]);
+  assert.deepEqual(d.bindings, {});
+  assert.equal((await s.call('GET', `/v1/nodes/${s.office.id}`)).body.node.connected, true);
+  node.ws.close();
+});
+
+test('POST /v1/agents pushes desired to that node only', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const office = connect(s.url, s.office.token);
+  const laptop = connect(s.url, s.laptop.token);
+  await Promise.all([office.opened, laptop.opened]);
+  office.hello(); laptop.hello();
+  await office.next('desired'); await laptop.next('desired');
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const d = await office.next('desired');
+  assert.deepEqual(d.agents.map((x) => x.id), [a.id]);
+  await sleep(200);
+  assert.deepEqual(laptop.frames, []);
+  office.ws.close(); laptop.ws.close();
+});
+
+test('moving an agent pushes to the old and the new node', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const office = connect(s.url, s.office.token);
+  const laptop = connect(s.url, s.laptop.token);
+  await Promise.all([office.opened, laptop.opened]);
+  office.hello(); laptop.hello();
+  await office.next('desired'); await laptop.next('desired');
+  await s.call('PATCH', `/v1/agents/${a.id}`, { node: s.laptop.id });
+  assert.deepEqual((await office.next('desired')).agents, []);
+  assert.deepEqual((await laptop.next('desired')).agents.map((x) => x.id), [a.id]);
+  await s.call('POST', `/v1/agents/${a.id}/retire`);
+  assert.deepEqual((await laptop.next('desired')).agents, []);
+  office.ws.close(); laptop.ws.close();
+});
+
+test('a second connection for the same node replaces the first', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const first = connect(s.url, s.office.token);
+  await first.opened;
+  first.hello();
+  await first.next('desired');
+  const second = connect(s.url, s.office.token);
+  await second.opened;
+  assert.equal(await first.closed, 4000);
+  second.hello();
+  await second.next('desired');
+  await s.call('POST', '/v1/agents', agentBody(s.office.id));
+  await second.next('desired');
+  assert.equal(s.model.nodeRow(s.office.id).connected, 1);       // the replaced socket's close did not disconnect the node
+  second.ws.close();
+  await waitFor(() => s.model.nodeRow(s.office.id).connected === 0);
+  const types = s.db.prepare('SELECT type FROM events WHERE node_id = ? ORDER BY seq').all(s.office.id).map((e) => e.type);
+  assert.deepEqual(types.filter((x) => x.startsWith('node_')), ['node_enrolled', 'node_connected', 'node_connected', 'node_disconnected']);
+});
+
+test('report updates instances and observed channels; a recorded session is pushed back', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const node = connect(s.url, s.office.token);
+  await node.opened;
+  node.hello();
+  await node.next('desired');
+  node.send({
+    type: 'report',
+    instances: [{ pane_id: 'w25:p4', address: { herdr_session: 'default', socket_path: '/s', workspace_id: 'w25', pane_id: 'w25:p4', terminal_id: 't4' },
+      workspace_label: 'cio', cwd: '/a/cio', kind: 'omp', herdr_name: 'cio', status: 'working', session_id: 'S1', agent_id: a.id }],
+    conflicts: [],
+    channels: [{ agent_id: a.id, type: 'herdr-pane', source: 'observed', config: { herdr_session: 'default', socket_path: '/s', pane_id: 'w25:p4', herdr_name: 'cio' },
+      display: { text: 'pane w25:p4 on workstation', commands: { prompt: ['herdr', 'agent', 'prompt', 'cio', '<text>'], remote_prefix: ['ssh', 'alice@workstation'] } } }],
+    sessions: [{ agent_id: a.id, session_id: 'S1' }],
+    results: [{ seq: 1, agent_id: a.id, type: 'launched', detail: { pane_id: 'w25:p4' } }],
+  });
+  const d = await node.next('desired');
+  assert.equal(d.agents[0].session_id, 'S1');
+  assert.deepEqual(d.bindings, { [a.id]: { pane_id: 'w25:p4' } });
+  const c = await s.call('GET', `/v1/agents/${a.id}/contact?type=herdr-pane`);
+  assert.equal(c.status, 200);
+  assert.equal(c.body.status, 'working');
+  assert.equal(c.body.channels[0].config.pane_id, 'w25:p4');
+  assert.deepEqual(c.body.channels[0].display.commands.remote_prefix, ['ssh', 'alice@workstation']);   // as the node described it
+  node.send({ type: 'ack', revision: d.revision });
+  node.ws.close();
+});
+
+test('configured channel changes push desired with channels to the agent node only; reported states show in contact', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const office = connect(s.url, s.office.token);
+  const laptop = connect(s.url, s.laptop.token);
+  await Promise.all([office.opened, laptop.opened]);
+  office.hello(); laptop.hello();
+  assert.deepEqual((await office.next('desired')).agents[0].channels, []);
+  await laptop.next('desired');
+  const config = { identity: 'CIO', npub: 'npub1abc' };
+  const { channel } = (await s.call('POST', `/v1/agents/${a.id}/channels`, { type: 'buzz', config })).body;
+  assert.deepEqual((await office.next('desired')).agents[0].channels, [{ id: channel.id, type: 'buzz', config, ord: 0 }]);
+  await s.call('PUT', `/v1/agents/${a.id}/channels/${channel.id}`, { config: { ...config, relay: 'wss://b' } });
+  assert.equal((await office.next('desired')).agents[0].channels[0].config.relay, 'wss://b');
+  const display = { text: 'Buzz #CIO (npub1abc) on wss://b' };
+  office.send({ type: 'report', instances: [], conflicts: [], sessions: [], results: [],
+    channels: [{ channel_id: channel.id, source: 'configured', state: 'attached', detail: { display } }] });
+  await waitFor(() => s.db.prepare('SELECT state FROM channels WHERE id = ?').get(channel.id).state === 'attached');
+  const c = (await s.call('GET', `/v1/agents/${a.id}/contact?type=buzz`)).body.channels[0];
+  assert.equal(c.state, 'attached');
+  assert.deepEqual(c.display, display);
+  await sleep(100);
+  assert.deepEqual(office.frames, []);                                    // a state report is not a desired change: no push
+  assert.equal((await s.call('DELETE', `/v1/agents/${a.id}/channels/${channel.id}`)).status, 204);
+  assert.deepEqual((await office.next('desired')).agents[0].channels, []);
+  await sleep(200);
+  assert.deepEqual(laptop.frames, []);
+  assert.deepEqual(s.db.prepare("SELECT type FROM events WHERE type LIKE 'channel_%' ORDER BY seq").all().map((e) => e.type),
+    ['channel_added', 'channel_changed', 'channel_attached', 'channel_removed']);
+  office.ws.close(); laptop.ws.close();
+});
+
+test('frames before hello, unparseable frames and revoked tokens get an error frame and a close', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const early = connect(s.url, s.office.token);
+  await early.opened;
+  early.send({ type: 'report', instances: [] });
+  assert.equal((await early.next('error')).error, 'hello_required');
+  assert.equal(await early.closed, 1008);
+
+  const { body } = await s.call('POST', '/v1/tokens', { principal: s.laptop.id });
+  const node = connect(s.url, body.token);
+  await node.opened;
+  node.hello();
+  await node.next('desired');
+  node.ws.send('{oops');
+  assert.equal((await node.next('error')).error, 'bad_frame');
+
+  const again = connect(s.url, body.token);
+  await again.opened;
+  again.hello();
+  await again.next('desired');
+  s.model.tx(() => s.db.prepare('UPDATE credentials SET revoked_at = ? WHERE id = ?').run(new Date().toISOString(), body.id));
+  again.send({ type: 'ack', revision: 0 });
+  assert.equal((await again.next('error')).error, 'revoked');
+  assert.equal(await again.closed, 1008);
+});
+
+test('ping: a client that never pongs is dropped after two intervals; one that pongs stays', async (t) => {
+  const s = await start({ pingMs: 50 });
+  t.after(s.stop);
+  const silent = connect(s.url, s.office.token, { autoPong: false });
+  const live = connect(s.url, s.laptop.token);
+  await Promise.all([silent.opened, live.opened]);
+  silent.hello(); live.hello();
+  await silent.closed;
+  await sleep(150);
+  assert.equal(live.ws.readyState, WebSocket.OPEN);
+  live.ws.close();
+});

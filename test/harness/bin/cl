@@ -1,0 +1,3 @@
+#!/bin/sh
+# The harness's `cl` launch profile: a wrapper that execs claude with its flags, as people use them.
+exec claude --chrome --dangerously-skip-permissions --effort high "$@"

@@ -1,0 +1,167 @@
+'use strict';
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const TOML = require('smol-toml');
+const { reconcile } = require('../shared/reconcile');
+const { loadConfig, readToken } = require('./config');
+const { readJson, writeJson, statePath } = require('./state');
+const { makeHerdr, socketPathFor } = require('./herdr');
+const { observe } = require('./observe');
+const { applyActions } = require('./apply');
+const { connect } = require('./link');
+const { planAttachments, runAttachments } = require('./attach');
+const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, helloFrame } = require('./pass');
+const sys = require('./sys');
+
+// herdr 0.8.2 accepts these as session-wide subscriptions; `pane.agent_status_changed` needs a pane_id,
+// so status changes reach the server on the next 30 s pass instead.
+const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.renamed'];
+const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 30_000;  // spec §6.3
+const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel']);
+
+const describe = (a) => `${a.type}:${a.name || a.label || a.pane_id || a.id}`;
+
+function main() {
+  const log = (...a) => console.log(new Date().toISOString(), ...a);
+  const cfg = loadConfig();
+  const token = readToken(cfg);
+  const socketPath = process.env.HERDR_SOCKET_PATH || socketPathFor(cfg.herdr_session);
+  const herdr = makeHerdr({ socketPath });
+  const versions = {
+    node: require('../package.json').version,
+    herdr: herdr.version(),
+    plugin: TOML.parse(fs.readFileSync(path.join(__dirname, '../plugin/herdr-plugin.toml'), 'utf8')).version,
+  };
+
+  writeJson('loop.pid', { pid: process.pid, socket: socketPath, since: new Date().toISOString() });
+  process.on('exit', () => {
+    try { if (readJson('loop.pid', null)?.pid === process.pid) fs.unlinkSync(statePath('loop.pid')); } catch { /* best effort */ }
+  });
+
+  let desired = readJson('desired.json', { revision: 0, agents: [], bindings: {} });
+  let bindings = readJson('bindings.json', {});
+  let backoff = readJson('backoff.json', {});
+  const pending = readJson('report.json', { sessions: {}, results: [] });
+  let attachments = readJson('attachments.json', {});
+  let turnedOff = readJson('turned-off.json', {});
+  // Configured channels this run of the client has seen attached: only these can be detached by hand
+  // (spec §6.3). Empty after a herdr restart, so a restart is never read as a decision.
+  let watched = new Set();
+  let refusals = new Map(), exited = new Set(), toAck = null;
+  // node.toml has no node name and `desired` carries none: display text uses the short hostname
+  const node = { name: os.hostname().split('.')[0], ssh_target: cfg.ssh_target };
+  const herdrInfo = { session: cfg.herdr_session, socketPath };
+  let running = false, again = null, debounceTimer = null, idleTimer = null;
+
+  function stop(code, why) { log(`${why}; exiting`); link.close(); process.exit(code); }
+
+  const link = connect({
+    url: cfg.ws_url, token, log,
+    hello: () => helloFrame(cfg, versions, desired.revision),
+    onDesired: (frame) => {
+      // always the full set; revision may go down (an agent moved away), so never compare
+      desired = { revision: frame.revision, agents: frame.agents, bindings: frame.bindings || {} };
+      writeJson('desired.json', desired);
+      toAck = frame.revision;
+      request('desired');
+    },
+    onFatal: (e) => stop(1, `server link stopped: ${e.message}`),
+  });
+
+  herdr.subscribe(EVENTS, (ev) => {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => request(ev.event), DEBOUNCE_MS);
+  }, (err) => stop(err ? 1 : 0, err ? `herdr subscription failed: ${err.message}` : 'herdr socket closed'));
+  process.on('SIGUSR1', () => request('signal'));
+  process.on('SIGTERM', () => stop(0, 'SIGTERM'));
+  process.on('SIGINT', () => stop(0, 'SIGINT'));
+
+  log(`rostr-node up: node=${cfg.node_id} server=${cfg.server} herdr=${socketPath} session=${cfg.herdr_session}`);
+  request('startup');
+
+  // One pass at a time; requests during a pass coalesce into one more pass.
+  async function request(why) {
+    if (running) { again = why; return; }
+    running = true;
+    clearTimeout(idleTimer);
+    try {
+      await pass(why);
+      while (again) { const next = again; again = null; await pass(next); }
+    } finally {
+      running = false;
+      idleTimer = setTimeout(() => request('timer'), IDLE_PASS_MS);
+    }
+  }
+
+  // spec §6.3 step 5: attach configured channels of running agents, detach the rest, and pick up channels
+  // attached or detached by hand in herdr; returns the report's channel items and channel changes.
+  // observed: raw snapshot; bound: {[agentId]: {pane_id}}; refused: agent ids this node will not run.
+  function attachStep(observed, bound, refused) {
+    const plan = planAttachments({
+      desired: desired.agents, bindings: bound, observedById: new Map(observed.map((p) => [p.pane_id, p])), attachments, refused,
+      watched, turnedOff,
+    });
+    const done = runAttachments(plan, { settings: cfg.channels, node, sys, log });
+    attachments = done.attachments;
+    turnedOff = done.turnedOff;
+    watched = done.watched;
+    writeJson('attachments.json', attachments);
+    writeJson('turned-off.json', turnedOff);
+    return { channelItems: done.report, channelChanges: done.changes };
+  }
+
+  async function pass(why) {
+    try {
+      const snapshot = observe(herdr.cli);
+      const input = buildInput(desired, cfg, snapshot.observed, bindings);
+      const refused = new Set(input.refused.map((r) => r.agent_id));
+      const plan = reconcile(input.desired, input.observed, input.bindings, { now: Date.now(), backoff });
+      if (plan.actions.length) log(`${why}: ${plan.actions.map(describe).join(' ')}`);
+      if (plan.actions.some((a) => a.type === 'launch')) {
+        // A launch waits up to 90 s per agent: first tell the server what is down now, with its channels
+        // detached. State only; sessions and results go in the pass's final report.
+        const matched = Object.fromEntries(Object.entries(plan.matches).map(([id, pane_id]) => [id, { pane_id }]));
+        const step = attachStep(snapshot.observed, matched, refused);
+        link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, ...step }));
+      }
+      const applied = await applyActions(plan.actions, {
+        cli: herdr.cli, observed: snapshot.observed, workspaces: snapshot.workspaces,
+        desired: input.desired, bindings: input.bindings, backoff, log,
+      });
+      bindings = applied.bindings;
+      const ids = new Set(input.desired.map((d) => d.id));
+      backoff = Object.fromEntries(Object.entries(applied.backoff).filter(([id]) => ids.has(id))); // retired agents drop out
+      for (const r of applied.results) log(`${r.type} ${r.agent_id} ${JSON.stringify(r.detail)}`);
+
+      const refusal = dueRefusals(input.refused, refusals, Date.now());
+      refusals = refusal.seen;
+      const exit = exitResults(input.observed, plan.matches, exited);
+      exited = exit.exited;
+      for (const s of applied.sessions) {
+        pending.sessions[s.agent_id] = s.session_id;
+        const row = desired.agents.find((a) => a.id === s.agent_id);
+        if (row) row.session_id = s.session_id; // until the server echoes it, so the next pass does not re-record it
+      }
+      queueResults(pending, [...refusal.results, ...exit.results, ...applied.results]);
+      writeJson('bindings.json', bindings);
+      writeJson('backoff.json', backoff);
+      writeJson('report.json', pending);
+      if (applied.sessions.length) writeJson('desired.json', desired);
+
+      const seen = plan.actions.some((a) => HERDR_CHANGES.has(a.type)) ? observe(herdr.cli).observed : snapshot.observed;
+      const step = attachStep(seen, bindings, refused);
+      const frame = buildReport({ observed: seen, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, ...step });
+      link.send(frame, () => { markSent(pending, frame); writeJson('report.json', pending); });
+      if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
+    } catch (e) {
+      log(`pass (${why}) failed: ${e.message}`);
+    }
+  }
+}
+
+if (require.main === module) {
+  try { main(); } catch (e) { console.error(`rostr-node: ${e.message}`); process.exit(1); }
+}
+
+module.exports = { main };

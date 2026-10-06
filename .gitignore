@@ -1,0 +1,12 @@
+node_modules/
+docs/superpowers/
+*.db
+*.db-*
+*.env
+.env.*
+!.env.example
+state/
+*.log
+**/.claude/settings.local.json
+.superpowers/
+CLAUDE.local.md

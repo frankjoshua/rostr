@@ -1,0 +1,36 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  harness:
+    # End-to-end scenarios in throwaway containers (test/harness/run): real herdr, rostr server and
+    # rostr-node, fake agents and Buzz bridge.
+    runs-on: ubuntu-latest
+    env:
+      HERDR_VERSION: v0.8.2 # the harness bind-mounts whatever `herdr` is on PATH
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install herdr
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/herdr" "https://github.com/herdrdev/herdr/releases/download/$HERDR_VERSION/herdr-linux-x86_64"
+          chmod +x "$RUNNER_TEMP/bin/herdr"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: herdr --version
+      - run: test/harness/run

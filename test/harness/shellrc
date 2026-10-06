@@ -1,0 +1,6 @@
+# rcfile for `test/harness/run --shell`: the harness functions without the scenarios' stop-on-error trap.
+. /rostr/test/harness/lib.sh
+trap - ERR
+set +E
+PS1='harness$ '
+echo 'setup; herdr_start  # brings up the computer (test/harness/lib.sh)'

@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# A real herdr session on this computer for seeing rostr bring real agents back, kept apart from the
+# sessions people work in: its own session name (rostr-trial), its own XDG dirs (socket, plugins, plugin
+# state), its own systemd unit (rostr-trial-herdr.service: Restart=on-failure, like herdr.service), its
+# own rostr server (rostr-trial-server.service, :8795) and node identity. The agents are real: two omp
+# (one with herdr's omp integration switched off, like the omp agents started before it was installed)
+# and one claude through the `cl` wrapper on PATH. Buzz uses the harness's stand-in bridge, in a real
+# systemd scope.
+#
+#   test/harness/trial up       start it and register the agents (rostr launches them)
+#   test/harness/trial attach   open the trial session in herdr's UI (detach as usual; nothing stops)
+#   test/harness/trial check    give each omp agent a one-line conversation, kill herdr as the OOM killer
+#                               would, and check every agent comes back on its own conversation
+#   test/harness/trial down     stop everything; delete the trial dir and the agents' trial sessions
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+DIR=${ROSTR_TRIAL_DIR:-$HOME/.local/state/rostr-trial}
+SESSION=rostr-trial UNIT=rostr-trial-herdr SERVER_UNIT=rostr-trial-server PORT=8795
+URL=http://127.0.0.1:$PORT
+REAL_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config} REAL_STATE=${XDG_STATE_HOME:-$HOME/.local/state}
+HERDR=$(command -v herdr)
+# This shell may run inside a herdr pane: never let its session's variables reach the trial.
+unset HERDR_SOCKET_PATH HERDR_SESSION HERDR_PLUGIN_STATE_DIR HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID
+export XDG_CONFIG_HOME=$DIR/config XDG_STATE_HOME=$DIR/state ROSTR_NODE_CONFIG=$DIR/node.toml
+
+say() { echo "== $*"; }
+fail() { echo "FAIL: $*"; echo "--- loop.log"; tail -n 40 "$XDG_STATE_HOME/herdr/plugins/rostr/loop.log" 2>/dev/null || true; exit 1; }
+wait_for() { # <what> <seconds> <command…>
+  local what=$1 secs=$2; shift 2
+  for _ in $(seq "$secs"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done
+  fail "$what (not within ${secs}s)"
+}
+hx() { "$HERDR" --session "$SESSION" "$@"; }
+api() { curl -sSf -X "$1" "$URL$2" -H "authorization: Bearer $(cat "$DIR/owner.token")" -H 'content-type: application/json' ${3:+--data "$3"}; }
+agent_id() { api GET "/v1/agents/$1" | jq -r .agent.id; }
+events() { api GET "/v1/events?agent=$(agent_id "$1")" | jq -c "[.events[] | select(.type==\"launched\" or .type==\"resumed\" or .type==\"launch_failed\") | {type, data}]"; }
+fg_args() { # <herdr name>: the command line of the agent process in its pane
+  local pane pid
+  pane=$(hx agent get "$1" | jq -r .result.agent.pane_id)
+  pid=$(hx pane process-info --pane "$pane" | jq -r '.result.process_info.foreground_processes[0].pid')
+  tr '\0' ' ' <"/proc/$pid/cmdline"
+}
+omp_sessions() { # <agent folder>: omp's session files for it (omp keys sessions by folder)
+  find "$HOME/.omp/agent/sessions" -maxdepth 1 -type d -name "*$(basename "$DIR")*$(basename "$1")" -exec find {} -name '*.jsonl' \; 2>/dev/null
+}
+
+up() {
+  [ ! -e "$DIR" ] || { echo "trial already exists in $DIR (test/harness/trial down first)"; exit 1; }
+  mkdir -p "$XDG_CONFIG_HOME/herdr" "$XDG_STATE_HOME" "$DIR/agents/omp" "$DIR/agents/quiet" "$DIR/agents/claude" "$DIR/identities" "$DIR/marks"
+  printf '[session]\nresume_agents_on_restore = false\n' >"$XDG_CONFIG_HOME/herdr/config.toml"
+  "$HERDR" plugin link "$ROOT/plugin" >/dev/null
+
+  say "rostr server on :$PORT ($SERVER_UNIT)"
+  (umask 077; ROSTR_DB=$DIR/rostr.db ROSTR_SPACES='personal:Personal' node "$ROOT/server/index.js" init --owner trial | jq -r .token >"$DIR/owner.token")
+  systemd-run --user --quiet --unit "$SERVER_UNIT" --setenv=ROSTR_DB="$DIR/rostr.db" --setenv=PORT=$PORT --setenv=HOST=127.0.0.1 \
+    "$(command -v node)" "$ROOT/server/index.js"
+  wait_for "rostr server" 15 curl -sf "$URL/health"
+
+  say "node identity and node.toml (session $SESSION)"
+  local node; node=$(api POST /v1/nodes '{"name":"trial"}')
+  local env="env = { XDG_CONFIG_HOME = \"$REAL_CONFIG\", XDG_STATE_HOME = \"$REAL_STATE\" }"
+  cat >"$ROSTR_NODE_CONFIG" <<EOF
+token_file = "$DIR/node.token"
+herdr_session = "$SESSION"
+accepted_spaces = ["personal"]
+
+[profiles.omp]
+argv = ["omp"]
+$env
+[profiles.omp-quiet]   # herdr's omp integration off: this agent never reports a session
+argv = ["omp"]
+env = { XDG_CONFIG_HOME = "$REAL_CONFIG", XDG_STATE_HOME = "$REAL_STATE", HERDR_ENV = "0" }
+[profiles.cl]
+argv = ["cl"]
+$env
+
+[channels.buzz]
+bridge = "$ROOT/test/harness/bin/bridge"
+identities = "$DIR/identities"
+marks = "$DIR/marks"
+EOF
+  echo 'BUZZ_CHANNEL=trial' >"$DIR/identities/trial.env"
+  "$ROOT/bin/rostr-node" enroll "$URL" "$(jq -r .id <<<"$node")" "$(jq -r .token <<<"$node")" >/dev/null
+  local nid; nid=$(jq -r .id <<<"$node")
+  reg() { api POST /v1/agents "{\"space\":\"personal\",\"name\":\"$1\",\"kind\":\"$2\",\"node\":\"$nid\",\"profile\":\"$3\",\"cwd\":\"$DIR/agents/$4\"}" >/dev/null; }
+  reg trial-omp omp omp omp
+  reg trial-quiet omp omp-quiet quiet
+  reg trial-claude claude cl claude
+  api POST "/v1/agents/$(agent_id trial-omp)/channels" '{"type":"buzz","config":{"identity":"trial"}}' >/dev/null
+
+  say "herdr session $SESSION ($UNIT, Restart=on-failure); its startup hook starts rostr-node"
+  systemd-run --user --quiet --unit "$UNIT" -p Restart=on-failure -p RestartSec=2 -p KillMode=mixed \
+    --setenv=XDG_CONFIG_HOME="$XDG_CONFIG_HOME" --setenv=XDG_STATE_HOME="$XDG_STATE_HOME" \
+    --setenv=ROSTR_NODE_CONFIG="$ROSTR_NODE_CONFIG" --setenv=PATH="$PATH" "$HERDR" --session "$SESSION" server
+  for a in trial-omp trial-quiet trial-claude; do wait_for "$a launched by rostr" 120 hx agent get $a; done
+  hx agent list | jq -r '.result.agents[] | "   \(.name)\t\(.agent)\t\(.pane_id)\t\(.agent_status)"'
+  echo "watch it: test/harness/trial attach"
+}
+
+check() {
+  say "1. a one-line conversation with each omp agent (two short model calls)"
+  # omp answers before herdr sees a state change, so `prompt --wait` reports a stall: wait for the answer
+  # in the session file instead.
+  hx agent prompt trial-omp 'Reply with the word ALPHA, a hyphen, then the word SAVED. Nothing else.' >/dev/null
+  hx agent prompt trial-quiet 'Reply with the word QUIET, a hyphen, then the word SAVED. Nothing else.' >/dev/null
+  wait_for "trial-omp's answer in its session file" 60 bash -c "grep -q ALPHA-SAVED \$(find '$HOME/.omp/agent/sessions' -path '*$(basename "$DIR")*omp/*.jsonl')"
+  wait_for "trial-quiet's answer in its session file" 60 bash -c "grep -q QUIET-SAVED \$(find '$HOME/.omp/agent/sessions' -path '*$(basename "$DIR")*quiet/*.jsonl')"
+  local omp_session quiet_files bridge_pid
+  omp_session=$(api GET "/v1/agents/$(agent_id trial-omp)" | jq -r .agent.session_id)
+  [ "$omp_session" != null ] || fail "rostr has no session for trial-omp (herdr's omp integration did not report one)"
+  [ "$(api GET "/v1/agents/$(agent_id trial-quiet)" | jq -r .agent.session_id)" = null ] || fail "trial-quiet reported a session"
+  quiet_files=$(omp_sessions "$DIR/agents/quiet" | sort)
+  echo "   trial-omp session (known to rostr): $omp_session"
+  echo "   trial-quiet session (unknown to rostr): $quiet_files"
+  wait_for "trial-omp's bridge" 40 bash -c "test -s '$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)'"
+  bridge_pid=$(cat "$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)")
+
+  say "2. herdr killed (SIGKILL to the server, as the OOM killer does); systemd restarts it"
+  local t0; t0=$(date +%s)
+  systemctl --user kill -s KILL --kill-whom=main "$UNIT"
+  sleep 3
+  for a in trial-omp trial-quiet trial-claude; do wait_for "$a back" 180 hx agent get $a; done
+  echo "   all three back in $(( $(date +%s) - t0 )) s"
+
+  say "3. each came back on its own conversation, through its own profile"
+  sleep 5
+  local args
+  args=$(fg_args trial-omp); echo "   trial-omp:    $args"
+  [[ $args == *"--resume=$omp_session"* ]] || fail "trial-omp not resumed with its session"
+  args=$(fg_args trial-quiet); echo "   trial-quiet:  $args"
+  [[ $args == *"--continue"* ]] || fail "trial-quiet not continued"
+  [ "$(omp_sessions "$DIR/agents/quiet" | sort)" = "$quiet_files" ] || fail "trial-quiet started a new session instead of continuing: $(omp_sessions "$DIR/agents/quiet")"
+  args=$(fg_args trial-claude); echo "   trial-claude: $args"
+  for a in trial-omp trial-quiet trial-claude; do echo "   events $a: $(events $a)"; done
+  hx agent read trial-omp --source recent-unwrapped | grep -q 'ALPHA-SAVED' && echo "   trial-omp's screen shows ALPHA-SAVED" || echo "   (trial-omp's screen does not show the earlier answer)"
+  hx agent read trial-quiet --source recent-unwrapped | grep -q 'QUIET-SAVED' && echo "   trial-quiet's screen shows QUIET-SAVED" || echo "   (trial-quiet's screen does not show the earlier answer)"
+
+  say "4. Buzz: the old bridge stopped with herdr, a new one runs on the new pane, bound to $UNIT"
+  ! kill -0 "$bridge_pid" 2>/dev/null || fail "old bridge $bridge_pid still running"
+  local mark pid scope
+  wait_for "new bridge" 60 bash -c "f='$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)'; test -s \"\$f\" && kill -0 \$(cat \"\$f\")"
+  mark="$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)"; pid=$(cat "$mark")
+  scope=$(sed -n 's#^0::.*/\(herdr-buzz-[^/]*\.scope\)$#\1#p' "/proc/$pid/cgroup")
+  echo "   bridge $pid in $scope, BindsTo=$(systemctl --user show -p BindsTo --value "$scope")"
+  [ "$(systemctl --user show -p BindsTo --value "$scope")" = "$UNIT.service" ] || fail "bridge not bound to $UNIT.service"
+
+  say "5. rostr's view"
+  wait_for "/health ok" 60 bash -c "curl -sf $URL/health | jq -e '.status==\"ok\"'"
+  ROSTR_URL=$URL ROSTR_TOKEN=$(cat "$DIR/owner.token") "$ROOT/bin/rostr" agents
+  say PASS
+}
+
+down() {
+  for s in $(systemctl --user list-units 'herdr-buzz-*' --no-legend --plain | awk '{print $1}'); do
+    [ "$(systemctl --user show -p BindsTo --value "$s")" = "$UNIT.service" ] && systemctl --user stop "$s"
+  done
+  systemctl --user stop "$UNIT" "$SERVER_UNIT" 2>/dev/null || true
+  systemctl --user reset-failed "$UNIT" "$SERVER_UNIT" 2>/dev/null || true
+  pkill -f "^herdr-buzz trial " || true
+  local tag; tag=$(basename "$DIR")
+  find "$HOME/.omp/agent/sessions" "$HOME/.claude/projects" -maxdepth 1 -type d -name "*$tag*" -exec rm -rf {} + 2>/dev/null || true
+  rm -rf "$DIR"
+  echo "trial removed"
+}
+
+case ${1:-} in
+  up) up ;;
+  attach) exec "$HERDR" --session "$SESSION" ;;
+  check) check ;;
+  down) down ;;
+  *) sed -n '2,13p' "$0"; exit 64 ;;
+esac

@@ -1,0 +1,272 @@
+#!/usr/bin/env node
+'use strict';
+// rostr CLI: a thin client of the REST API (spec §8.1).
+const { parseArgs } = require('node:util');
+
+const USAGE = `usage:
+  rostr contact <ref> [--type herdr-pane|buzz] [--json]
+  rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
+  rostr agent add --space s --name n --kind k --node id --profile p --cwd dir
+                  [--label l] [--tag t]... [--notes x] [--disabled] [--no-resume] [--no-relaunch] [--json]
+  rostr agent edit <ref> [--name n] [--space s] [--kind k] [--node id] [--profile p] [--cwd dir]
+                  [--label l] [--tag t]... [--notes x] [--enable|--disable]
+                  [--resume|--no-resume] [--relaunch|--no-relaunch] [--json]
+  rostr agent retire <ref> [--json]
+  rostr adopt --node id --pane pane_id --space s --name n --profile p [--json]
+  rostr channel add <ref> --type t --config '<json object>' [--ord n] [--json]
+  rostr channel rm <ref> <channel-id>
+  rostr principal add --type service|person --name n [--scope role] [--json]
+  rostr token create [--principal id] [--scope role] [--json]
+  rostr grant add (--principal id | --claim provider:claim=value) --role r
+                  (--space s | --agent ref | --tag space:tag | --node id) [--expires iso] [--json]
+  rostr grant rm <grant-id>
+env: ROSTR_URL (required), ROSTR_TOKEN
+exit: 0 ok, 1 not found/conflict/error, 2 forbidden, 64 usage`;
+
+class CliError extends Error {
+  constructor(message, code) { super(message); this.code = code; }
+}
+const usage = (msg) => new CliError(`${msg}\n${USAGE}`, 64);
+const enc = encodeURIComponent;
+
+async function api(method, path, body) {
+  const base = process.env.ROSTR_URL;
+  if (!base) throw usage('ROSTR_URL is not set');
+  const headers = { accept: 'application/json' };
+  if (process.env.ROSTR_TOKEN) headers.authorization = `Bearer ${process.env.ROSTR_TOKEN}`;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(base.replace(/\/+$/, '') + path, {
+      method, headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    throw new CliError(`${method} ${path}: ${err.cause?.code || err.cause?.message || err.message}`, 1);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new CliError(`HTTP ${res.status} ${method} ${path}: ${text || res.statusText}`,
+      res.status === 401 || res.status === 403 ? 2 : 1);
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+function parse(args, options, positionals) {
+  let parsed;
+  try {
+    parsed = parseArgs({ args, options: { ...options, json: { type: 'boolean' } }, allowPositionals: true, strict: true });
+  } catch (err) {
+    throw usage(err.message);
+  }
+  if (parsed.positionals.length !== positionals) {
+    throw usage(`expected ${positionals} argument(s), got ${parsed.positionals.length}`);
+  }
+  return parsed;
+}
+
+function required(values, names) {
+  const missing = names.filter((n) => values[n] === undefined);
+  if (missing.length) throw usage(`missing --${missing.join(', --')}`);
+}
+
+function exactlyOne(values, names) {
+  const given = names.filter((n) => values[n] !== undefined);
+  if (given.length !== 1) throw usage(`give exactly one of --${names.join(', --')}`);
+  return given[0];
+}
+
+const str = { type: 'string' };
+const shellJoin = (argv) => argv
+  .map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`))
+  .join(' ');
+
+function table(header, rows) {
+  const all = [header, ...rows.map((r) => r.map((c) => (c == null ? '-' : String(c))))];
+  const widths = header.map((_, i) => Math.max(...all.map((r) => r[i].length)));
+  return all.map((r) => r.map((c, i) => c.padEnd(widths[i])).join('  ').trimEnd()).join('\n');
+}
+
+// One line per channel: type, state, the node's description ('-' until the node
+// has described it) and, when the node gave one, why it is not attached.
+function formatContact(c) {
+  const lines = [`${c.agent.name} (${c.agent.id}) in ${c.agent.space}: ${c.status}`];
+  for (const ch of c.channels) {
+    lines.push(`  ${ch.type} ${ch.state} ${ch.display?.text ?? '-'}${ch.reason ? ` (${ch.reason})` : ''}`);
+    const { remote_prefix: prefix = [], ...commands } = ch.display?.commands || {};
+    for (const [name, argv] of Object.entries(commands)) lines.push(`    ${name}: ${shellJoin([...prefix, ...argv])}`);
+  }
+  return lines.join('\n');
+}
+
+const AGENT_FIELDS = {
+  space: str, name: str, kind: str, node: str, profile: str, cwd: str, label: str, notes: str,
+  tag: { type: 'string', multiple: true },
+};
+
+function agentBody(values) {
+  const body = {};
+  for (const k of ['space', 'name', 'kind', 'node', 'profile', 'cwd', 'notes']) if (values[k] !== undefined) body[k] = values[k];
+  if (values.label !== undefined) body.workspace_label = values.label;
+  if (values.tag !== undefined) body.tags = values.tag;
+  return body;
+}
+
+// One boolean from a --x / --no-x pair; undefined when neither is given.
+function toggle(values, on, off) {
+  if (values[on] && values[off]) throw usage(`--${on} and --${off} conflict`);
+  return values[on] ? true : values[off] ? false : undefined;
+}
+
+const COMMANDS = {
+  async contact(args) {
+    const { values, positionals: [ref] } = parse(args, { type: str }, 1);
+    const q = values.type ? `?type=${enc(values.type)}` : '';
+    const c = await api('GET', `/v1/agents/${enc(ref)}/contact${q}`);
+    return values.json ? c : formatContact(c);
+  },
+
+  async agents(args) {
+    const { values } = parse(args, { space: str, node: str, tag: str, status: str, name: str }, 0);
+    const q = new URLSearchParams();
+    for (const k of ['space', 'node', 'tag', 'status', 'name']) if (values[k] !== undefined) q.set(k, values[k]);
+    const r = await api('GET', `/v1/agents${q.size ? `?${q}` : ''}`);
+    if (values.json) return r;
+    return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'STATUS'],
+      r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, a.status]));
+  },
+
+  async 'agent add'(args) {
+    const { values } = parse(args, {
+      ...AGENT_FIELDS, disabled: { type: 'boolean' }, 'no-resume': { type: 'boolean' }, 'no-relaunch': { type: 'boolean' },
+    }, 0);
+    required(values, ['space', 'name', 'kind', 'node', 'profile', 'cwd']);
+    const body = {
+      ...agentBody(values),
+      enabled: !values.disabled, resume: !values['no-resume'], relaunch_on_exit: !values['no-relaunch'],
+    };
+    const r = await api('POST', '/v1/agents', body);
+    return values.json ? r : `created ${r.agent.id} ${r.agent.name}`;
+  },
+
+  async 'agent edit'(args) {
+    const flags = {};
+    for (const f of ['enable', 'disable', 'resume', 'no-resume', 'relaunch', 'no-relaunch']) flags[f] = { type: 'boolean' };
+    const { values, positionals: [ref] } = parse(args, { ...AGENT_FIELDS, ...flags }, 1);
+    const body = agentBody(values);
+    const enabled = toggle(values, 'enable', 'disable');
+    const resume = toggle(values, 'resume', 'no-resume');
+    const relaunch = toggle(values, 'relaunch', 'no-relaunch');
+    if (enabled !== undefined) body.enabled = enabled;
+    if (resume !== undefined) body.resume = resume;
+    if (relaunch !== undefined) body.relaunch_on_exit = relaunch;
+    if (!Object.keys(body).length) throw usage('nothing to change');
+    const r = await api('PATCH', `/v1/agents/${enc(ref)}`, body);
+    return values.json ? r : `updated ${r.agent.id} revision ${r.agent.revision}`;
+  },
+
+  async 'agent retire'(args) {
+    const { values, positionals: [ref] } = parse(args, {}, 1);
+    const r = await api('POST', `/v1/agents/${enc(ref)}/retire`, {});
+    return values.json ? r : `retired ${r.agent.id} ${r.agent.name}`;
+  },
+
+  async adopt(args) {
+    const { values } = parse(args, { node: str, pane: str, space: str, name: str, profile: str }, 0);
+    required(values, ['node', 'pane', 'space', 'name', 'profile']);
+    const r = await api('POST', '/v1/agents/adopt', {
+      node: values.node, pane_id: values.pane, space: values.space, name: values.name, profile: values.profile,
+    });
+    return values.json ? r : `adopted ${r.agent.id} ${r.agent.name}`;
+  },
+
+  // The server stores config as given; only the node's channel plug-in reads it.
+  async 'channel add'(args) {
+    const { values, positionals: [ref] } = parse(args, { type: str, config: str, ord: str }, 1);
+    required(values, ['type', 'config']);
+    let config;
+    try { config = JSON.parse(values.config); } catch { config = undefined; }
+    if (config === null || typeof config !== 'object' || Array.isArray(config)) throw usage('--config must be a JSON object');
+    const body = { type: values.type, config };
+    if (values.ord !== undefined) {
+      if (!/^-?\d+$/.test(values.ord)) throw usage('--ord must be an integer');
+      body.ord = Number(values.ord);
+    }
+    const r = await api('POST', `/v1/agents/${enc(ref)}/channels`, body);
+    return values.json ? r : `added channel ${r.channel.id}`;
+  },
+
+  async 'channel rm'(args) {
+    const { positionals: [ref, id] } = parse(args, {}, 2);
+    await api('DELETE', `/v1/agents/${enc(ref)}/channels/${enc(id)}`);
+    return `removed channel ${id}`;
+  },
+
+  // Prints "<principal id> <token>": the server mints the principal's first token in the same call.
+  async 'principal add'(args) {
+    const { values } = parse(args, { type: str, name: str, scope: str }, 0);
+    required(values, ['type', 'name']);
+    const body = { type: values.type, name: values.name };
+    if (values.scope !== undefined) body.scope = values.scope;
+    const r = await api('POST', '/v1/principals', body);
+    return values.json ? r : `${r.principal.id} ${r.token.token}`;
+  },
+
+  async 'token create'(args) {
+    const { values } = parse(args, { principal: str, scope: str }, 0);
+    const body = {};
+    for (const k of ['principal', 'scope']) if (values[k] !== undefined) body[k] = values[k];
+    const r = await api('POST', '/v1/tokens', body);
+    return values.json ? r : r.token;
+  },
+
+  async 'grant add'(args) {
+    const { values } = parse(args, {
+      principal: str, claim: str, role: str, space: str, agent: str, tag: str, node: str, expires: str,
+    }, 0);
+    required(values, ['role']);
+    const body = { role: values.role };
+    if (exactlyOne(values, ['principal', 'claim']) === 'principal') {
+      Object.assign(body, { subject_type: 'principal', subject: { principal: values.principal } });
+    } else {
+      const m = /^([^:]+):([^=]+)=(.+)$/.exec(values.claim);
+      if (!m) throw usage('--claim must look like provider:claim=value');
+      Object.assign(body, { subject_type: 'claim', subject: { provider: m[1], claim: m[2], value: m[3] } });
+    }
+    const kind = exactlyOne(values, ['space', 'agent', 'tag', 'node']);
+    body.object_type = kind;
+    if (kind === 'space') body.object = { space: values.space };
+    if (kind === 'node') body.object = { node: values.node };
+    if (kind === 'agent') body.object = { agent: (await api('GET', `/v1/agents/${enc(values.agent)}`)).agent.id };
+    if (kind === 'tag') {
+      const [space, tag] = values.tag.split(':');
+      if (!space || !tag) throw usage('--tag must look like space:tag');
+      body.object = { space, tag };
+    }
+    if (values.expires !== undefined) body.expires_at = values.expires;
+    const r = await api('POST', '/v1/grants', body);
+    return values.json ? r : r.grant.id;
+  },
+
+  async 'grant rm'(args) {
+    const { positionals: [id] } = parse(args, {}, 1);
+    await api('DELETE', `/v1/grants/${enc(id)}`);
+    return `revoked grant ${id}`;
+  },
+};
+
+async function main(argv) {
+  if (['-h', '--help', 'help'].includes(argv[0])) return void process.stdout.write(`${USAGE}\n`);
+  const pick = (k) => (Object.hasOwn(COMMANDS, k) ? COMMANDS[k] : undefined);
+  const two = pick(`${argv[0]} ${argv[1]}`);
+  const [fn, args] = two ? [two, argv.slice(2)] : [pick(argv[0]), argv.slice(1)];
+  if (!fn) throw usage(argv.length ? `unknown command: ${argv.join(' ')}` : 'no command');
+  const out = await fn(args);
+  process.stdout.write(typeof out === 'string' ? `${out}\n` : `${JSON.stringify(out, null, 2)}\n`);
+}
+
+main(process.argv.slice(2)).catch((err) => {
+  process.stderr.write(`rostr: ${err.message}\n`);
+  process.exitCode = err instanceof CliError ? err.code : 1;
+});
