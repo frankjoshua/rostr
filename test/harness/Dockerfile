@@ -21,7 +21,7 @@ COPY shared ./shared
 COPY server ./server
 COPY web ./web
 COPY node ./node
-COPY plugin ./plugin
+COPY herdr-plugin ./herdr-plugin
 COPY bin ./bin
 COPY test ./test
 # The host checkout's modes depend on its umask; the harness user must read and run everything.

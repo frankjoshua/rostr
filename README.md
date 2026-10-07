@@ -50,57 +50,83 @@ flowchart LR
 - **Status page.** `GET /` serves a read-only page: every agent with its status and channels, the
   computers, copyable herdr commands and the live event stream. Paste a token to use it.
 
-## Quick start
+## Set up
 
-Requirements: Node.js 22 (or Docker) for the server; herdr ≥ 0.8.2 and Node.js 22 on each computer.
+You need Node.js 22 (or Docker) for the server, and herdr ≥ 0.8.2 plus Node.js 22 on each computer that
+runs agents. The server can run anywhere the computers can reach; one computer can do both.
 
-**1. Run the server.**
+### 1. Run the server (once)
 
 ```bash
 git clone <this repo> rostr && cd rostr
 ROSTR_SPACES="personal:Personal,work:Work" docker compose -f deploy/docker-compose.yml up -d --build
-docker exec rostr node server/index.js init --owner alice     # prints the owner token once
+docker exec rostr node server/index.js init --owner alice     # prints the owner token once: keep it
 ```
 
 Without Docker: `npm ci`, then `ROSTR_DB=rostr.db node server/index.js init --owner alice` and
-`ROSTR_DB=rostr.db node server/index.js`. Put it behind a TLS proxy with WebSocket support and a read
-timeout above 20 s if nodes connect from other machines.
+`ROSTR_DB=rostr.db node server/index.js`. If computers connect from elsewhere, put it behind a TLS proxy
+with WebSocket support and a read timeout above 20 s. Check: `curl -s https://rostr.example.net/health`.
 
-**2. Enrol a computer.**
+### 2. Add rostr to each computer's herdr
+
+Run these on the computer, with `ROSTR_URL` and an owner token in `ROSTR_TOKEN`. Nothing here restarts
+herdr or touches the agents already running in it.
+
+1. **Get the client.**
+   ```bash
+   git clone <this repo> ~/rostr && cd ~/rostr && npm ci
+   ln -s ~/rostr/bin/rostr ~/.local/bin/rostr      # optional: the CLI on PATH
+   ```
+2. **Register the computer** and write its config (the node token is printed once):
+   ```bash
+   curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
+     -d '{"name":"workstation","ssh_target":"alice@workstation"}' "$ROSTR_URL/v1/nodes"   # → {id, token}
+   bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>   # writes ~/.config/rostr/node.toml + node.token
+   ```
+3. **Say what it runs.** In `~/.config/rostr/node.toml`, set `accepted_spaces` and add one
+   `[profiles.<name>]` per way you launch an agent (see [Configuration](#configuration)).
+4. **Stop herdr restoring agents itself**, so agents come back with your profiles rather than a bare
+   `claude --resume`:
+   ```toml
+   # ~/.config/herdr/config.toml
+   [session]
+   resume_agents_on_restore = false
+   ```
+5. **Install herdr's agent integrations** for the kinds you run, so herdr reports each agent's session and
+   rostr can resume it: `herdr integration install claude` (and `omp`, `codex`, `pi`).
+6. **Link the herdr plugin and start the client now.** The plugin's startup hook starts `rostr-node` with
+   every herdr server; the `reconcile` action starts it right away, so herdr needn't restart:
+   ```bash
+   herdr plugin link ~/rostr/herdr-plugin
+   herdr plugin action invoke reconcile --plugin rostr
+   ```
+7. **Check.** `~/.local/state/herdr/plugins/rostr/loop.log` shows `connected to …` and passes, and the
+   computer's `state` is `online` in `curl -s -H "authorization: Bearer $ROSTR_TOKEN" $ROSTR_URL/v1/nodes`.
+
+To remove rostr from a computer: `herdr plugin unlink rostr`, then stop the client with `kill $(jq -r .pid
+~/.local/state/herdr/plugins/rostr/loop.pid)`. Its agents keep running; herdr just stops being reconciled.
+
+### 3. Add agents
 
 ```bash
-export ROSTR_URL=https://rostr.example.net ROSTR_TOKEN=<owner token>
-curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"workstation","ssh_target":"alice@workstation"}' $ROSTR_URL/v1/nodes   # → {id, token}
-bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>     # writes ~/.config/rostr/node.toml
+rostr agent add --space work --name reviewer --kind claude --node <node id> --profile claude --cwd ~/src/app
+rostr agents
+rostr contact reviewer
 ```
 
-Edit `~/.config/rostr/node.toml`: list the spaces this computer runs agents for and its launch
-profiles (see [Configuration](#configuration)). Then turn off herdr's own agent restore, so agents
-start with your profiles rather than a bare `claude --resume`:
+Agents already running in herdr can be adopted instead: `rostr adopt --node <id> --pane w3:p1 --space work
+--name reviewer --profile claude`. (The herdr action *rostr: adopt this pane* does the same when
+`ROSTR_TOKEN` is set in herdr's environment.)
 
-```toml
-# ~/.config/herdr/config.toml
-[session]
-resume_agents_on_restore = false
-```
+### Agent skill
 
-and link the plugin, whose startup hook starts `rostr-node` with every herdr server:
+[`skills/rostr/SKILL.md`](skills/rostr/SKILL.md) teaches coding agents to use rostr: find and reach agents,
+change them, read usage, add rostr to a computer and troubleshoot it. It is optional; install it into
+your agents with:
 
 ```bash
-herdr plugin link "$PWD/plugin"
+npx skills add ~/rostr --skill rostr -g -y
 ```
-
-**3. Add agents.**
-
-```bash
-bin/rostr agent add --space work --name reviewer --kind claude --node <node id> --profile claude --cwd ~/src/app
-bin/rostr agents
-bin/rostr contact reviewer
-```
-
-Agents already running in herdr can be adopted instead: `bin/rostr adopt --node <id> --pane w3:p1
---space work --name reviewer --profile claude`, or the herdr action *rostr: adopt this pane*.
 
 ## CLI
 
@@ -231,5 +257,6 @@ herdr session and checks they survive a herdr kill. GitHub Actions runs the unit
 harness on every push and pull request.
 
 Layout: `shared/` (pure policy: reconcile, access, names, kinds), `server/` (API, WebSocket hub,
-SQLite model), `node/` (the client: loop, herdr adapters, channel plug-ins), `plugin/` (herdr plugin
-manifest), `bin/` (CLI and `rostr-node`), `web/` (status page), `deploy/` (Docker), `test/harness/`.
+SQLite model), `node/` (the client: loop, herdr adapters, channel plug-ins), `herdr-plugin/` (the herdr
+plugin manifest: startup hook and actions that run `node/`), `bin/` (CLI and `rostr-node`), `web/` (status
+page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.

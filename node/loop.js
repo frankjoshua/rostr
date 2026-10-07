@@ -34,7 +34,7 @@ function main() {
   const versions = {
     node: require('../package.json').version,
     herdr: herdr.version(),
-    plugin: TOML.parse(fs.readFileSync(path.join(__dirname, '../plugin/herdr-plugin.toml'), 'utf8')).version,
+    plugin: TOML.parse(fs.readFileSync(path.join(__dirname, '../herdr-plugin/herdr-plugin.toml'), 'utf8')).version,
   };
 
   writeJson('loop.pid', { pid: process.pid, socket: socketPath, since: new Date().toISOString() });

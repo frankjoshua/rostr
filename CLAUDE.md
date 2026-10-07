@@ -10,7 +10,7 @@ environment, which stay out of this repo.
   `/`, no build, read-only) and only calls the API; anything that changes
   agents goes through the API and the `rostr` CLI.
 - The server is herdr-agnostic and channel-agnostic: channel settings are an
-  opaque JSON `config` it stores but never reads. Only `node/` and `plugin/`
+  opaque JSON `config` it stores but never reads. Only `node/` and `herdr-plugin/`
   may call herdr; only `node/channels/` interprets channel configs.
 - rostr never sends prompts or carries messages, and never starts, stops or
   restarts herdr. The node keeps agents attached to their configured channels

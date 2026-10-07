@@ -48,7 +48,7 @@ up() {
   [ ! -e "$DIR" ] || { echo "trial already exists in $DIR (test/harness/trial down first)"; exit 1; }
   mkdir -p "$XDG_CONFIG_HOME/herdr" "$XDG_STATE_HOME" "$DIR/agents/omp" "$DIR/agents/quiet" "$DIR/agents/claude" "$DIR/identities" "$DIR/marks"
   printf '[session]\nresume_agents_on_restore = false\n' >"$XDG_CONFIG_HOME/herdr/config.toml"
-  "$HERDR" plugin link "$ROOT/plugin" >/dev/null
+  "$HERDR" plugin link "$ROOT/herdr-plugin" >/dev/null
 
   say "rostr server on :$PORT ($SERVER_UNIT)"
   (umask 077; ROSTR_DB=$DIR/rostr.db ROSTR_SPACES='personal:Personal' node "$ROOT/server/index.js" init --owner trial | jq -r .token >"$DIR/owner.token")

@@ -89,7 +89,7 @@ scope = false
 EOF
   node "$ROOT/bin/rostr-node" enroll "$URL" "$NODE_ID" "$(jq -r .token <<<"$node")" >/dev/null
   printf '[session]\nresume_agents_on_restore = false\n' >"$HOME/.config/herdr/config.toml"
-  herdr plugin link "$ROOT/plugin" >/dev/null
+  herdr plugin link "$ROOT/herdr-plugin" >/dev/null
 }
 identity() { echo "BUZZ_CHANNEL=chan-$1" >"$HOME/.config/buzz-acp/agents/$1.env"; } # <name>: a pinned Buzz identity
 
