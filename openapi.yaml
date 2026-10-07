@@ -18,6 +18,7 @@ tags:
   - name: channels
   - name: nodes
   - name: events
+  - name: usage
   - name: ops
 paths:
   /v1/me:
@@ -516,6 +517,11 @@ paths:
         `Last-Event-ID` the stream first replays the visible events after that seq, then follows live.
         Comment lines (`: rostr`, `: ping` every 25 s) keep the connection open. Visibility uses the
         caller's grants as of connecting.
+
+        When a node report changes token usage, the stream also carries an ephemeral frame
+        `event: usage` with `data: <UsageFrame as JSON>` and no `id:` line: the per-agent change since
+        the previous stored values, only for agents the caller can see. Usage frames are not in the
+        event log and are never replayed; read totals from `GET /v1/usage`.
       parameters:
         - { name: since, in: query, schema: { type: integer, minimum: 0 }, description: Replay events after this seq first. Wins over Last-Event-ID. }
         - { name: Last-Event-ID, in: header, schema: { type: string }, description: Set by EventSource on reconnect; same as `since`. }
@@ -526,9 +532,39 @@ paths:
             text/event-stream:
               schema:
                 type: string
-                description: SSE frames whose `data` is an `Event`.
+                description: 'SSE frames whose `data` is an `Event`, or a `UsageFrame` for `event: usage`.'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/usage:
+    get:
+      tags: [usage]
+      operationId: getUsage
+      summary: Token usage and cost of the agents the caller can see, summed over hourly buckets
+      description: |
+        Nodes report full totals per (agent, session, role, name, model, UTC hour); this sums the buckets
+        whose hour starts in [`from`, `to`) per the `by` keys. Retired agents are included. Buckets older
+        than `ROSTR_USAGE_RETENTION_DAYS` (400) are pruned.
+      parameters:
+        - { name: from, in: query, schema: { type: string }, description: ISO time; default `to` minus 24 h. }
+        - { name: to, in: query, schema: { type: string }, description: ISO time; default now. }
+        - { name: space, in: query, schema: { type: string }, description: Space id or slug. }
+        - { name: agent, in: query, schema: { type: string }, description: Agent id or unique name. }
+        - { name: node, in: query, schema: { type: string }, description: Id or name of the node that reported the usage. }
+        - name: by
+          in: query
+          schema: { type: string, default: agent }
+          description: Comma list of `agent`, `space`, `node`, `role`, `name`, `model`, `hour`, `session`; rows carry those keys.
+      responses:
+        '200':
+          description: The summed rows, ordered by the `by` keys.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UsagePage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /health:
     get:
       tags: [ops]
@@ -546,7 +582,10 @@ paths:
       tags: [ops]
       operationId: getMetrics
       summary: Prometheus gauges
-      description: '`rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds` (-1 never seen), `rostr_conflicts`, `rostr_untracked`, `rostr_channels`.'
+      description: |
+        `rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds` (-1 never seen), `rostr_conflicts`,
+        `rostr_untracked`, `rostr_channels`, and over the retained usage buckets `rostr_usage_tokens_total{space,agent,role,type}`
+        (type input, output, cache_read, cache_write, reasoning) and `rostr_usage_cost_usd_total{space,agent,role}` (known costs).
       security: []
       responses:
         '200':
@@ -1093,6 +1132,82 @@ components:
         events: { type: array, items: { $ref: '#/components/schemas/Event' } }
         next: { type: integer, description: Last seq scanned; pass as `since` for the next page. }
 
+    # ---- usage
+    UsageRole: { type: string, enum: [main, advisor, subagent, helper] }
+    UsageRow:
+      description: One group of summed buckets. Carries only the keys named in `by` (`agent` → `agent_id` and `agent`, `node` → `node_id` and `node`).
+      type: object
+      additionalProperties: false
+      required: [input, output, cache_read, cache_write, reasoning, cost, cost_complete]
+      properties:
+        agent_id: { type: string }
+        agent: { type: string, description: Agent name. }
+        space: { type: string, description: Space slug of the agent. }
+        node_id: { type: string, description: The node that reported the usage. }
+        node: { type: string, description: Its name. }
+        role: { $ref: '#/components/schemas/UsageRole' }
+        name: { type: [string, 'null'], description: 'Advisor or subagent name, helper purpose; null for main.' }
+        model: { type: [string, 'null'] }
+        hour: { type: string, description: 'UTC hour start, ISO.' }
+        session: { type: string, description: Session ref or file path on the node. }
+        input: { type: integer, minimum: 0, description: Fresh input tokens (cache reads and writes excluded). }
+        output: { type: integer, minimum: 0 }
+        cache_read: { type: integer, minimum: 0 }
+        cache_write: { type: integer, minimum: 0 }
+        reasoning: { type: integer, minimum: 0 }
+        cost: { type: number, minimum: 0, description: USD; the sum of known costs. }
+        cost_complete: { type: boolean, description: False when any summed bucket had no known cost. }
+    UsagePage:
+      type: object
+      additionalProperties: false
+      required: [from, to, by, rows]
+      properties:
+        from: { type: string }
+        to: { type: string }
+        by: { type: array, items: { type: string, enum: [agent, space, node, role, name, model, hour, session] } }
+        rows: { type: array, items: { $ref: '#/components/schemas/UsageRow' } }
+    UsageFrame:
+      description: '`data` of an ephemeral `event: usage` frame on /v1/stream: per agent, the change since the previous stored values (an unknown cost counts as 0).'
+      type: object
+      additionalProperties: false
+      required: [node_id, agents]
+      properties:
+        node_id: { type: string }
+        agents:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [agent_id, space_id, input, output, cache_read, cache_write, reasoning, cost]
+            properties:
+              agent_id: { type: string }
+              space_id: { type: string }
+              input: { type: integer }
+              output: { type: integer }
+              cache_read: { type: integer }
+              cache_write: { type: integer }
+              reasoning: { type: integer }
+              cost: { type: number }
+    UsageItem:
+      description: |
+        One bucket in `NodeReport.usage`: the FULL total for its key (agent_id, session, role, name, model, hour), never a
+        delta; a resend replaces the stored bucket. Items for other nodes' or retired agents, and malformed items, are dropped.
+      type: object
+      required: [agent_id, session, role, name, model, hour, input, output, cache_read, cache_write, reasoning, cost]
+      properties:
+        agent_id: { type: string }
+        session: { type: string, minLength: 1, description: Session ref or file path. }
+        role: { $ref: '#/components/schemas/UsageRole' }
+        name: { type: [string, 'null'], description: 'Advisor or subagent name, helper purpose; null for main.' }
+        model: { type: [string, 'null'] }
+        hour: { type: string, description: 'UTC hour start, ISO (e.g. 2026-10-06T23:00:00Z); other times are dropped.' }
+        input: { type: integer, minimum: 0, description: Fresh input tokens (cache reads and writes excluded). }
+        output: { type: integer, minimum: 0 }
+        cache_read: { type: integer, minimum: 0 }
+        cache_write: { type: integer, minimum: 0 }
+        reasoning: { type: integer, minimum: 0 }
+        cost: { type: [number, 'null'], minimum: 0, description: USD; null when unknown. }
+
     # ---- ops
     Health:
       type: object
@@ -1249,6 +1364,10 @@ components:
               agent_id: { type: [string, 'null'] }
               type: { type: string, enum: [launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited] }
               detail: { type: object }
+        usage:
+          description: Token usage buckets that changed since the last delivered report.
+          type: array
+          items: { $ref: '#/components/schemas/UsageItem' }
     NodeAck:
       description: node → server, after applying a desired state.
       type: object

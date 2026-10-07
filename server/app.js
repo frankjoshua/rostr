@@ -4,6 +4,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { resolvePrincipal } = require('./auth');
 const { STATUS, RostrError, fail } = require('./model/errors');
+const { TOKENS } = require('./model/usage');
 
 const MAX_BODY = 1_000_000;
 const SSE_KEEPALIVE_MS = 25_000; // below the proxy read timeout (spec §11: ≥ 120 s)
@@ -35,6 +36,7 @@ function routes(model) {
     ['POST', '/v1/grants', ({ caller, body }) => model.issueGrant(caller, body), 201],
     ['DELETE', '/v1/grants/:id', ({ caller, params }) => model.revokeGrant(caller, params.id), 204],
     ['GET', '/v1/events', ({ caller, query }) => model.visibleEvents(caller, query)],
+    ['GET', '/v1/usage', ({ caller, query }) => model.listUsage(caller, query)],
   ].map(([method, path, handler, status = 200]) => {
     const keys = [];
     const re = new RegExp(`^${path.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; })}$`);
@@ -61,7 +63,8 @@ function readJson(req) {
 // GET /metrics: the model's figures as Prometheus text (spec §9).
 const label = (v) => String(v ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 const labels = (o) => `{${Object.entries(o).map(([k, v]) => `${k}="${label(v)}"`).join(',')}}`;
-function prometheus({ agents, nodes, channels }) {
+// The usage totals are gauges: retention drops old buckets, so they are not monotonic counters.
+function prometheus({ agents, nodes, channels, usage }) {
   const series = (name, rows, value, keys) => [`# TYPE ${name} gauge`, ...rows.map((r) => `${name}${labels(Object.fromEntries(keys.map((k) => [k, r[k]])))} ${value(r)}`)];
   return `${[
     ...series('rostr_agent_up', agents, (a) => (a.up ? 1 : 0), ['space', 'agent_id', 'name', 'node', 'kind']),
@@ -70,6 +73,8 @@ function prometheus({ agents, nodes, channels }) {
     ...series('rostr_conflicts', nodes, (n) => n.conflicts, ['node']),
     ...series('rostr_untracked', nodes, (n) => n.untracked, ['node']),
     ...series('rostr_channels', channels, (c) => c.count, ['type', 'state']),
+    ...series('rostr_usage_tokens_total', usage.flatMap((u) => TOKENS.map((type) => ({ ...u, type, value: u[type] }))), (u) => u.value, ['space', 'agent', 'role', 'type']),
+    ...series('rostr_usage_cost_usd_total', usage, (u) => u.cost, ['space', 'agent', 'role']),
   ].join('\n')}\n`;
 }
 
@@ -90,6 +95,7 @@ function createApp({ db, model, opts = {} }) {
   }
 
   // SSE of the event log, filtered per caller. ?since= (or Last-Event-ID) replays from that seq first.
+  // Usage frames are live only: no id, never stored or replayed.
   function stream(req, res, caller, query) {
     res.writeHead(200, { ...corsHeaders(req), 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     res.write(': rostr\n\n');
@@ -106,8 +112,12 @@ function createApp({ db, model, opts = {} }) {
     }
     // ponytail: visibility uses the caller's grants as of connecting; reconnect to pick up new grants.
     const unsubscribe = model.subscribe((e) => { if (e.seq > since && model.eventVisible(caller, e)) write(e); });
+    const unsubscribeUsage = model.subscribeUsage((frame) => {
+      const visible = model.usageFrameFor(caller, frame);
+      if (visible) res.write(`event: usage\ndata: ${JSON.stringify(visible)}\n\n`);
+    });
     const keepalive = setInterval(() => res.write(': ping\n\n'), SSE_KEEPALIVE_MS);
-    req.on('close', () => { unsubscribe(); clearInterval(keepalive); });
+    req.on('close', () => { unsubscribe(); unsubscribeUsage(); clearInterval(keepalive); });
   }
 
   // Static files read per request, so an edit shows without a restart; not_found when the image ships without them.

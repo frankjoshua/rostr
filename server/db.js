@@ -132,6 +132,26 @@ CREATE TABLE IF NOT EXISTS report_cursors (
   node_id TEXT PRIMARY KEY REFERENCES nodes(id),
   result_seq INTEGER NOT NULL
 );
+-- Token usage bucket totals as nodes report them; a report replaces a bucket. name and model are '' for none
+-- (they are key columns). hour is the UTC hour start, ISO with Z.
+CREATE TABLE IF NOT EXISTS usage (
+  node_id TEXT NOT NULL REFERENCES nodes(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  session TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('main','advisor','subagent','helper')),
+  name TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  hour TEXT NOT NULL,
+  input INTEGER NOT NULL,
+  output INTEGER NOT NULL,
+  cache_read INTEGER NOT NULL,
+  cache_write INTEGER NOT NULL,
+  reasoning INTEGER NOT NULL,
+  cost REAL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (agent_id, session, role, name, model, hour)
+);
+CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
 `;
 
 function openDb(path = ':memory:') {

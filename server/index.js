@@ -43,8 +43,9 @@ function serve() {
   };
   const server = createApp({ db, model, opts });
   const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db, opts) });
-  const retentionDays = Number(process.env.ROSTR_EVENT_RETENTION_DAYS || 90);
-  const prune = () => model.pruneEvents(retentionDays);
+  const eventDays = Number(process.env.ROSTR_EVENT_RETENTION_DAYS || 90);
+  const usageDays = Number(process.env.ROSTR_USAGE_RETENTION_DAYS || 400);
+  const prune = () => { model.pruneEvents(eventDays); model.pruneUsage(usageDays); };
   prune();
   setInterval(prune, DAY_MS).unref();               // ponytail: "nightly" = every 24 h from start
   setInterval(() => model.sweepNodes(), SWEEP_MS).unref();

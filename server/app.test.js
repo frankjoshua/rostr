@@ -182,6 +182,48 @@ test('SSE hides events the caller may not see', async () => {
   ac.abort();
 });
 
+test('a report that changes usage: an ephemeral usage frame for callers who see the agent; /v1/usage and /metrics sum it', async () => {
+  const metered = (await call('POST', '/v1/agents', agentBody({ name: 'metered' }))).body.agent;
+  const { body: stranger } = await call('POST', '/v1/principals', { type: 'person', name: 'outsider' });
+  const open = async (token) => {
+    const ac = new AbortController();
+    const res = await fetch(`${base}/v1/stream`, { headers: { authorization: `Bearer ${token}` }, signal: ac.signal });
+    const reader = res.body.getReader();
+    let text = '';
+    return { ac, until: async (s) => { while (!text.includes(s)) text += Buffer.from((await reader.read()).value).toString(); return text; } };
+  };
+  const mine = await open(boot.token);
+  const theirs = await open(stranger.token.token);
+  await Promise.all([mine.until(': rostr'), theirs.until(': rostr')]);
+  const hour = new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000).toISOString();
+  const item = (o) => ({ agent_id: metered.id, session: '/s/m.jsonl', role: 'main', name: null, model: 'sonnet', hour,
+    input: 10, output: 2, cache_read: 0, cache_write: 0, reasoning: 0, cost: 0.1, ...o });
+  model.applyReport(office.id, { usage: [item()] });
+  model.applyReport(office.id, { usage: [item({ input: 25, cost: null })] });
+  await call('POST', '/v1/tokens', {}, stranger.token.token);   // an event the stranger may see, after the usage frames
+
+  const text = await mine.until('"input":15');
+  const frames = text.split('\n\n').filter((f) => f.startsWith('event: usage\n'));
+  assert.deepEqual(frames.map((f) => JSON.parse(/^data: (.*)$/m.exec(f)[1])), [
+    { node_id: office.id, agents: [{ agent_id: metered.id, space_id: metered.space_id, input: 10, output: 2, cache_read: 0, cache_write: 0, reasoning: 0, cost: 0.1 }] },
+    { node_id: office.id, agents: [{ agent_id: metered.id, space_id: metered.space_id, input: 15, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, cost: -0.1 }] },
+  ]);
+  assert.ok(!/^id: /m.test(frames.join('\n')), 'usage frames carry no id');
+  assert.ok(!(await theirs.until('event: credential_added')).includes('event: usage'));
+  mine.ac.abort();
+  theirs.ac.abort();
+
+  const usage = await call('GET', `/v1/usage?agent=${metered.id}&by=agent,model`);
+  assert.equal(usage.status, 200);
+  assert.deepEqual(usage.body.rows, [{ agent_id: metered.id, agent: 'metered', model: 'sonnet', input: 25, output: 2, cache_read: 0, cache_write: 0,
+    reasoning: 0, cost: 0, cost_complete: false }]);
+  assert.equal((await call('GET', '/v1/usage?by=colour')).status, 400);
+  assert.deepEqual((await call('GET', '/v1/usage', undefined, stranger.token.token)).body.rows, []);
+  const metrics = (await call('GET', '/metrics', undefined, null)).body;
+  assert.match(metrics, /^rostr_usage_tokens_total\{space="work",agent="metered",role="main",type="input"\} 25$/m);
+  assert.match(metrics, /^rostr_usage_cost_usd_total\{space="work",agent="metered",role="main"\} 0$/m);
+});
+
 test('a null or non-object JSON body and a malformed path are 400, never 500', async () => {
   for (const path of ['/v1/spaces', '/v1/nodes', '/v1/tokens', '/v1/principals', '/v1/grants', '/v1/agents/adopt']) {
     for (const body of ['null', '[]', '7']) {

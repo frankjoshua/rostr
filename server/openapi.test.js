@@ -309,6 +309,31 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(204, 'DELETE', '/v1/agents/{ref}/channels/{id}', { params: { ref: reviewer.id, id: buzz.id } });
   await expect(404, 'DELETE', '/v1/agents/{ref}/channels/{id}', { params: { ref: reviewer.id, id: buzz.id } });
 
+  // -- usage: a report carrying usage, its ephemeral stream frame, the summed page, the metrics
+  const live = new AbortController();
+  const liveReader = (await fetch(`${base}/v1/stream`, { headers: { authorization: `Bearer ${boot.token}` }, signal: live.signal })).body.getReader();
+  let liveText = '';
+  const liveUntil = async (re) => { while (!re.test(liveText)) liveText += Buffer.from((await liveReader.read()).value).toString(); return re.exec(liveText); };
+  await liveUntil(/^: rostr$/m);
+  const hour = new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000).toISOString().replace('.000Z', 'Z');
+  const session = '/home/alice/.claude/projects/-home-alice-src-app/S1.jsonl';
+  const bucket = (o = {}) => ({ agent_id: reviewer.id, session, role: 'main', name: null, model: 'claude-sonnet-5-5', hour,
+    input: 19728, output: 147, cache_read: 12416, cache_write: 0, reasoning: 10, cost: 0.217, ...o });
+  node.send('NodeReport', report({ sessions: [], results: [], usage: [bucket(),
+    bucket({ role: 'subagent', name: 'Explore', model: 'claude-haiku-5', session: session.replace('.jsonl', '/subagents/a1.jsonl'), cost: null })] }));
+  const [, frameText, frameData] = await liveUntil(/(?:^|\n\n)(event: usage\ndata: (.*)\n\n)/);
+  live.abort();
+  assert.ok(!/^id: /m.test(frameText), 'a usage frame has no id');
+  const usageFrame = JSON.parse(frameData);
+  validate(schemaOf('UsageFrame'), usageFrame, 'GET /v1/stream usage frame');
+  assert.deepEqual(usageFrame.agents.map((a) => [a.agent_id, a.input, a.cost]), [[reviewer.id, 2 * 19728, 0.217]]);
+  const usageAll = await expect(200, 'GET', '/v1/usage', { query: `?by=agent,space,node,role,name,model,hour,session&space=work&agent=reviewer&node=workstation&from=${hour}` });
+  assert.deepEqual(usageAll.rows.map((r) => [r.role, r.name, r.model, r.cost_complete]), [['main', null, 'claude-sonnet-5-5', true], ['subagent', 'Explore', 'claude-haiku-5', false]]);
+  assert.deepEqual((await expect(200, 'GET', '/v1/usage')).rows.map((r) => [r.agent, r.input, r.cost, r.cost_complete]), [['reviewer', 2 * 19728, 0.217, false]]);
+  await expect(400, 'GET', '/v1/usage', { query: '?by=colour' });
+  await expect(404, 'GET', '/v1/usage', { query: '?space=nope' });
+  assert.match(await expect(200, 'GET', '/metrics', { token: null }), /^rostr_usage_tokens_total\{space="work",agent="reviewer",role="subagent",type="input"\} 19728$/m);
+
   // -- events: the page and the stream
   const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });
   const types = new Set(page.events.map((e) => e.type));

@@ -118,7 +118,7 @@ function nodesModel(ctx) {
     }));
     const conflicts = list(report.conflicts).filter((c) => own(c?.agent_id) && Array.isArray(c.pane_ids))
       .map((c) => ({ agent_id: c.agent_id, pane_ids: c.pane_ids.map(String) }));
-    m.tx(() => {
+    const usage = m.tx(() => {
       const at = now();
       const event = (type, agentId, data) => m.append({ type, actor_id: nodeId, node_id: nodeId, agent_id: agentId,
         space_id: agentId ? agents.get(agentId).space_id : null, data });
@@ -132,7 +132,9 @@ function nodesModel(ctx) {
       recordSessions(agents, list(report.sessions), event);
       recordResults(nodeId, list(report.results), own, event);
       applyChannelChanges(nodeId, agents, list(report.channel_changes), at, event);
+      return m.recordUsage(nodeId, agents, list(report.usage));
     });
+    if (usage) m.publishUsage(usage); // after the commit, like events
   }
 
   // spec §6.3: the node changes what should be only from a deliberate action it saw in herdr (a Buzz bridge
@@ -372,6 +374,7 @@ function nodesModel(ctx) {
         untracked: db.prepare('SELECT COUNT(*) c FROM instances WHERE node_id = ? AND agent_id IS NULL AND kind IS NOT NULL').get(n.id).c,
       })),
       channels: [...channelCounts].sort().map(([k, count]) => { const [type, state] = k.split('\u0000'); return { type, state, count }; }),
+      usage: m.usageMetrics(),
     };
   }
 

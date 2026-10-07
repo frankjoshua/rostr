@@ -6,6 +6,8 @@ const { parseArgs } = require('node:util');
 const USAGE = `usage:
   rostr contact <ref> [--type herdr-pane|buzz] [--json]
   rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
+  rostr usage [--since 24h|7d|ISO] [--until ISO] [--space s] [--agent ref] [--node id]
+              [--by agent,space,node,role,name,model,hour,session] [--json]
   rostr agent add --space s --name n --kind k --node id --profile p --cwd dir
                   [--label l] [--tag t]... [--notes x] [--disabled] [--no-resume] [--no-relaunch] [--json]
   rostr agent edit <ref> [--name n] [--space s] [--kind k] [--node id] [--profile p] [--cwd dir]
@@ -119,6 +121,33 @@ function toggle(values, on, off) {
   return values[on] ? true : values[off] ? false : undefined;
 }
 
+// "30m", "24h", "7d", "2w" ago, or an ISO time → ISO.
+const AGO_MS = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+function timeArg(value, flag) {
+  const ago = /^(\d+)([mhdw])$/.exec(value);
+  const ms = ago ? Date.now() - Number(ago[1]) * AGO_MS[ago[2]] : Date.parse(value);
+  if (Number.isNaN(ms)) throw usage(`${flag} must be like 24h, 7d or an ISO time`);
+  return new Date(ms).toISOString();
+}
+
+// One row per group, then a total. COST sums known prices; "+" marks a group with usage of unknown price.
+const USAGE_KEYS = { agent: ['AGENT', (r) => r.agent], node: ['NODE', (r) => r.node] };
+const TOKEN_FIELDS = ['input', 'output', 'cache_read', 'cache_write', 'reasoning'];
+function formatUsage(r) {
+  const keys = r.by.map((k) => USAGE_KEYS[k] || [k.toUpperCase(), (row) => row[k]]);
+  const cost = (row) => `$${row.cost.toFixed(2)}${row.cost_complete ? '' : '+'}`;
+  const line = (row, labels) => [...labels, ...TOKEN_FIELDS.map((k) => row[k]), cost(row)];
+  const rows = r.rows.map((row) => line(row, keys.map(([, get]) => get(row))));
+  if (r.rows.length > 1) {
+    const total = { cost: 0, cost_complete: r.rows.every((row) => row.cost_complete) };
+    for (const k of [...TOKEN_FIELDS, 'cost']) total[k] = r.rows.reduce((sum, row) => sum + row[k], 0);
+    rows.push(line(total, keys.map((_, i) => (i ? '' : 'TOTAL'))));
+  }
+  const out = [`${r.from} – ${r.to}`, table([...keys.map(([h]) => h), 'INPUT', 'OUTPUT', 'CACHE_READ', 'CACHE_WRITE', 'REASONING', 'COST'], rows)];
+  if (r.rows.some((row) => !row.cost_complete)) out.push('+ includes usage without a known price');
+  return out.join('\n');
+}
+
 const COMMANDS = {
   async contact(args) {
     const { values, positionals: [ref] } = parse(args, { type: str }, 1);
@@ -135,6 +164,16 @@ const COMMANDS = {
     if (values.json) return r;
     return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'STATUS'],
       r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, a.status]));
+  },
+
+  async usage(args) {
+    const { values } = parse(args, { since: str, until: str, space: str, agent: str, node: str, by: str }, 0);
+    const q = new URLSearchParams();
+    if (values.since !== undefined) q.set('from', timeArg(values.since, '--since'));
+    if (values.until !== undefined) q.set('to', timeArg(values.until, '--until'));
+    for (const k of ['space', 'agent', 'node', 'by']) if (values[k] !== undefined) q.set(k, values[k]);
+    const r = await api('GET', `/v1/usage${q.size ? `?${q}` : ''}`);
+    return values.json ? r : formatUsage(r);
   },
 
   async 'agent add'(args) {

@@ -218,3 +218,42 @@ test('channel rm deletes the channel', async () => {
   assert.equal(r.stdout, `removed channel ${CHAN}\n`);
   assert.equal(requests[0].method, 'DELETE');
 });
+
+const USAGE_PAGE = {
+  from: '2026-10-05T00:00:00.000Z', to: '2026-10-06T00:00:00.000Z', by: ['agent', 'role'],
+  rows: [
+    { agent_id: CIO, agent: 'CIO', role: 'main', input: 19728, output: 147, cache_read: 12416, cache_write: 0, reasoning: 10, cost: 0.217, cost_complete: true },
+    { agent_id: CIO, agent: 'CIO', role: 'subagent', input: 100, output: 3, cache_read: 0, cache_write: 50, reasoning: 0, cost: 0, cost_complete: false },
+  ],
+};
+
+test('usage sends the window and filters and prints a table with a total; + marks unknown prices', async () => {
+  routes['GET /v1/usage?from=2026-10-05T00%3A00%3A00.000Z&to=2026-10-06T00%3A00%3A00.000Z&space=work&agent=CIO&node=workstation&by=agent%2Crole'] = [200, USAGE_PAGE];
+  const r = await run(['usage', '--since', '2026-10-05T00:00:00Z', '--until', '2026-10-06T00:00:00Z', '--space', 'work', '--agent', 'CIO',
+    '--node', 'workstation', '--by', 'agent,role']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, [
+    '2026-10-05T00:00:00.000Z – 2026-10-06T00:00:00.000Z',
+    'AGENT  ROLE      INPUT  OUTPUT  CACHE_READ  CACHE_WRITE  REASONING  COST',
+    'CIO    main      19728  147     12416       0            10         $0.22',
+    'CIO    subagent  100    3       0           50           0          $0.00+',
+    'TOTAL            19828  150     12416       50           10         $0.22+',
+    '+ includes usage without a known price',
+    '',
+  ].join('\n'));
+});
+
+test('usage --since 7d asks from seven days ago; a bad --since is a usage error and sends nothing', async () => {
+  routes['GET /v1/usage'] = [200, { ...USAGE_PAGE, by: ['agent'], rows: [] }];
+  const bare = await run(['usage', '--json']);
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.deepEqual(JSON.parse(bare.stdout).rows, []);
+  const r = await run(['usage', '--since', '7d']);
+  const from = Date.parse(new URL(requests[1].url, base).searchParams.get('from'));
+  assert.ok(Math.abs(Date.now() - 7 * 86_400_000 - from) < 10_000, requests[1].url);
+  assert.equal(r.code, 1);
+  const bad = await run(['usage', '--since', 'last week']);
+  assert.equal(bad.code, 64);
+  assert.match(bad.stderr, /--since must be like 24h, 7d or an ISO time/);
+  assert.equal(requests.length, 2);
+});

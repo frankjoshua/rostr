@@ -103,8 +103,9 @@ Agents already running in herdr can be adopted instead: `bin/rostr adopt --node 
 
 ## CLI
 
-`bin/rostr` is a thin client of the REST API (`ROSTR_URL`, `ROSTR_TOKEN`): `contact`, `agents`,
+`bin/rostr` is a thin client of the REST API (`ROSTR_URL`, `ROSTR_TOKEN`): `contact`, `agents`, `usage`,
 `agent add|edit|retire`, `adopt`, `channel add|rm`, `principal add`, `token create`, `grant add|rm`.
+`rostr usage --since 7d --by agent,model` prints tokens and cost per group with a total.
 `bin/rostr --help` lists the options. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden,
 64 usage.
 
@@ -121,7 +122,8 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
 | `POST /v1/principals`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, tokens, grants |
-| `GET /v1/events`, `GET /v1/stream` | the event log; Server-Sent Events of the same |
+| `GET /v1/events`, `GET /v1/stream` | the event log; Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
+| `GET /v1/usage[?from=&to=&space=&agent=&node=&by=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
 | `GET /v1/node` | the nodes' WebSocket (node tokens only) |
 | `GET /health`, `GET /metrics`, `GET /`, `GET /openapi.yaml` | health, Prometheus metrics, status page, this contract (no token) |
 
@@ -137,7 +139,8 @@ rostr sends no alerts. Point your monitoring at `GET /health`, which answers HTT
 | `critical` | a node silent for 10 min (`offline`) with enabled agents |
 
 `GET /metrics` serves `rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds`,
-`rostr_conflicts`, `rostr_untracked` and `rostr_channels` in Prometheus text format. Both endpoints
+`rostr_conflicts`, `rostr_untracked`, `rostr_channels`, `rostr_usage_tokens_total{space,agent,role,type}` and
+`rostr_usage_cost_usd_total{space,agent,role}` (over the retained usage buckets) in Prometheus text format. Both endpoints
 are unauthenticated: expose them only where your monitoring needs them.
 
 ## Configuration
@@ -145,7 +148,7 @@ are unauthenticated: expose them only where your monitoring needs them.
 **Server** (environment): `ROSTR_DB` (SQLite file), `PORT` (8787), `HOST`, `ROSTR_SPACES`
 (`slug:Name,…`, read by `init`), `ROSTR_CORS_ORIGINS`, `ROSTR_TRUSTED_PROXY` (address of a `tailscale
 serve` proxy whose `Tailscale-User-Login` header is trusted), `ROSTR_HEALTH_DETAIL` (`0` hides agent
-names and attach errors in `/health`), `ROSTR_EVENT_RETENTION_DAYS` (90).
+names and attach errors in `/health`), `ROSTR_EVENT_RETENTION_DAYS` (90), `ROSTR_USAGE_RETENTION_DAYS` (400).
 
 **Node** (`~/.config/rostr/node.toml`, written by `rostr-node enroll`; launch profiles and channel
 settings never leave the computer):

@@ -425,6 +425,7 @@ test('metrics: per agent up, per node connection/age/conflicts/untracked, channe
       { node: 'workstation', connected: true, last_seen_seconds: 5, conflicts: 0, untracked: 0 },
     ],
     channels: [{ type: 'buzz', state: 'pending', count: 1 }, { type: 'herdr-pane', state: 'ok', count: 1 }],
+    usage: [],
   });
 });
 
