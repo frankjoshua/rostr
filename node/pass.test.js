@@ -59,12 +59,12 @@ test('bindings: local wins, server fills gaps, refused/retired agents dropped', 
   assert.deepEqual(bindings, { [A]: { pane_id: 'w1:p1' }, [B]: { pane_id: 'w2:p1' } });
 });
 
-test('a bound pane whose agent exited (plain shell) is presented as the agent, exited → relaunch, no rename', () => {
+test('a bound pane whose agent exited (plain shell) is presented as the agent, exited → held, no rename', () => {
   const shell = pane({ kind: null, agent_name: null, agent_status: null });
   const input = buildInput({ agents: [row()], bindings: {} }, cfg, [shell], { [A]: { pane_id: 'w1:p1' } });
   assert.deepEqual(input.observed[0], { ...shell, kind: 'claude', agent_name: 'cio', agent_status: 'exited' });
   const plan = reconcile(input.desired, input.observed, input.bindings, { now: 0, backoff: {} });
-  assert.deepEqual(plan.actions.map((a) => a.type), ['launch']);
+  assert.deepEqual(plan.actions.map((a) => a.type), ['hold']);
   const kept = buildInput({ agents: [row({ relaunch_on_exit: false })], bindings: {} }, cfg, [shell], { [A]: { pane_id: 'w1:p1' } });
   assert.deepEqual(reconcile(kept.desired, kept.observed, kept.bindings, { now: 0, backoff: {} }).actions, []);
 });

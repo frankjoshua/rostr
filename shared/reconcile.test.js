@@ -38,6 +38,20 @@ test('rule 1: binding whose pane is gone is unbound and agent relaunched', () =>
   assert.deepEqual(types(r), ['unbind', 'launch']);
 });
 
+test('held: no launch until the hold ends (also when the pane closed meanwhile), then launch', () => {
+  const held = (until) => ({ backoff: { 'id-cio': { until, fails: 0, held: true } } });
+  assert.deepEqual(run([agent()], [], {}, held(NOW + 1)).actions, []);
+  assert.deepEqual(types(run([agent()], [], {}, held(NOW))), ['launch']);
+  const exited = [pane({ agent_status: 'exited' })], bound = { 'id-cio': { pane_id: 'w1:p1' } };
+  assert.ok(!types(run([agent({ session_id: 'S1' })], exited, bound, held(NOW + 1))).includes('launch'));
+  assert.ok(types(run([agent({ session_id: 'S1' })], exited, bound, held(NOW))).includes('launch'));
+});
+
+test('held agent seen running again (restarted by hand) → release the hold', () => {
+  const r = run([agent({ session_id: 'S1' })], [pane()], {}, { backoff: { 'id-cio': { until: NOW + 1, fails: 0, held: true } } });
+  assert.deepEqual(r.actions, [{ type: 'bind', id: 'id-cio', pane_id: 'w1:p1' }, { type: 'release', id: 'id-cio' }]);
+});
+
 test('rule 1: binding is keyed by id, so a changed herdr name keeps the pane and renames it', () => {
   const r = run([agent({ name: 'chief', session_id: 'S1' })], [pane({ agent_name: 'cio' })], { 'id-cio': { pane_id: 'w1:p1' } });
   assert.deepEqual(r.matches, { 'id-cio': 'w1:p1' });
@@ -117,8 +131,10 @@ test('rule 2 conflict not rescued by rule 3', () => {
   assert.ok(r.untracked.some((u) => u.pane_id === 'w1:p3'));
 });
 
-test('matched, status exited, relaunch_on_exit → launch with resume args', () => {
-  const r = run([agent({ session_id: 'S1' })], [pane({ agent_status: 'exited' })], { 'id-cio': { pane_id: 'w1:p1' } });
+test('matched, status exited, relaunch_on_exit → hold first; after the hold, launch with resume args', () => {
+  const exited = [pane({ agent_status: 'exited' })], bound = { 'id-cio': { pane_id: 'w1:p1' } };
+  assert.deepEqual(run([agent({ session_id: 'S1' })], exited, bound).actions, [{ type: 'hold', id: 'id-cio' }]);
+  const r = run([agent({ session_id: 'S1' })], exited, bound, { backoff: { 'id-cio': { until: NOW, fails: 0, held: true } } });
   const launch = r.actions.find((a) => a.type === 'launch');
   assert.equal(launch.id, 'id-cio');
   assert.deepEqual(launch.argv, ['cl', '--resume', 'S1']);
@@ -138,7 +154,7 @@ test('resume with no recorded session → the kind\'s continue-latest args', () 
 
 test('matched, status exited, relaunch_on_exit=false → no launch', () => {
   const r = run([agent({ relaunch_on_exit: false })], [pane({ agent_status: 'exited' })], { 'id-cio': { pane_id: 'w1:p1' } });
-  assert.ok(!types(r).includes('launch'));
+  assert.deepEqual(types(r), ['record_session']);
 });
 
 test('unmatched, enabled → launch; resume=false → no resume args', () => {

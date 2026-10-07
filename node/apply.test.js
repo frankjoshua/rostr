@@ -46,6 +46,17 @@ test('bind, unbind, record_session, rename, relabel', async () => {
   ]);
 });
 
+test('hold → no launch for 20 s, a longer backoff and its failure count kept; release clears it', async () => {
+  const { cli } = fakeHerdr(() => ({}));
+  const ctx = { ...base, cli, clock: () => 1_000 };
+  let r = await applyActions([{ type: 'hold', id: ID }], ctx);
+  assert.deepEqual(r.backoff[ID], { until: 21_000, fails: 0, held: true });
+  r = await applyActions([{ type: 'hold', id: ID }], { ...ctx, backoff: { [ID]: { until: 300_000, fails: 4 } } });
+  assert.deepEqual(r.backoff[ID], { until: 300_000, fails: 4, held: true });
+  r = await applyActions([{ type: 'release', id: ID }], { ...ctx, backoff: r.backoff });
+  assert.deepEqual(r.backoff, {});
+});
+
 test('rename: agent_name_taken → id-suffixed name, reported', async () => {
   const { cli, calls } = fakeHerdr((args) => {
     if (args[0] === 'agent' && args[1] === 'rename' && args[3] === 'cio') throw new HerdrError('herdr agent rename: agent_name_taken …', 'agent_name_taken');

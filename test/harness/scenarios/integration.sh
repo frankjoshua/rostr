@@ -78,22 +78,44 @@ wait_for "bridge $BRIDGE2 stopped" 30 bash -c "! kill -0 $BRIDGE2 2>/dev/null"
 [ ! -e "$(mark_of "$P2")" ] || fail "mark for $P2 left behind"
 [ -z "$(channel_field "$A" "$CH" .id)" ] || fail "channel $CH still in contact"
 
-say "10. launch_refused for a space this node does not accept"
+say "10. the agent quits but its pane stays open; restarted there by hand within the hold → kept, no second launch"
+PB=$(pane_of it-beta)
+quit_agent() { # <pane>: the agent quits; its shell and pane stay
+  kill -TERM -- "-$(herdr pane process-info --pane "$1" | jq -r .result.process_info.foreground_process_group_id)"
+}
+starts() { events "$B" | jq '[.events[] | select(.type=="launched" or .type=="resumed")] | length'; }
+N=$(starts)
+quit_agent "$PB"
+sleep 4
+herdr pane run "$PB" "omp --continue" >/dev/null
+sleep 30
+[ "$(starts)" = "$N" ] || fail "it-beta launched again while restarted by hand in $PB"
+[ "$(pane_of it-beta)" = "$PB" ] || fail "it-beta not back in $PB: $(pane_of it-beta)"
+[ "$(herdr agent list | jq '.result.agents | length')" = 2 ] || fail "expected 2 agents after the hand restart"
+
+say "11. the agent quits and nobody restarts it → relaunched after the 20 s hold, in its own pane"
+quit_agent "$PB"
+T0=$(date +%s)
+wait_eq "it-beta relaunched" 70 $((N + 1)) starts
+(( $(date +%s) - T0 >= 20 )) || fail "it-beta relaunched before the hold ended"
+wait_eq "it-beta back in $PB" 20 "$PB" pane_of it-beta
+
+say "12. launch_refused for a space this node does not accept"
 C=$(agent it-gamma omp omp "$TMP/c" other)
 wait_for "launch_refused event for it-gamma" 15 has_event "$C" launch_refused
 if herdr agent get it-gamma >/dev/null 2>&1; then fail "it-gamma was launched"; fi
 health | jq -e '.status=="degraded"' >/dev/null || fail "/health not degraded after launch_refused"
 
-say "11. POST /v1/agents → the agent runs within 10 s plus its own start-up"
+say "13. POST /v1/agents → the agent runs within 10 s plus its own start-up"
 D=$(agent it-delta omp omp "$TMP/d")
 wait_for "it-delta running" 12 herdr agent get it-delta
 wait_for "it-delta launched event" 20 has_event "$D" launched
 
-say "12. one loop per computer: rostr-node run refuses while the loop runs"
+say "14. one loop per computer: rostr-node run refuses while the loop runs"
 rc=0; timeout 5 rostr-node run 2>/dev/null || rc=$?
 [ "$rc" = 1 ] || fail "rostr-node run should exit 1 while a loop runs (exit $rc)"
 
-say "13. herdr stops → the loop exits"
+say "15. herdr stops → the loop exits"
 herdr_stop
 wait_for "loop exit" 15 bash -c "! kill -0 $LOOP 2>/dev/null"
 [ ! -e "$STATE/loop.pid" ] || fail "loop.pid left behind"

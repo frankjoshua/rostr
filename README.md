@@ -30,8 +30,9 @@ flowchart LR
 - **Reconciler.** `rostr-node` runs next to herdr on every computer. On every herdr event and at
   least every 30 s it compares what should run with what herdr shows, then launches, renames,
   relabels or relaunches. It resumes the recorded session, or continues the newest session in the
-  folder when none was recorded. Conflicts (one agent in two panes) and untracked agents are reported,
-  never resolved for you.
+  folder when none was recorded. An agent that quits in a pane left open is relaunched there after
+  20 s, so you can restart it by hand first. Conflicts (one agent in two panes) and untracked agents
+  are reported, never resolved for you.
 - **Address book.** `GET /v1/agents/:ref/contact` returns every channel of an agent with its state
   and, for herdr panes, runnable commands (`herdr agent prompt …`, prefixed with `ssh` for other
   computers).

@@ -5,6 +5,7 @@ const { sessionFor } = require('./observe');
 
 const DETECT_WAIT_MS = 90_000, DETECT_POLL_MS = 3_000;    // spec §6.5: wait ≤ 90 s for detection
 const BACKOFF_BASE_MS = 30_000, BACKOFF_MAX_MS = 600_000; // spec §6.5: exponential, max 10 min
+const HOLD_MS = 20_000; // an agent that quit in a pane left open: time for a person to restart it there
 const EXITED = Symbol('exited');
 
 const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
@@ -35,6 +36,10 @@ async function applyActions(actions, ctx) {
   for (const a of actions) {
     try {
       if (a.type === 'unbind') delete out.bindings[a.id];
+      else if (a.type === 'hold') {
+        const b = out.backoff[a.id];
+        out.backoff[a.id] = { until: Math.max(b?.until || 0, clock() + HOLD_MS), fails: b?.fails || 0, held: true };
+      } else if (a.type === 'release') delete out.backoff[a.id];
       else if (a.type === 'bind') out.bindings[a.id] = { pane_id: a.pane_id };
       else if (a.type === 'record_session') out.sessions.push({ agent_id: a.id, session_id: a.session_id });
       else if (a.type === 'rename') {
