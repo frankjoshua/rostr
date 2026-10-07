@@ -176,6 +176,10 @@ input = 3.0
 output = 15.0
 cache_read = 0.3                     # cache prices may be left out (counted as free)
 cache_write = 3.75
+
+[workers]                            # optional: register agents started in herdr worktrees
+label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'   # worktree workspace label; group 1 names the agent they report to
+profiles = { claude = "claude" }    # profile a registered worker is relaunched with, per kind
 ```
 
 Token usage: every 30 s pass the node reads the new lines of each bound agent's own session files
@@ -185,6 +189,16 @@ numbers: tokens and cost per session, role, model and hour. omp records its own 
 Codex are priced from `[usage.prices]`, and a model without a price has an unknown cost. Read
 positions live in `usage.json` in the node's state directory; deleting it rereads the files to the
 same totals.
+
+Worktree workers: with `[workers]`, an agent someone starts in a herdr linked worktree (`herdr
+worktree create`) whose workspace label matches `label` is registered by the node as an agent named
+after the label, in the space of the agent named by the pattern's first group (matched
+case-insensitively among this node's agents; none or several → nothing), reporting to it. A kind
+without a `profiles` entry is skipped. An agent already running in such a worktree gets that link only
+while it reports to no one; the node never overwrites or clears a link. A registered worker is
+relaunched like any agent; when herdr reports its worktree removed (`herdr worktree remove`), the node
+has its agents retired and never relaunches them (the removed paths live in `removed-worktrees.json`
+in the state directory until no agent is in them, at most 7 days).
 
 ## Development
 

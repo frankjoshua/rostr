@@ -79,11 +79,12 @@ function dueRefusals(refused, seen, now) {
 
 // spec §8.2 `report`. observed: raw herdr observation (not exit-adjusted); herdr: {session, socketPath};
 // node: {name, ssh_target} for display; channelItems: configured channel states and channelChanges: channels
-// added or removed by hand in herdr, both from attachStep().
+// added or removed by hand in herdr, both from attachStep(); agentChanges: worktree workers' register, link
+// and retire items from node/workers.js, recomputed every pass, so each repeats until desired shows its result.
 // Instances: every pane with an agent, plus bound panes whose agent exited (kind null, status `exited`).
 // Channels: one observed herdr-pane per bound pane that has a herdr name (an exited agent has none), built by
 // the herdr-pane plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
-function buildReport({ observed, bindings, conflicts, pending, herdr, node, channelItems = [], channelChanges = [] }) {
+function buildReport({ observed, bindings, conflicts, pending, herdr, node, channelItems = [], channelChanges = [], agentChanges = [] }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, id]));
   const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map((p) => ({
     ...p,
@@ -105,6 +106,7 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, chan
     channels: [...observedChannels, ...channelItems],
     sessions: Object.entries(pending.sessions).map(([agent_id, session_id]) => ({ agent_id, session_id })),
     channel_changes: channelChanges,
+    agent_changes: agentChanges,
     results: pending.results.slice(),
     usage: Object.values(pending.usage || {}),
   };

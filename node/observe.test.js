@@ -2,17 +2,24 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { observe, toObserved } = require('./observe');
 
-// herdr 0.8.2 CLI stdout of `herdr workspace list`, `herdr pane list`, `herdr agent list`.
+// herdr 0.8.2 CLI stdout of `herdr workspace list`, `herdr pane list`, `herdr agent list`. w1 is a repo's main
+// checkout, w3 a linked worktree from `herdr worktree create --label CIO-7`.
+const WT = { repo_key: '/home/alice/src/app/.git', repo_name: 'app', repo_root: '/home/alice/src/app' };
 const FIXTURE = {
   'workspace list': { id: 'cli:workspace:list', result: { type: 'workspace_list', workspaces: [
-    { workspace_id: 'w1', number: 1, label: 'cio', focused: true, pane_count: 2, tab_count: 1, active_tab_id: 'w1:t1', agent_status: 'idle' },
+    { workspace_id: 'w1', number: 1, label: 'cio', focused: true, pane_count: 2, tab_count: 1, active_tab_id: 'w1:t1', agent_status: 'idle',
+      worktree: { ...WT, checkout_path: '/home/alice/src/app', is_linked_worktree: false } },
     { workspace_id: 'w2', number: 2, label: 'scratch', focused: false, pane_count: 1, tab_count: 1, active_tab_id: 'w2:t1', agent_status: 'done' },
+    { workspace_id: 'w3', number: 3, label: 'CIO-7', focused: false, pane_count: 1, tab_count: 1, active_tab_id: 'w3:t1', agent_status: 'unknown',
+      worktree: { ...WT, checkout_path: '/home/alice/.herdr/worktrees/app/w7', is_linked_worktree: true } },
   ] } },
   'pane list': { id: 'cli:pane:list', result: { type: 'pane_list', panes: [
     { pane_id: 'w1:p1', terminal_id: 't7', workspace_id: 'w1', tab_id: 'w1:t1', focused: false, agent_status: 'done', revision: 3, cwd: '/home/alice/agents/CIO' },
     { pane_id: 'w1:p2', terminal_id: 't8', workspace_id: 'w1', tab_id: 'w1:t1', focused: true, agent_status: 'working', revision: 9, cwd: '/home/alice/agents/CIO',
       agent: 'omp', agent_session: { source: 'herdr:omp', agent: 'omp', kind: 'id', value: 'S-omp-1' } },
     { pane_id: 'w2:p1', terminal_id: 't9', workspace_id: 'w2', tab_id: 'w2:t1', focused: false, agent_status: 'idle', revision: 1, cwd: '/tmp', agent: 'gemini' },
+    { pane_id: 'w3:p1', terminal_id: 't10', workspace_id: 'w3', tab_id: 'w3:t1', focused: false, agent_status: 'unknown', revision: 0,
+      cwd: '/home/alice/.herdr/worktrees/app/w7', foreground_cwd: '/home/alice/.herdr/worktrees/app/w7' },
   ] } },
   'agent list': { id: 'cli:agent:list', result: { type: 'agent_list', agents: [
     { name: 'cio', agent: 'omp', terminal_id: 't8', agent_status: 'working', workspace_id: 'w1', tab_id: 'w1:t1', pane_id: 'w1:p2', focused: true,
@@ -24,14 +31,20 @@ const cli = (args) => FIXTURE[args.join(' ')].result; // what node/herdr.js cli(
 
 test('observe maps herdr lists to the reconcile observed shape', () => {
   const { observed, workspaces } = observe(cli);
-  assert.deepEqual(workspaces, [{ workspace_id: 'w1', label: 'cio' }, { workspace_id: 'w2', label: 'scratch' }]);
+  assert.deepEqual(workspaces, [
+    { workspace_id: 'w1', label: 'cio', checkout_path: null },
+    { workspace_id: 'w2', label: 'scratch', checkout_path: null },
+    { workspace_id: 'w3', label: 'CIO-7', checkout_path: '/home/alice/.herdr/worktrees/app/w7' },
+  ]);
   assert.deepEqual(observed, [
-    { pane_id: 'w1:p1', workspace_id: 'w1', workspace_label: 'cio', tab_id: 'w1:t1', terminal_id: 't7', cwd: '/home/alice/agents/CIO',
+    { pane_id: 'w1:p1', workspace_id: 'w1', workspace_label: 'cio', checkout_path: null, tab_id: 'w1:t1', terminal_id: 't7', cwd: '/home/alice/agents/CIO',
       kind: null, agent_name: null, agent_status: null, session_id: null },
-    { pane_id: 'w1:p2', workspace_id: 'w1', workspace_label: 'cio', tab_id: 'w1:t1', terminal_id: 't8', cwd: '/home/alice/agents/CIO',
+    { pane_id: 'w1:p2', workspace_id: 'w1', workspace_label: 'cio', checkout_path: null, tab_id: 'w1:t1', terminal_id: 't8', cwd: '/home/alice/agents/CIO',
       kind: 'omp', agent_name: 'cio', agent_status: 'working', session_id: 'S-omp-1' },
-    { pane_id: 'w2:p1', workspace_id: 'w2', workspace_label: 'scratch', tab_id: 'w2:t1', terminal_id: 't9', cwd: '/tmp',
+    { pane_id: 'w2:p1', workspace_id: 'w2', workspace_label: 'scratch', checkout_path: null, tab_id: 'w2:t1', terminal_id: 't9', cwd: '/tmp',
       kind: 'gemini', agent_name: null, agent_status: 'idle', session_id: null },
+    { pane_id: 'w3:p1', workspace_id: 'w3', workspace_label: 'CIO-7', checkout_path: '/home/alice/.herdr/worktrees/app/w7', tab_id: 'w3:t1',
+      terminal_id: 't10', cwd: '/home/alice/.herdr/worktrees/app/w7', kind: null, agent_name: null, agent_status: null, session_id: null },
   ]);
 });
 
