@@ -60,7 +60,7 @@ function actionsFor(agent, pane, backoff, now) {
     if (pane.workspace_label !== agent.workspace_label) actions.push({ type: 'relabel', id: agent.id, workspace_id: pane.workspace_id, label: agent.workspace_label });
     if (pane.session_id && pane.session_id !== agent.session_id) actions.push({ type: 'record_session', id: agent.id, session_id: pane.session_id });
     if (pane.agent_status === 'exited') {
-      if (agent.relaunch_on_exit && agent.enabled) actions.push(...afterHold(agent, backoff, now));
+      if (agent.enabled) actions.push(...afterHold(agent, backoff, now));
     } else if (backoff?.held) actions.push({ type: 'release', id: agent.id });
   } else if (agent.enabled && (!backoff || backoff.until <= now)) actions.push(launchAction(agent));
   return actions;
@@ -68,6 +68,7 @@ function actionsFor(agent, pane, backoff, now) {
 
 // An agent that exited with its pane left open (pass.js markExited) is relaunched only after a hold, so a
 // person restarting it in that pane wins instead of racing a launch elsewhere. Seen running, it is released.
+// relaunch_on_exit is the node's: an exit it watched of an agent not relaunched on exit never reaches here.
 const afterHold = (agent, backoff, now) =>
   !backoff?.held ? [{ type: 'hold', id: agent.id }] : backoff.until <= now ? [launchAction(agent)] : [];
 

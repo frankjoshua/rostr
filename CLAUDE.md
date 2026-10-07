@@ -23,11 +23,13 @@ environment, which stay out of this repo.
 - The client rule: the node may change what should be (configured Buzz
   channels, retiring an agent) only from a deliberate action it saw in herdr
   while herdr ran and it was watching: a bridge attached or detached by hand,
-  a pane (or workspace) closed by hand. Something disappearing otherwise is
-  status, never a decision: crashes, an agent exiting, herdr stops, kills and
-  restarts, and anything that happened while the client was not watching
-  never change what should be. Registering what it sees running adds agents;
-  it never removes or changes one.
+  a pane (or workspace) closed by hand, the program of an agent with
+  `relaunch_on_exit` false (every agent it registered) ending. Something
+  disappearing otherwise is status, never a decision: crashes, other agents
+  exiting, herdr stops, kills and restarts, and anything that happened while
+  the client was not watching never change what should be. Registering what
+  it sees running adds agents (with `relaunch_on_exit` false); it never
+  removes or changes one.
 - A node runs agents only for spaces in its local `accepted_spaces`. Launch
   profiles, credentials and keys stay on the node.
 - `shared/reconcile` and `shared/access` are pure functions with a unit test

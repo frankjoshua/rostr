@@ -186,6 +186,7 @@ test('adopt: record built from an untracked instance, which becomes bound', () =
   assert.equal(a.workspace_label, 'ops');
   assert.equal(a.session_id, 'S7');
   assert.equal(a.profile, 'cl');
+  assert.equal(a.relaunch_on_exit, true);                                  // adopted by a person: relaunched like any agent
   assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE pane_id = 'w3:p1'").get().agent_id, a.id);
   assert.equal(JSON.parse(w.events('adopted')[0].data).pane_id, 'w3:p1');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), body)), 'conflict');

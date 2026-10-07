@@ -338,7 +338,7 @@ async function renderDetail() {
       h('dt', {}, 'profile'), h('dd', {}, `${a.profile} (launch command stays on ${a.node_name})`),
       h('dt', {}, 'workspace'), h('dd', {}, a.workspace_label || '(herdr name)'),
       h('dt', {}, 'session'), h('dd', {}, a.session_id || (a.resume ? 'none recorded: relaunch continues the newest session in the folder' : 'none (resume off)')),
-      h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'no relaunch on exit'].join(' · ')),
+      h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'retired on exit'].join(' · ')),
       h('dt', {}, 'reports to'), h('dd', {}, a.reports_to ? reportsTo(a.reports_to, true) : 'nobody'),
     ),
     h('h2', {}, 'How to reach it'),

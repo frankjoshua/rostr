@@ -31,11 +31,12 @@ flowchart LR
   least every 30 s it compares what should run with what herdr shows, then launches, renames,
   relabels or relaunches. It resumes the recorded session, or continues the newest session in the
   folder when none was recorded. An agent that quits in a pane left open is relaunched there after
-  20 s, so you can restart it by hand first. Conflicts (one agent in two panes) are reported, never
-  resolved for you.
+  20 s, so you can restart it by hand first; an agent with `relaunch_on_exit` false is retired instead.
+  Conflicts (one agent in two panes) are reported, never resolved for you.
 - **Registers what you start.** With `[register]` in the client's config, every coding agent it sees running
   in herdr that rostr does not know yet is registered as an agent on that computer (a worktree's agent
-  reporting to the agent the worktree belongs to) and from then on comes back like any other.
+  reporting to the agent the worktree belongs to). It comes back after herdr restarts like any other, but
+  quitting it (or its pane dying) retires it: it was yours to start, so it is yours to end.
 - **Address book.** `GET /v1/agents/:ref/contact` returns every channel of an agent with its state
   and, for herdr panes, runnable commands (`herdr agent prompt …`, prefixed with `ssh` for other
   computers).
@@ -45,8 +46,9 @@ flowchart LR
   The server stores channel settings as opaque JSON and never interprets them.
 - **Hand changes are kept.** The client may change what should be only from a deliberate action it
   saw in herdr: a Buzz bridge attached by hand on an agent's pane is saved as that agent's channel,
-  one detached by hand is removed, and an agent whose pane (or workspace) you close by hand is retired.
-  Crashes, an agent process exiting, herdr stops, kills and restarts, and anything that happened while the
+  one detached by hand is removed, an agent whose pane (or workspace) you close by hand is retired, and so
+  is an agent with `relaunch_on_exit` false (every agent the client registered) whose program ends.
+  Crashes and exits of other agents, herdr stops, kills and restarts, and anything that happened while the
   client was not running are never read as decisions: those agents come back.
 - **Access.** Spaces hold agents. Grants give a person, a service or a claim (e.g. a Tailscale
   domain) a role on a space, a tag, an agent or a node: `viewer` (see), `member` (+ contact),
@@ -212,6 +214,14 @@ space, retired}`, `{type: "person", principal_id, name}`, or `{hidden: true}` fo
 see. A node registering a worktree's agent links it to the agent the worktree's label names, or the one in its
 repo's main checkout, and links its agents in a worktree that have none.
 
+**Relaunch on exit.** `relaunch_on_exit` (default true) says what an agent's program ending means. True: the
+client relaunches it (after a 20 s hold when its pane stays open). False: when its program ends while herdr runs and
+the client watches (it quits and its pane stays, or its pane dies with herdr announcing `pane.exited`), the client
+retires it (`agent_retired` reason `exited`) and never relaunches it. A herdr stop, kill or restart, or an end the
+client did not watch, brings every agent back either way. Agents a node registers by itself start with false;
+agents made with `POST /v1/agents` or adopted through the API start with true. Change it with `rostr agent edit
+<ref> --relaunch|--no-relaunch`.
+
 **Links.** Agent views carry `links`: name → URL, the `[links]` templates of the agent's node filled for its bound
 pane (e.g. `web` → a web terminal on that pane; see [Configuration](#configuration)), `{}` when it has no bound pane.
 They change with the pane: a client that refetches agents on `address_changed`, `status_changed` and `links_changed`
@@ -225,7 +235,8 @@ They change with the pane: a client that refetches agents on `address_changed`, 
 (`principal_created`, `credential_*`, `grant_*`). What a node did by itself carries `by: "node"` and a `reason`:
 `adopted` with `seen` (an agent it saw running) or
 `worktree` (a worktree's agent, with its manager); `agent_retired` with `pane_closed` (its pane closed by hand,
-with `pane_id`) or `worktree_removed` (with `checkout_path`).
+with `pane_id`), `exited` (its program ended in `pane_id`, `relaunch_on_exit` false) or `worktree_removed` (with
+`checkout_path`).
 
 ## Access and grants
 
@@ -320,7 +331,8 @@ channels, sessions, usage numbers. It may change what should be only for agents 
 any coding agent it sees running in herdr that no agent is bound to (into a space it accepts where it already
 runs a live agent, which an operator placed there first, with one of its own profiles; a worktree's agent into
 its manager's space); and, only from a deliberate action it saw in herdr while it ran, add or remove a Buzz
-channel attached or detached by hand, retire an agent whose pane or workspace was closed by hand, and retire its
+channel attached or detached by hand, retire an agent whose pane or workspace was closed by hand or, when its
+`relaunch_on_exit` is false, whose program ended, and retire its
 agents when herdr reports their worktree removed. It sets an agent's reports-to only when it has none (never
 overwriting or clearing one). A compromised node token can therefore add agents to, and retire agents from, that
 computer within those spaces, but never elsewhere. Placing an agent on a computer needs
@@ -418,7 +430,8 @@ it at start, so restart the loop after editing it.
 
 Registering: with `[register]`, every coding agent the node sees running in herdr (`omp`, `claude`, … started
 by hand in any pane) that no agent of this node is bound to is registered as an agent on this computer and
-bound to its pane, so from then on it is relaunched after crashes and herdr restarts like any other. Its name
+bound to its pane, with `relaunch_on_exit` false: it is relaunched after herdr restarts like any other, and retired
+when you quit it (see Program exits below). Its name
 is the pane's herdr agent name, else its workspace label, else its folder's name; the server takes the first
 free `name`, `name-2`, `name-3`, … in the space, so two agents in one folder (with or without sessions) become
 `name` and `name-2`. It goes into `space`, reporting to no one, except in a herdr linked worktree (`herdr
@@ -430,16 +443,24 @@ registers only into a space this computer accepts where it already runs an agent
 registers nothing until you have added one agent of `space` to the computer yourself. An agent already running in
 a worktree gets its manager link only while it reports to no one; the node never overwrites or clears a link. An
 agent you retire (or move to another computer) while it runs keeps its pane and is not registered again while it
-runs there (`released-panes.json` in the state directory); a new agent started in that pane later is.
+runs there (`released-panes.json` in the state directory); a new agent started in that pane later is. Likewise an
+agent retired because its program ended leaves a plain shell, which is not registered; start the program there
+again and it is registered as a new agent.
 
 Hand closes: closing an agent's pane or workspace by hand while herdr runs (`herdr pane close`, `herdr workspace
 close`, the close key in herdr's UI) retires that agent and it is not relaunched. The client calls it a hand close
 when a pane it saw bound to the agent during this run is gone from two looks 3 s apart while herdr answers,
 and herdr announced no exit for it; the agent stays out of reconcile from the first look and its pending retire
-lives in `closed-panes.json` in the state directory until the server confirms it. Everything else brings the
-agent back: its process exiting (the pane stays, or herdr announces `pane.exited`), a herdr stop, kill or
-restart (herdr refuses requests while stopping, and its event socket closing ends the client), and any pane
-that disappeared while the client was not running. When herdr reports a worktree removed (`herdr worktree
+lives in `closed-panes.json` in the state directory until the server confirms it.
+
+Program exits: an agent with `relaunch_on_exit` false (every agent the node registered) that this run of the
+client saw running in its pane is retired when its program ends: the pane shows no agent any more (you quit it)
+or is gone with `pane.exited` announced (its shell died), still so at a second look 3 s later while herdr answers.
+It gets no 20 s hold and is never relaunched; its pending retire lives in `exited-agents.json` until the server
+confirms it (dropped if someone turns `relaunch_on_exit` back on first). Everything else brings the agent back:
+the exit of an agent with `relaunch_on_exit` true (the pane stays, or herdr announces `pane.exited`), a herdr stop,
+kill or restart (herdr refuses requests while stopping, and its event socket closing ends the client), and any pane
+that ended or disappeared while the client was not running. When herdr reports a worktree removed (`herdr worktree
 remove`), the node has its agents retired and never relaunches them (the removed paths live in
 `removed-worktrees.json` until no agent is in them, at most 7 days).
 
@@ -486,8 +507,9 @@ page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
 | **untracked** | An agent running in herdr that rostr has no record of. With `[register]` the client registers it; without, it is shown and left alone. |
 | **conflict** | One agent apparently running in two panes. Reported, never resolved for you. |
 | **adopt** | Register an agent that is already running in a pane, instead of launching a new one. |
-| **register** | What the client does with `[register]`: adopt an untracked agent it sees, by itself, as an agent on its computer. |
+| **register** | What the client does with `[register]`: adopt an untracked agent it sees, by itself, as an agent on its computer, retired when its program ends. |
 | **hand close** | A pane or workspace you close in herdr while it runs and the client watches; retires the agent in it. A crash, an exit or a herdr restart is not one. |
+| **relaunch on exit** | An agent's `relaunch_on_exit`: true, its program ending brings it back; false (registered agents), ending it while the client watches retires it. herdr restarts bring both back. |
 | **retire** | Remove an agent from what should run; rostr leaves its pane alone and keeps its history. |
 | **channel** | A way to reach an agent. `herdr-pane` is observed; `buzz` is configured (a bridge the client runs). |
 | **contact** | The address-book answer for an agent: its channels and ready-made commands. |

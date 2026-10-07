@@ -7,7 +7,7 @@ const NOW = 1_000_000;
 const agent = (o = {}) => ({
   id: 'id-cio', name: 'cio', kind: 'claude', cwd: '/a/cio', launch: ['cl'], env: {},
   workspace_label: 'cio', session_id: null, resume: true,
-  relaunch_on_exit: true, enabled: true, ...o,
+  enabled: true, ...o,
 });
 const pane = (o = {}) => ({
   pane_id: 'w1:p1', workspace_id: 'w1', workspace_label: 'cio', cwd: '/a/cio',
@@ -131,7 +131,7 @@ test('rule 2 conflict not rescued by rule 3', () => {
   assert.ok(r.untracked.some((u) => u.pane_id === 'w1:p3'));
 });
 
-test('matched, status exited, relaunch_on_exit → hold first; after the hold, launch with resume args', () => {
+test('matched, status exited, enabled → hold first; after the hold, launch with resume args', () => {
   const exited = [pane({ agent_status: 'exited' })], bound = { 'id-cio': { pane_id: 'w1:p1' } };
   assert.deepEqual(run([agent({ session_id: 'S1' })], exited, bound).actions, [{ type: 'hold', id: 'id-cio' }]);
   const r = run([agent({ session_id: 'S1' })], exited, bound, { backoff: { 'id-cio': { until: NOW, fails: 0, held: true } } });
@@ -152,8 +152,8 @@ test('resume with no recorded session → the kind\'s continue-latest args', () 
   }
 });
 
-test('matched, status exited, relaunch_on_exit=false → no launch', () => {
-  const r = run([agent({ relaunch_on_exit: false })], [pane({ agent_status: 'exited' })], { 'id-cio': { pane_id: 'w1:p1' } });
+test('matched, status exited, disabled → no hold, no launch', () => {
+  const r = run([agent({ enabled: false })], [pane({ agent_status: 'exited' })], { 'id-cio': { pane_id: 'w1:p1' } });
   assert.deepEqual(types(r), ['record_session']);
 });
 

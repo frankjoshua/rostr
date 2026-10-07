@@ -13,7 +13,7 @@ const { connect } = require('./link');
 const { planAttachments, runAttachments } = require('./attach');
 const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
 const { collectUsage, usageAgents, emptyState } = require('./usage');
-const { agentChanges, handCloses, pruneClosed, releasedPanes, retiring, pruneRemoved, CONFIRM_MS } = require('./register');
+const { agentChanges, watchPanes, keepDesired, releasedPanes, retiring, pruneRemoved, CONFIRM_MS } = require('./register');
 const sys = require('./sys');
 
 // herdr 0.8.2 accepts these as session-wide subscriptions; `pane.agent_status_changed` needs a pane_id,
@@ -56,11 +56,14 @@ function main() {
   // Agents whose pane this run saw closed by hand ({agent_id: {pane_id, at}}): retired, never relaunched; kept
   // until desired drops them, so a client restarted before the server confirmed does not relaunch them.
   let closed = readJson('closed-panes.json', {});
+  // Agents not relaunched on exit whose program this run saw end ({agent_id: {pane_id, at}}): retired, never
+  // relaunched; kept like closed panes, and dropped if a person turns relaunch_on_exit back on meanwhile.
+  let exits = readJson('exited-agents.json', {});
   // Panes whose agent left desired while it still ran there (retired through the API, moved away): not
   // registered again while that agent runs ({pane_id: terminal_id}; node/register.js releasedPanes).
   let released = readJson('released-panes.json', {});
-  // Hand-close watch for this run only (node/register.js handCloses): bound panes seen, those missing once, and
-  // panes herdr announced exited. Empty after a restart of herdr or the client, so neither closes anything.
+  // Hand-close and exit watch for this run only (node/register.js watchPanes): bound panes seen, those that ended
+  // once, and panes herdr announced exited. Empty after a restart of herdr or the client, so neither ends anything.
   let seen = new Map(), gone = new Map();
   const exitedPanes = new Set();
   const noProfileLogged = new Set();
@@ -145,26 +148,32 @@ function main() {
       const now = Date.now();
       const kept = pruneRemoved(removed, desired.agents, now);
       if (Object.keys(kept).length !== Object.keys(removed).length) { removed = kept; writeJson('removed-worktrees.json', removed); }
-      const stillClosed = pruneClosed(closed, desired.agents);
+      const stillClosed = keepDesired(closed, desired.agents);
       if (Object.keys(stillClosed).length !== Object.keys(closed).length) { closed = stillClosed; writeJson('closed-panes.json', closed); }
+      const ends = new Set(desired.agents.filter((a) => a.relaunch_on_exit === false).map((a) => a.id));
+      const stillExited = keepDesired(exits, desired.agents.filter((a) => ends.has(a.id)));
+      if (Object.keys(stillExited).length !== Object.keys(exits).length) { exits = stillExited; writeJson('exited-agents.json', exits); }
       const nowReleased = releasedPanes(released, { bindings, agents: desired.agents, observed: snapshot.observed });
       if (JSON.stringify(nowReleased) !== JSON.stringify(released)) { released = nowReleased; writeJson('released-panes.json', released); }
       const leaving = retiring(desired.agents, removed);
-      // a bound pane this run saw, missing now while herdr answers: closed by hand once a second look confirms it
-      // (a removed worktree's agents are retired for that instead)
+      // a bound pane this run saw, missing now while herdr answers, or the program of an agent not relaunched on exit
+      // ended there: closed by hand or ended once a second look confirms it (a removed worktree's agents are retired
+      // for that instead)
       const present = new Set(snapshot.observed.flatMap((p) => [p.pane_id, p.terminal_id].filter(Boolean)));
-      const hand = handCloses({ seen: new Map([...seen].filter(([id]) => !leaving[id])), gone, present, exited: exitedPanes, now });
-      ({ seen, gone } = hand);
+      const watch = watchPanes({ seen: new Map([...seen].filter(([id]) => !leaving[id])), gone, observed: snapshot.observed, exited: exitedPanes, ends, now });
+      ({ seen, gone } = watch);
       for (const id of exitedPanes) if (!present.has(id)) exitedPanes.delete(id);
-      if (hand.confirmed.length) {
-        for (const c of hand.confirmed) { closed[c.agent_id] = { pane_id: c.pane_id, at: now }; log(`pane ${c.pane_id} closed by hand: retiring agent ${c.agent_id}`); }
-        writeJson('closed-panes.json', closed);
+      for (const c of watch.confirmed) {
+        if (c.reason === 'exited') { exits[c.agent_id] = { pane_id: c.pane_id, at: now }; log(`agent ${c.agent_id} ended in pane ${c.pane_id}: retiring it`); }
+        else { closed[c.agent_id] = { pane_id: c.pane_id, at: now }; log(`pane ${c.pane_id} closed by hand: retiring agent ${c.agent_id}`); }
       }
+      if (watch.confirmed.some((c) => c.reason === 'exited')) writeJson('exited-agents.json', exits);
+      if (watch.confirmed.some((c) => c.reason === 'pane_closed')) writeJson('closed-panes.json', closed);
       clearTimeout(confirmTimer);
-      if (gone.size) confirmTimer = setTimeout(() => request('confirm close'), CONFIRM_MS);
-      // agents of a removed worktree or a closed pane stay out of reconcile until the server retires them, and so
-      // do those whose pane is missing until the second look
-      const out = new Set([...Object.keys(leaving), ...Object.keys(closed), ...gone.keys()]);
+      if (gone.size) confirmTimer = setTimeout(() => request('confirm end'), CONFIRM_MS);
+      // agents of a removed worktree, a closed pane or an ended program stay out of reconcile until the server
+      // retires them, and so do those whose end awaits the second look
+      const out = new Set([...Object.keys(leaving), ...Object.keys(closed), ...Object.keys(exits), ...gone.keys()]);
       const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !out.has(a.id)) }, cfg, snapshot.observed, bindings);
       const refused = new Set([...input.refused.map((r) => r.agent_id), ...out]);
       const plan = reconcile(input.desired, input.observed, input.bindings, { now, backoff });
@@ -176,7 +185,7 @@ function main() {
       ]);
       const work = agentChanges({
         register: cfg.register, agents: desired.agents.filter((a) => runnable.has(a.id)), all: desired.agents,
-        observed: snapshot.observed, matches: plan.matches, held, removed, closed,
+        observed: snapshot.observed, matches: plan.matches, held, removed, closed, exits,
       });
       for (const kind of work.missingProfiles) {
         if (!noProfileLogged.has(kind)) { noProfileLogged.add(kind); log(`[register] no profile for kind "${kind}": its agents are not registered`); }
@@ -219,12 +228,12 @@ function main() {
       queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log }));
       writeJson('report.json', pending);
       writeJson('usage.json', usage);
-      // watch the bound panes for hand closes; one bound at the start of the pass and gone since stays watched
+      // watch the bound panes for hand closes and ends; one bound at the start of the pass and gone since stays watched
       const afterById = new Map(after.map((p) => [p.pane_id, p]));
       const watching = new Map([...seen].filter(([id]) => gone.has(id)));
       for (const [id, b] of Object.entries(bindings)) {
         const p = afterById.get(b.pane_id);
-        if (p) watching.set(id, { pane_id: p.pane_id, terminal_id: p.terminal_id ?? null });
+        if (p) watching.set(id, { pane_id: p.pane_id, terminal_id: p.terminal_id ?? null, running: !!p.kind });
         else if (seen.get(id)?.pane_id === b.pane_id) watching.set(id, seen.get(id));
       }
       seen = watching;

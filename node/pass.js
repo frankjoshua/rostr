@@ -37,7 +37,7 @@ function buildInput(desiredFrame, cfg, observed, localBindings) {
     const profile = cfg.profiles[a.profile];
     return {
       id: a.id, name, kind: a.kind, cwd: a.cwd, workspace_label: a.workspace_label || name,
-      session_id: a.session_id ?? null, resume: a.resume, relaunch_on_exit: a.relaunch_on_exit, enabled: a.enabled,
+      session_id: a.session_id ?? null, resume: a.resume, enabled: a.enabled,
       launch: profile.argv, env: profile.env,
     };
   });
@@ -46,8 +46,9 @@ function buildInput(desiredFrame, cfg, observed, localBindings) {
 
 // herdr 0.8.2 has no `exited` status: when an agent exits, its pane drops back to a plain shell (no
 // `agent`, name cleared). A bound pane that is now a plain shell is presented to reconcile as that agent,
-// exited, so the spec's rule "matched, exited, relaunch_on_exit, enabled → launch" applies, and with the
-// agent's own herdr name so reconcile does not try to rename a pane that hosts no agent.
+// exited, so the spec's rule "matched, exited, enabled → hold, then launch" applies, and with the agent's own herdr
+// name so reconcile does not try to rename a pane that hosts no agent. (An exit the node watched of an agent not
+// relaunched on exit is left out of reconcile and retired instead: node/register.js watchPanes.)
 function markExited(observed, bindings, desired) {
   const byId = new Map(desired.map((d) => [d.id, d]));
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, byId.get(id)]));

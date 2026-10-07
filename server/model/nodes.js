@@ -150,12 +150,12 @@ function nodesModel(ctx) {
     if (usage) m.publishUsage(usage); // after the commit, like events
   }
 
-  // What a node registers and retires by itself (its [register] setting, worktree removals, panes closed by hand):
-  // register an untracked agent the node saw, link an agent in a worktree to its manager, retire agents whose
-  // worktree the node saw removed or whose pane it saw closed by hand. Runs after replaceInstances, so this
-  // report's instances exist. Idempotent: the node repeats an item until its desired state shows the result. Items
-  // that do not hold are dropped silently. Each change's event names this node, so the hub pushes it the new
-  // desired state.
+  // What a node registers and retires by itself (its [register] setting, worktree removals, panes closed by hand,
+  // programs that ended): register an untracked agent the node saw, link an agent in a worktree to its manager,
+  // retire agents whose worktree the node saw removed, whose pane it saw closed by hand, or whose program it saw end
+  // (only an agent not relaunched on exit). Runs after replaceInstances, so this report's instances exist.
+  // Idempotent: the node repeats an item until its desired state shows the result. Items that do not hold are
+  // dropped silently. Each change's event names this node, so the hub pushes it the new desired state.
   function applyAgentChanges(nodeId, changes, current) {
     const node = m.nodeRow(nodeId);
     const actor = { principal: { id: nodeId } };
@@ -171,9 +171,9 @@ function nodesModel(ctx) {
         const target = liveOwn(c.reports_to);
         if (!agent || !target || agent.reports_to != null || target.id === agent.id || m.reportsLoop(agent.principal_id, target.principal_id)) continue;
         m.setReportsTo(agent, target.principal_id, nodeId, { by: 'node', reason: 'worktree' });
-      } else if (c.op === 'retire' && c.reason === 'pane_closed') {
+      } else if (c.op === 'retire' && (c.reason === 'pane_closed' || c.reason === 'exited')) {
         const agent = liveOwn(c.agent_id);
-        if (agent && str(c.pane_id)) m.retireRow(agent, nodeId, { by: 'node', reason: 'pane_closed', pane_id: c.pane_id });
+        if (agent && str(c.pane_id) && (c.reason === 'pane_closed' || !agent.relaunch_on_exit)) m.retireRow(agent, nodeId, { by: 'node', reason: c.reason, pane_id: c.pane_id });
       } else if (c.op === 'retire') {
         const agent = liveOwn(c.agent_id);
         const path = typeof c.checkout_path === 'string' && c.checkout_path.startsWith('/') ? c.checkout_path.replace(/\/+$/, '') : '';
@@ -183,16 +183,17 @@ function nodesModel(ctx) {
     }
   }
 
-  // An untracked agent becomes an agent like adoption, bound to its pane. With reports_to (a worktree's manager, a
-  // live agent of this node) it goes to the manager's space (reason "worktree"); without, to `space` (reason
-  // "seen"). Either way only into a space this node accepted where it already runs a live agent, which an operator
-  // placed there first. Skipped when the pane is bound or a live agent on this node has the item's session (an
-  // agent that moved, not a new one); several agents in one folder without sessions are each registered.
+  // An untracked agent becomes an agent like adoption, bound to its pane, and not relaunched when its program ends
+  // (relaunch_on_exit false: the node retires it instead). With reports_to (a worktree's manager, a live agent of
+  // this node) it goes to the manager's space (reason "worktree"); without, to `space` (reason "seen"). Either way
+  // only into a space this node accepted where it already runs a live agent, which an operator placed there first.
+  // Skipped when the pane is bound or a live agent on this node has the item's session (an agent that moved, not a
+  // new one); several agents in one folder without sessions are each registered.
   function registerAgent(nodeId, c, { actor, accepted, profiles, liveOwn }) {
     const inst = typeof c.pane_id === 'string' ? db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(nodeId, c.pane_id) : null;
     if (!inst || !inst.kind || inst.agent_id || c.kind !== inst.kind || !profiles.has(c.profile)) return;
     const cols = m.normalize({ space: c.space, node: nodeId, name: c.name, kind: c.kind, profile: c.profile, cwd: c.cwd,
-      workspace_label: c.workspace_label ?? null });
+      workspace_label: c.workspace_label ?? null, relaunch_on_exit: false });
     const manager = c.reports_to == null ? null : liveOwn(c.reports_to);
     if (c.reports_to != null && (!manager || manager.space_id !== cols.space_id)) return;
     if (!accepted.has(cols.space_id) || !db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND space_id = ? AND retired_at IS NULL').get(nodeId, cols.space_id)) return;

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { agentChanges, handCloses, pruneClosed, releasedPanes, retiring, pruneRemoved, KEEP_REMOVED_MS, CONFIRM_MS } = require('./register');
+const { agentChanges, watchPanes, keepDesired, releasedPanes, retiring, pruneRemoved, KEEP_REMOVED_MS, CONFIRM_MS } = require('./register');
 
 const register = { space: 'personal', profiles: { omp: 'omp', claude: 'cl' }, label: /^([A-Za-z][A-Za-z_]*)-[0-9]+$/, repo: false };
 const CTO = { id: 'a-cto', name: 'CTO', space_slug: 'tesseract', kind: 'omp', cwd: '/agents/cto', reports_to: null };
@@ -103,6 +103,8 @@ test('pending items stop once desired shows the result', () => {
   assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, removed: { '/w/a': 1 } }).changes, []);
   assert.equal(agentChanges({ register, agents: [], all: [W], observed: [], matches: {}, closed: { 'a-w': { pane_id: 'w8:p1' } } }).changes.length, 1);
   assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, closed: { 'a-w': { pane_id: 'w8:p1' } } }).changes, []);
+  assert.equal(agentChanges({ register, agents: [], all: [W], observed: [], matches: {}, exits: { 'a-w': { pane_id: 'w8:p1' } } }).changes.length, 1);
+  assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, exits: { 'a-w': { pane_id: 'w8:p1' } } }).changes, []);
 });
 
 test('retire: agents whose cwd is the removed checkout or under it, not a sibling sharing its prefix', () => {
@@ -114,11 +116,29 @@ test('retire: agents whose cwd is the removed checkout or under it, not a siblin
   assert.deepEqual(run({ removed: { '/w/a': 1 } }).changes, []);
 });
 
-test('retire: an agent whose pane was closed by hand, with the pane, register on or off', () => {
+test('retire: an agent whose pane was closed by hand, or whose program ended, with the pane, register on or off', () => {
   const closed = { 'a-cto': { pane_id: 'w1:p1', at: 5 } };
   assert.deepEqual(agentChanges({ register: null, agents: [], all: [CTO], observed: [], matches: {}, closed }).changes,
     [{ op: 'retire', agent_id: 'a-cto', reason: 'pane_closed', pane_id: 'w1:p1' }]);
-  assert.deepEqual(pruneClosed({ ...closed, 'a-gone': { pane_id: 'w9:p1', at: 5 } }, [CTO]), closed);
+  assert.deepEqual(agentChanges({ register: null, agents: [], all: [CTO], observed: [], matches: {}, exits: closed }).changes,
+    [{ op: 'retire', agent_id: 'a-cto', reason: 'exited', pane_id: 'w1:p1' }]);
+  assert.deepEqual(keepDesired({ ...closed, 'a-gone': { pane_id: 'w9:p1', at: 5 } }, [CTO]), closed);
+});
+
+test('after an exit: the pane is not registered while the old program is gone; a program started there again is a new agent', () => {
+  const S = row({ id: 'a-solo', name: 'notes', cwd: '/home/alice/notes', relaunch_on_exit: false });
+  const exits = { 'a-solo': { pane_id: 'w2:p1', at: 5 } };
+  const shell = plain({ terminal_id: 't1', kind: null, agent_status: null, session_id: null });
+  // pending: the agent is left out of reconcile (unmatched), its pane held while desired still binds it to the pane
+  const pending = agentChanges({ register, agents: [CTO], all: [CTO, S], observed: [plain({ terminal_id: 't1' })], matches: {}, held: new Set(['w2:p1']), exits });
+  assert.deepEqual(pending.changes, [{ op: 'retire', agent_id: 'a-solo', reason: 'exited', pane_id: 'w2:p1' }]);
+  // retired: the bindings dropped it when it left reconcile, so its pane is not released
+  assert.deepEqual(releasedPanes({}, { bindings: {}, agents: [CTO], observed: [shell] }), {});
+  assert.deepEqual(agentChanges({ register, agents: [CTO], all: [CTO], observed: [shell], matches: {} }).changes, []);
+  const again = plain({ terminal_id: 't1', session_id: 'S2' });
+  assert.deepEqual(releasedPanes({}, { bindings: {}, agents: [CTO], observed: [again] }), {});
+  assert.deepEqual(agentChanges({ register, agents: [CTO], all: [CTO], observed: [again], matches: {} }).changes.map((c) => [c.op, c.pane_id, c.session_id]),
+    [['register', 'w2:p1', 'S2']]);
 });
 
 test('released: a pane whose agent left desired while running there is held until that agent exits', () => {
@@ -142,30 +162,70 @@ test('removed paths: kept while a desired agent is in them, for at most 7 days',
   assert.deepEqual(pruneRemoved({ '/w/a': now }, [row({ cwd: '/w/ab' })], now), {});
 });
 
+const watch = (o) => watchPanes({ gone: new Map(), observed: [], exited: new Set(), ...o });
+const at = (pane_id, terminal_id, kind = 'omp') => ({ pane_id, terminal_id, kind });
+
 test('hand close: a seen pane missing from two observations CONFIRM_MS apart, with no exit announced', () => {
-  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1' }], ['b', { pane_id: 'w2:p1', terminal_id: 't2' }]]);
-  const step = (s, gone, present, now, exited = new Set()) => handCloses({ seen: s, gone, present: new Set(present), exited, now });
-  const first = step(seen, new Map(), ['w2:p1', 't2'], 1000);
-  assert.deepEqual(first.confirmed, []);
-  assert.deepEqual([...first.gone], [['a', { pane_id: 'w1:p1', terminal_id: 't1', at: 1000 }]]);
-  assert.deepEqual([...first.seen.keys()], ['a', 'b']);                                  // still watched until confirmed
-  assert.deepEqual(step(first.seen, first.gone, ['w2:p1', 't2'], 1000 + CONFIRM_MS - 1).confirmed, []); // too soon
-  const second = step(first.seen, first.gone, ['w2:p1', 't2'], 1000 + CONFIRM_MS);
-  assert.deepEqual(second.confirmed, [{ agent_id: 'a', pane_id: 'w1:p1' }]);
-  assert.deepEqual([...second.seen.keys()], ['b']);
-  assert.equal(second.gone.size, 0);
+  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }], ['b', { pane_id: 'w2:p1', terminal_id: 't2', running: true }]]);
+  const step = (s, gone, now, ends = new Set()) => watch({ seen: s, gone, observed: [at('w2:p1', 't2')], ends, now });
+  for (const ends of [new Set(), new Set(['a'])]) {                                     // the same whatever relaunch_on_exit
+    const first = step(seen, new Map(), 1000, ends);
+    assert.deepEqual(first.confirmed, []);
+    assert.deepEqual([...first.gone], [['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'pane_closed', at: 1000 }]]);
+    assert.deepEqual([...first.seen.keys()], ['a', 'b']);                                // still watched until confirmed
+    assert.deepEqual(step(first.seen, first.gone, 1000 + CONFIRM_MS - 1, ends).confirmed, []); // too soon
+    const second = step(first.seen, first.gone, 1000 + CONFIRM_MS, ends);
+    assert.deepEqual(second.confirmed, [{ agent_id: 'a', pane_id: 'w1:p1', reason: 'pane_closed' }]);
+    assert.deepEqual([...second.seen.keys()], ['b']);
+    assert.equal(second.gone.size, 0);
+  }
 });
 
 test('hand close: not when the pane comes back, keeps its terminal under a new pane id, or herdr announced its exit', () => {
-  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1' }]]);
-  const gone = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', at: 0 }]]);
+  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
+  const gone = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'pane_closed', at: 0 }]]);
   const later = CONFIRM_MS * 2;
-  const back = handCloses({ seen, gone, present: new Set(['w1:p1']), exited: new Set(), now: later });
+  const back = watch({ seen, gone, observed: [at('w1:p1', 't1')], now: later });
   assert.deepEqual([back.confirmed, back.gone.size, [...back.seen.keys()]], [[], 0, ['a']]);
-  const moved = handCloses({ seen, gone, present: new Set(['w5:p2', 't1']), exited: new Set(), now: later });
+  const moved = watch({ seen, gone, observed: [at('w5:p2', 't1')], now: later });
   assert.deepEqual([moved.confirmed, moved.gone.size], [[], 0]);
-  const exited = handCloses({ seen, gone, present: new Set(), exited: new Set(['w1:p1']), now: later });
+  const exited = watch({ seen, gone, exited: new Set(['w1:p1']), now: later });
   assert.deepEqual([exited.confirmed, exited.gone.size, exited.seen.size], [[], 0, 0]); // forgotten: relaunched like any exit
   // nothing seen in this run (a restarted herdr, a client that was not watching): nothing can be a hand close
-  assert.deepEqual(handCloses({ seen: new Map(), gone: new Map(), present: new Set(), exited: new Set(), now: later }).confirmed, []);
+  assert.deepEqual(watch({ seen: new Map(), now: later }).confirmed, []);
+});
+
+test('exit: an agent not relaunched on exit, seen running, whose pane runs no agent or died, confirmed CONFIRM_MS later', () => {
+  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
+  const ends = new Set(['a']);
+  // quit, the pane stays (a plain shell)
+  const first = watch({ seen, observed: [at('w1:p1', 't1', null)], ends, now: 1000 });
+  assert.deepEqual([first.confirmed, [...first.gone]], [[], [['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'exited', at: 1000 }]]]);
+  assert.deepEqual(watch({ seen: first.seen, gone: first.gone, observed: [at('w1:p1', 't1', null)], ends, now: 1000 + CONFIRM_MS - 1 }).confirmed, []);
+  const second = watch({ seen: first.seen, gone: first.gone, observed: [at('w1:p1', 't1', null)], ends, now: 1000 + CONFIRM_MS });
+  assert.deepEqual([second.confirmed, second.gone.size, second.seen.size], [[{ agent_id: 'a', pane_id: 'w1:p1', reason: 'exited' }], 0, 0]);
+  // its pane died (pane.exited) and herdr removed it; the exit stays an exit once herdr forgets the pane
+  const died = watch({ seen, exited: new Set(['w1:p1']), ends, now: 1000 });
+  assert.deepEqual([...died.gone.values()].map((g) => g.reason), ['exited']);
+  assert.deepEqual(watch({ seen: died.seen, gone: died.gone, ends, now: 1000 + CONFIRM_MS }).confirmed, [{ agent_id: 'a', pane_id: 'w1:p1', reason: 'exited' }]);
+  // the shell first, then the pane gone with the exit announced: one exit, timed from the first look
+  assert.deepEqual(watch({ seen: first.seen, gone: first.gone, exited: new Set(['w1:p1']), ends, now: 1000 + CONFIRM_MS }).confirmed,
+    [{ agent_id: 'a', pane_id: 'w1:p1', reason: 'exited' }]);
+});
+
+test('exit: not when started again in time, relaunched on exit, never seen running this run, or nothing seen', () => {
+  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
+  const gone = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'exited', at: 0 }]]);
+  const later = CONFIRM_MS * 2;
+  const again = watch({ seen, gone, observed: [at('w1:p1', 't1')], ends: new Set(['a']), now: later });
+  assert.deepEqual([again.confirmed, again.gone.size, [...again.seen.keys()]], [[], 0, ['a']]);
+  const shell = [at('w1:p1', 't1', null)];
+  const relaunched = watch({ seen, observed: shell, now: later });                       // relaunch_on_exit: reconcile holds it
+  assert.deepEqual([relaunched.confirmed, relaunched.gone.size, [...relaunched.seen.keys()]], [[], 0, ['a']]);
+  assert.deepEqual(watch({ seen, exited: new Set(['w1:p1']), now: later }).seen.size, 0); // relaunch_on_exit, pane died: relaunched
+  // a shell already when this run first saw it (a restarted herdr or client): reconcile holds and relaunches it
+  const idle = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: false }]]);
+  assert.deepEqual(watch({ seen: idle, observed: shell, ends: new Set(['a']), now: later }).gone.size, 0);
+  assert.deepEqual(watch({ seen: idle, exited: new Set(['w1:p1']), ends: new Set(['a']), now: later }).gone.size, 0);
+  assert.deepEqual(watch({ seen: new Map(), observed: shell, ends: new Set(['a']), now: later }).confirmed, []);
 });

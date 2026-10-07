@@ -1,14 +1,14 @@
 'use strict';
-// Registering what herdr shows ([register] in node.toml) and retiring what was removed or closed by hand: the
+// Registering what herdr shows ([register] in node.toml) and retiring what was removed, closed by hand or ended: the
 // report's agent_changes, from what herdr shows and the cached desired state. Pure; node/loop.js keeps the
-// removed-worktree paths (removed-worktrees.json), the hand-closed panes (closed-panes.json) and logs.
-// Items are recomputed every pass, so each one repeats until desired shows its result (the pane bound to an
-// agent, reports_to set, the agent gone) and then is no longer produced.
+// removed-worktree paths (removed-worktrees.json), the hand-closed panes (closed-panes.json), the ended programs
+// (exited-agents.json) and logs. Items are recomputed every pass, so each one repeats until desired shows its result
+// (the pane bound to an agent, reports_to set, the agent gone) and then is no longer produced.
 
 const path = require('node:path');
 
 const KEEP_REMOVED_MS = 7 * 24 * 3600_000;
-const CONFIRM_MS = 3_000; // a bound pane missing this long, herdr answering throughout, was closed by hand
+const CONFIRM_MS = 3_000; // a watched end (pane missing, program ended) lasting this long, herdr answering throughout
 
 const under = (cwd, root) => typeof cwd === 'string' && (cwd === root || cwd.startsWith(`${root}/`));
 const removedRoot = (cwd, removed) => Object.keys(removed).find((root) => under(cwd, root)) ?? null;
@@ -33,31 +33,46 @@ function pruneRemoved(removed, agents, now) {
     .filter(([root, at]) => now - at < KEEP_REMOVED_MS && agents.some((a) => under(a.cwd, root))));
 }
 
-// Hand closes (spec §6.3). seen: Map agent_id → {pane_id, terminal_id} of bound panes this run of the client
-// observed; gone: Map agent_id → {pane_id, terminal_id, at} of those missing from an earlier observation;
-// present: Set of the pane and terminal ids herdr lists now (a pane moved to another workspace gets a new pane
-// id but keeps its terminal); exited: Set of pane ids herdr announced exited this run (pane.exited: the
-// process died, so the agent comes back). A seen pane missing without an exit is a hand close once it is still
-// missing CONFIRM_MS later: herdr answered both observations, so it was not shutting down (a stopping herdr
-// refuses requests and a killed one closes the event socket, which ends the client). A restart or a client
-// that was not watching starts with nothing seen, so neither can close anything.
-// Returns {seen, gone, confirmed: [{agent_id, pane_id}]}; the caller adds this pass's bound panes to seen.
-function handCloses({ seen, gone, present, exited, now, confirmMs = CONFIRM_MS }) {
+// The bound panes this run of the client watches (spec §6.3): hand closes, and the ends of programs not relaunched.
+// seen: Map agent_id → {pane_id, terminal_id, running} of bound panes this run observed (running: its agent ran there
+// then); gone: Map agent_id → {pane_id, terminal_id, running, reason, at} of those that ended at an earlier
+// observation; observed: herdr's panes now (a pane moved to another workspace gets a new pane id but keeps its
+// terminal); exited: Set of pane ids herdr announced exited this run (pane.exited: the pane's process died); ends: Set
+// of agent ids whose program ending retires them (relaunch_on_exit false).
+// - A seen pane missing without an exit was closed by hand (reason pane_closed).
+// - An agent of `ends` seen running whose pane now runs no agent (it quit, the pane stays) or is missing after an exit
+//   (it died with its pane) ended (reason exited). Any other exit is forgotten: reconcile holds and relaunches it.
+// Either is confirmed once it still holds CONFIRM_MS later: herdr answered both observations, so it was not shutting
+// down (a stopping herdr refuses requests and a killed one closes the event socket, which ends the client). A restart
+// or a client that was not watching starts with nothing seen, so neither can close or end anything.
+// Returns {seen, gone, confirmed: [{agent_id, pane_id, reason}]}; the caller adds this pass's bound panes to seen.
+function watchPanes({ seen, gone, observed, exited, ends = new Set(), now, confirmMs = CONFIRM_MS }) {
+  const panes = new Map();
+  for (const p of observed) { panes.set(p.pane_id, p); if (p.terminal_id) panes.set(p.terminal_id, p); }
   const nextSeen = new Map(), nextGone = new Map(), confirmed = [];
   for (const [agentId, pane] of seen) {
-    if (present.has(pane.pane_id) || (pane.terminal_id && present.has(pane.terminal_id))) { nextSeen.set(agentId, pane); continue; }
-    if (exited.has(pane.pane_id)) continue;
+    const p = panes.get(pane.pane_id) ?? (pane.terminal_id ? panes.get(pane.terminal_id) : undefined);
     const was = gone.get(agentId);
-    const since = was?.pane_id === pane.pane_id ? was.at : now;
-    if (now - since >= confirmMs) { confirmed.push({ agent_id: agentId, pane_id: pane.pane_id }); continue; }
-    nextGone.set(agentId, { ...pane, at: since });
+    const ending = pane.running && ends.has(agentId);
+    let reason;
+    if (p) {
+      if (p.kind || !ending) { nextSeen.set(agentId, pane); continue; }
+      reason = 'exited';
+    } else if (exited.has(pane.pane_id) || was?.reason === 'exited') {
+      if (!ending) continue;
+      reason = 'exited';
+    } else reason = 'pane_closed';
+    const since = was?.pane_id === pane.pane_id && was.reason === reason ? was.at : now;
+    if (now - since >= confirmMs) { confirmed.push({ agent_id: agentId, pane_id: pane.pane_id, reason }); continue; }
+    nextGone.set(agentId, { ...pane, reason, at: since });
     nextSeen.set(agentId, pane);
   }
   return { seen: nextSeen, gone: nextGone, confirmed };
 }
 
-// A closed pane's agent stays in closed-panes.json ({agent_id: {pane_id, at}}) until desired no longer has it.
-const pruneClosed = (closed, agents) => Object.fromEntries(Object.entries(closed).filter(([id]) => agents.some((a) => a.id === id)));
+// A closed pane's or ended program's agent stays in closed-panes.json or exited-agents.json ({agent_id: {pane_id, at}})
+// until `agents` (desired rows) no longer has it.
+const keepDesired = (pending, agents) => Object.fromEntries(Object.entries(pending).filter(([id]) => agents.some((a) => a.id === id)));
 
 // Panes let go: an agent that left desired while bound (retired through the API, moved to another computer)
 // leaves its process running in its pane; that pane is not registered again while the same terminal still runs an
@@ -98,13 +113,14 @@ const nameFor = (p) => p.agent_name || p.workspace_label || (p.cwd ? path.posix.
 // observed: raw herdr panes with checkout_path and repo_root; matches: reconcile's {agent_id: pane_id};
 // held: pane ids never registered: bound to agents left out of reconcile (refused, retiring), in a conflict, or
 // released (releasedPanes);
-// removed: removed worktrees; closed: closed-panes.json.
+// removed: removed worktrees; closed: closed-panes.json; exits: exited-agents.json.
 // Returns {changes, missingProfiles: kinds seen in an untracked pane with no register.profiles entry}.
-function agentChanges({ register, agents, all, observed, matches, held = new Set(), removed = {}, closed = {} }) {
+function agentChanges({ register, agents, all, observed, matches, held = new Set(), removed = {}, closed = {}, exits = {} }) {
   const changes = [], missingProfiles = new Set();
   for (const [agent_id, checkout_path] of Object.entries(retiring(all, removed))) changes.push({ op: 'retire', agent_id, checkout_path });
   const byId = new Map(all.map((a) => [a.id, a]));
   for (const [agent_id, c] of Object.entries(closed)) if (byId.has(agent_id)) changes.push({ op: 'retire', agent_id, reason: 'pane_closed', pane_id: c.pane_id });
+  for (const [agent_id, e] of Object.entries(exits)) if (byId.has(agent_id)) changes.push({ op: 'retire', agent_id, reason: 'exited', pane_id: e.pane_id });
   if (!register) return { changes, missingProfiles };
 
   const agentOn = new Map(Object.entries(matches).map(([id, paneId]) => [paneId, id]));
@@ -129,4 +145,4 @@ function agentChanges({ register, agents, all, observed, matches, held = new Set
   return { changes, missingProfiles };
 }
 
-module.exports = { agentChanges, handCloses, pruneClosed, releasedPanes, retiring, pruneRemoved, managerFor, KEEP_REMOVED_MS, CONFIRM_MS };
+module.exports = { agentChanges, watchPanes, keepDesired, releasedPanes, retiring, pruneRemoved, managerFor, KEEP_REMOVED_MS, CONFIRM_MS };

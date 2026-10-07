@@ -481,13 +481,13 @@ function workers() {
   return w;
 }
 
-test('agent_changes register: an agent like adoption, bound to the pane, reporting to its manager; events by the node; desired has it', () => {
+test('agent_changes register: an agent like adoption, bound to the pane, reporting to its manager, not relaunched on exit; events by the node; desired has it', () => {
   const w = workers();
   const seq = w.seq();
   w.changes([w.reg()]);
   const a = w.named('CIO-68');
   assert.deepEqual([a.space_id, a.node_id, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.enabled, a.resume, a.relaunch_on_exit, a.reports_to],
-    [w.space.work, w.office.id, 'omp', 'omp', '/w/a', 'CIO-68', 'S8', 1, 1, 1, w.cio.principal_id]);
+    [w.space.work, w.office.id, 'omp', 'omp', '/w/a', 'CIO-68', 'S8', 1, 1, 0, w.cio.principal_id]);
   assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE pane_id = 'w8:p1'").get().agent_id, a.id);
   const evs = w.db.prepare('SELECT type, actor_id, agent_id, node_id, data FROM events WHERE seq > ? AND agent_id = ? ORDER BY seq').all(seq, a.id);
   assert.deepEqual(evs.map((e) => e.type), ['adopted', 'reports_to_changed']);
@@ -566,8 +566,8 @@ test('agent_changes register without a manager: into an accepted space where the
   assert.equal(w.named('notes'), undefined);
   w.changes([item], [w.inst(), pane]);
   const a = w.named('notes');
-  assert.deepEqual([a.space_id, a.node_id, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.reports_to],
-    [w.space.work, w.office.id, 'omp', 'omp', '/home/alice/notes', 'notes', 'S2', null]);
+  assert.deepEqual([a.space_id, a.node_id, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.reports_to, a.relaunch_on_exit],
+    [w.space.work, w.office.id, 'omp', 'omp', '/home/alice/notes', 'notes', 'S2', null, 0]);
   assert.deepEqual(w.after(seq).filter((e) => e.type === 'adopted' || e.type === 'reports_to_changed').map((e) => [e.type, e.data.pane_id, e.data.by, e.data.reason]),
     [['adopted', 'w2:p1', 'node', 'seen']]);
   assert.deepEqual(w.model.desiredFor(w.office.id).bindings[a.id], { pane_id: 'w2:p1' });
@@ -692,5 +692,21 @@ test('agent_changes retire pane_closed: own live agents, with the pane in the ev
   assert.ok(w.model.agentRow(w.cio.id).retired_at);
   w.changes([close(w.cio.id)], []);
   assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', reason: 'pane_closed', pane_id: 'w1:p1' }]);
+  assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
+});
+
+test('agent_changes retire exited: own live agents not relaunched on exit, with the pane in the event; resent or other items change nothing', () => {
+  const w = workers();
+  const remote = w.model.createAgent(w.alice(), { space: 'work', name: 'remote', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/r', relaunch_on_exit: false }).agent;
+  const seq = w.seq();
+  const exit = (agentId, o = {}) => ({ op: 'retire', agent_id: agentId, reason: 'exited', pane_id: 'w1:p1', ...o });
+  w.changes([exit(remote.id), exit(w.cio.id, { pane_id: '' }), exit(w.cio.id)]);   // CIO is relaunched on exit (created by a person)
+  assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
+  assert.equal(w.model.agentRow(remote.id).retired_at, null);
+  w.model.updateAgent(w.alice(), w.cio.id, { relaunch_on_exit: false });
+  w.changes([exit(w.cio.id)], [], 0);                                        // applies whatever desired state the report was built on
+  assert.ok(w.model.agentRow(w.cio.id).retired_at);
+  w.changes([exit(w.cio.id)], []);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', reason: 'exited', pane_id: 'w1:p1' }]);
   assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
 });

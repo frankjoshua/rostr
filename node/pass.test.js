@@ -22,7 +22,7 @@ test('profile → launch argv and env; herdr name; label defaults to the herdr n
   const { desired, refused } = buildInput({ agents: [row({ session_id: 'S1' })], bindings: {} }, cfg, [], {});
   assert.deepEqual(refused, []);
   assert.deepEqual(desired, [{
-    id: A, name: 'cio', kind: 'claude', cwd: '/a', workspace_label: 'cio', session_id: 'S1', resume: true, relaunch_on_exit: true, enabled: true,
+    id: A, name: 'cio', kind: 'claude', cwd: '/a', workspace_label: 'cio', session_id: 'S1', resume: true, enabled: true,
     launch: ['pl'], env: { CLAUDE_CONFIG_DIR: '/home/j/.claude-work' },
   }]);
   assert.equal(buildInput({ agents: [row({ workspace_label: 'CIO desk' })], bindings: {} }, cfg, [], {}).desired[0].workspace_label, 'CIO desk');
@@ -59,14 +59,15 @@ test('bindings: local wins, server fills gaps, refused/retired agents dropped', 
   assert.deepEqual(bindings, { [A]: { pane_id: 'w1:p1' }, [B]: { pane_id: 'w2:p1' } });
 });
 
-test('a bound pane whose agent exited (plain shell) is presented as the agent, exited → held, no rename', () => {
+test('a bound pane whose agent exited (plain shell) is presented as the agent, exited → held, no rename, whatever relaunch_on_exit', () => {
   const shell = pane({ kind: null, agent_name: null, agent_status: null });
   const input = buildInput({ agents: [row()], bindings: {} }, cfg, [shell], { [A]: { pane_id: 'w1:p1' } });
   assert.deepEqual(input.observed[0], { ...shell, kind: 'claude', agent_name: 'cio', agent_status: 'exited' });
   const plan = reconcile(input.desired, input.observed, input.bindings, { now: 0, backoff: {} });
   assert.deepEqual(plan.actions.map((a) => a.type), ['hold']);
+  // an exit the node did not watch (a restarted herdr or client): relaunched even when not relaunched on exit
   const kept = buildInput({ agents: [row({ relaunch_on_exit: false })], bindings: {} }, cfg, [shell], { [A]: { pane_id: 'w1:p1' } });
-  assert.deepEqual(reconcile(kept.desired, kept.observed, kept.bindings, { now: 0, backoff: {} }).actions, []);
+  assert.deepEqual(reconcile(kept.desired, kept.observed, kept.bindings, { now: 0, backoff: {} }).actions.map((a) => a.type), ['hold']);
 });
 
 test('exitResults: one `exited` result per exit', () => {

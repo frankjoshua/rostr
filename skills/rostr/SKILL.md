@@ -92,14 +92,19 @@ curl -s "$ROSTR_URL/health"                      # ok | degraded | critical, wit
   … when taken) into `space`, reporting to no one — or, in a herdr worktree whose label names another agent
   (e.g. `LEAD-12`), or with `repo = true` in a worktree of the repo another agent works in, into that agent's
   space, reporting to it. Nothing is registered into a space until an operator has added one agent of it to
-  that computer. Without `[register]`, untracked agents are only shown.
+  that computer. Without `[register]`, untracked agents are only shown. Registered agents have
+  `relaunch_on_exit` false: herdr restarts bring them back, but quitting one (or its pane dying) retires it.
+  Starting the program again in that pane registers a new agent.
 - The client changes what should be only from deliberate actions it saw in herdr while it ran: a Buzz bridge
   attached or detached by hand, a worktree removed, an agent's pane or workspace closed by hand (`herdr pane
-  close`, `herdr workspace close`, closing it in herdr's UI) — that agent is retired, not relaunched. Crashes,
-  an agent exiting, herdr stops, kills and restarts, and anything that happened while the client was not
+  close`, `herdr workspace close`, closing it in herdr's UI) — that agent is retired, not relaunched — and the
+  program of an agent with `relaunch_on_exit` false ending (retired, `agent_retired` reason `exited`). Crashes,
+  other agents exiting, herdr stops, kills and restarts, and anything that happened while the client was not
   running never change it: those agents come back. To stop an agent for good, close its pane, `--disable` it
   or `retire` it through rostr.
-- An agent that quits in a pane left open is relaunched there after 20 s, so a restart by hand wins.
+- An agent with `relaunch_on_exit` true (the default for agents added or adopted through rostr) that quits in a
+  pane left open is relaunched there after 20 s, so a restart by hand wins. `rostr agent edit <ref> --relaunch`
+  makes a registered agent come back like that; `--no-relaunch` makes any agent retire when it quits.
 
 ## Add rostr to a computer's herdr
 
@@ -143,7 +148,8 @@ computer entry, `bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --ses
 ## Troubleshoot
 
 - Client log and state: `~/.local/state/herdr/plugins/rostr/` (`loop.log`, `loop.pid`, `desired.json`,
-  `bindings.json`, `closed-panes.json` for hand closes waiting for the server) for the default herdr session's
+  `bindings.json`, `closed-panes.json` and `exited-agents.json` for hand closes and ended programs waiting for the
+  server) for the default herdr session's
   node; `…/plugins/rostr/sessions/<session>/` for the node of a named session. One loop per herdr session that
   has a node.
 - Force a pass: `herdr plugin action invoke reconcile --plugin rostr` (add `--session <session>` before
