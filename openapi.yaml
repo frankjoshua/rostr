@@ -873,13 +873,43 @@ components:
         enabled: { type: boolean }
         tags: { type: array, items: { type: string } }
         revision: { type: integer, description: Server-wide counter; raised by every change to the agent. }
+    ReportsTo:
+      description: |
+        Who the agent reports to: one agent's or person's principal, in any space. It only describes; it never
+        grants access. `null` for none. An agent the caller cannot see shows as `{ "hidden": true }`, never
+        its name or id.
+      oneOf:
+        - type: 'null'
+        - type: object
+          additionalProperties: false
+          required: [type, principal_id, agent_id, name, space, retired]
+          properties:
+            type: { const: agent }
+            principal_id: { type: string }
+            agent_id: { type: string }
+            name: { type: string }
+            space: { type: string, description: Space slug. }
+            retired: { type: boolean }
+        - type: object
+          additionalProperties: false
+          required: [type, principal_id, name]
+          properties:
+            type: { const: person }
+            principal_id: { type: string }
+            name: { type: string }
+        - type: object
+          additionalProperties: false
+          required: [hidden]
+          properties:
+            hidden: { const: true }
     AgentView:
       type: object
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
         - type: object
-          required: [node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels]
+          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels]
           properties:
+            reports_to: { $ref: '#/components/schemas/ReportsTo' }
             node_id: { type: string }
             node_name: { type: string }
             notes: { type: string }
@@ -936,6 +966,14 @@ components:
         relaunch_on_exit: { type: boolean, default: true }
         tags: { type: array, items: { type: string, minLength: 1, maxLength: 64 }, default: [] }
         notes: { type: string, default: '' }
+        reports_to:
+          description: |
+            An agent ref (id, or a name exactly one visible live agent has) or a person principal id; `null`
+            clears. Needs a visible, live agent (not this one, and not one that already reports to this agent
+            directly or through others: 409) or a person holding a grant on the agent's space (otherwise 404,
+            like an unknown agent). Omitted, it is unchanged, on PUT too. The object a GET returns is accepted
+            and ignored. A change bumps the revision and writes `reports_to_changed`.
+          anyOf: [{ type: [string, 'null'] }, { type: object }]
     AgentCreate:
       description: POST /v1/agents and PUT /v1/agents/{ref}. PUT resets omitted optional fields to their defaults.
       type: object
@@ -1118,7 +1156,7 @@ components:
         type:
           type: string
           enum: [principal_created, credential_added, credential_revoked, grant_issued, grant_revoked,
-            agent_created, adopted, agent_changed, agent_retired, session_recorded,
+            agent_created, adopted, agent_changed, agent_retired, session_recorded, reports_to_changed,
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
             channel_gone, address_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
@@ -1353,6 +1391,45 @@ components:
                   op: { const: remove }
                   agent_id: { type: string }
                   channel_id: { type: string }
+        agent_changes:
+          description: |
+            Worktree workers (node.toml `[workers]`), applied after `instances`. `register` creates an agent from
+            an untracked pane in a matching worktree (as adoption does; name `name`, else the first free
+            `name-2`, `name-3`, … in the space), bound to that pane, reporting to `reports_to` (an agent id). It
+            needs the pane unbound with that kind, the space accepted by this node, the manager a live agent on
+            this node in that space, the profile one this node reported, and no live agent of that kind with
+            that cwd on the node. `link` sets `reports_to` (an agent id, live on this node) of the node's own
+            agent when it has none, never overwriting, never a loop. `retire` retires the node's own agent
+            whose cwd is `checkout_path` or under it. The node repeats an item until its desired state shows
+            the result; items that do not hold are dropped.
+          type: array
+          items:
+            oneOf:
+              - type: object
+                required: [op, pane_id, name, space, kind, cwd, profile, reports_to]
+                properties:
+                  op: { const: register }
+                  pane_id: { type: string }
+                  name: { type: string }
+                  space: { type: string, description: Space slug or id. }
+                  kind: { $ref: '#/components/schemas/AgentKind' }
+                  cwd: { type: string, pattern: '^/' }
+                  profile: { type: string }
+                  workspace_label: { type: [string, 'null'] }
+                  session_id: { type: [string, 'null'] }
+                  reports_to: { type: string, description: Agent id of the manager. }
+              - type: object
+                required: [op, agent_id, reports_to]
+                properties:
+                  op: { const: link }
+                  agent_id: { type: string }
+                  reports_to: { type: string, description: Agent id. }
+              - type: object
+                required: [op, agent_id, checkout_path]
+                properties:
+                  op: { const: retire }
+                  agent_id: { type: string }
+                  checkout_path: { type: string, pattern: '^/' }
         results:
           description: Numbered outcomes; only those above the last recorded seq become events.
           type: array
@@ -1397,8 +1474,9 @@ components:
       type: object
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
-        - required: [channels]
+        - required: [reports_to, channels]
           properties:
+            reports_to: { type: [string, 'null'], description: 'The principal id it reports to (an agent''s id is its principal id), or null.' }
             channels:
               description: Configured channels.
               type: array

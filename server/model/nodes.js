@@ -1,7 +1,7 @@
 'use strict';
 const { uuidv7 } = require('../ids');
-const { nodeState, agentStatus, CHANNEL_TYPE_RE, isConfig } = require('./agents');
-const { fail } = require('./errors');
+const { nodeState, agentStatus, CHANNEL_TYPE_RE, isConfig, isObject } = require('./agents');
+const { fail, RostrError } = require('./errors');
 const { requireName } = require('./access');
 
 const MISSING_MS = 300_000;
@@ -14,7 +14,6 @@ const CONFIGURED_STATES = new Set(['attached', 'detached', 'failed']);
 const parse = (s) => (s == null ? null : JSON.parse(s));
 const list = (v) => (Array.isArray(v) ? v : []);
 const str = (v) => (typeof v === 'string' && v ? v : null);
-const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // Spec §9 rule table. Pure: plain objects in, {status, issues} out.
 // nodes: [{id, name, state, conflicts: [{agent_id}]}];
@@ -132,9 +131,55 @@ function nodesModel(ctx) {
       recordSessions(agents, list(report.sessions), event);
       recordResults(nodeId, list(report.results), own, event);
       applyChannelChanges(nodeId, agents, list(report.channel_changes), at, event);
+      applyAgentChanges(nodeId, list(report.agent_changes));
       return m.recordUsage(nodeId, agents, list(report.usage));
     });
     if (usage) m.publishUsage(usage); // after the commit, like events
+  }
+
+  // Worktree workers (the node's [workers] setting): register an untracked agent the node saw in a matching
+  // worktree, link an agent there to its manager, retire agents whose worktree the node saw removed. Runs
+  // after replaceInstances, so this report's instances exist. Idempotent: the node repeats an item until its
+  // desired state shows the result. Items that do not hold are dropped silently. Each change's event names
+  // this node, so the hub pushes it the new desired state.
+  function applyAgentChanges(nodeId, changes) {
+    const node = m.nodeRow(nodeId);
+    const actor = { principal: { id: nodeId } };
+    const accepted = new Set(parse(node.accepted_spaces));
+    const profiles = new Set(parse(node.profiles));
+    const liveOwn = (id) => { const a = typeof id === 'string' ? m.agentRow(id) : null; return a && a.node_id === nodeId && !a.retired_at ? a : null; };
+    for (const c of changes.filter(isObject)) {
+      if (c.op === 'register') {
+        try { registerWorker(nodeId, c, { actor, accepted, profiles, liveOwn }); } catch (e) { if (!(e instanceof RostrError)) throw e; } // a bad field drops the item
+      } else if (c.op === 'link') {
+        const agent = liveOwn(c.agent_id);
+        const target = liveOwn(c.reports_to);
+        if (!agent || !target || agent.reports_to != null || target.id === agent.id || m.reportsLoop(agent.principal_id, target.principal_id)) continue;
+        m.setReportsTo(agent, target.principal_id, nodeId, { by: 'node', reason: 'worktree' });
+      } else if (c.op === 'retire') {
+        const agent = liveOwn(c.agent_id);
+        const path = typeof c.checkout_path === 'string' && c.checkout_path.startsWith('/') ? c.checkout_path.replace(/\/+$/, '') : '';
+        if (!agent || !path || (agent.cwd !== path && !agent.cwd.startsWith(`${path}/`))) continue;
+        m.retireRow(agent, nodeId, { by: 'node', reason: 'worktree_removed', checkout_path: c.checkout_path });
+      }
+    }
+  }
+
+  // One worker per worktree and kind: a live agent of that kind with that cwd on this node means the item was
+  // applied already (the node may resend it before the binding reaches it), so nothing is created twice.
+  function registerWorker(nodeId, c, { actor, accepted, profiles, liveOwn }) {
+    const inst = typeof c.pane_id === 'string' ? db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(nodeId, c.pane_id) : null;
+    if (!inst || !inst.kind || inst.agent_id || c.kind !== inst.kind || !profiles.has(c.profile)) return;
+    const cols = m.normalize({ space: c.space, node: nodeId, name: c.name, kind: c.kind, profile: c.profile, cwd: c.cwd,
+      workspace_label: c.workspace_label ?? null });
+    const manager = liveOwn(c.reports_to);
+    if (!accepted.has(cols.space_id) || !manager || manager.space_id !== cols.space_id) return;
+    if (db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND kind = ? AND cwd = ? AND retired_at IS NULL').get(nodeId, cols.kind, cols.cwd)) return;
+    const taken = new Set(db.prepare('SELECT name FROM agents WHERE space_id = ? AND retired_at IS NULL').all(cols.space_id).map((a) => a.name));
+    let name = cols.name;
+    for (let n = 2; taken.has(name); n += 1) name = `${cols.name}-${n}`;
+    m.adoptInstance(actor, inst, { ...cols, name: requireName(name), session_id: str(c.session_id) ?? inst.session_id, reports_to: manager.principal_id },
+      { by: 'node', reason: 'worktree' }, { by: 'node', reason: 'worktree' });
   }
 
   // spec §6.3: the node changes what should be only from a deliberate action it saw in herdr (a Buzz bridge

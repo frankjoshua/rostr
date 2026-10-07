@@ -8,10 +8,11 @@ const USAGE = `usage:
   rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
   rostr usage [--since 24h|7d|ISO] [--until ISO] [--space s] [--agent ref] [--node id]
               [--by agent,space,node,role,name,model,hour,session] [--json]
+  rostr agent show <ref> [--json]
   rostr agent add --space s --name n --kind k --node id --profile p --cwd dir
-                  [--label l] [--tag t]... [--notes x] [--disabled] [--no-resume] [--no-relaunch] [--json]
+                  [--label l] [--tag t]... [--notes x] [--reports-to ref] [--disabled] [--no-resume] [--no-relaunch] [--json]
   rostr agent edit <ref> [--name n] [--space s] [--kind k] [--node id] [--profile p] [--cwd dir]
-                  [--label l] [--tag t]... [--notes x] [--enable|--disable]
+                  [--label l] [--tag t]... [--notes x] [--reports-to ref|none] [--enable|--disable]
                   [--resume|--no-resume] [--relaunch|--no-relaunch] [--json]
   rostr agent retire <ref> [--json]
   rostr adopt --node id --pane pane_id --space s --name n --profile p [--json]
@@ -22,6 +23,7 @@ const USAGE = `usage:
   rostr grant add (--principal id | --claim provider:claim=value) --role r
                   (--space s | --agent ref | --tag space:tag | --node id) [--expires iso] [--json]
   rostr grant rm <grant-id>
+--reports-to: an agent (id or name) or a person principal id; none clears it.
 env: ROSTR_URL (required), ROSTR_TOKEN
 exit: 0 ok, 1 not found/conflict/error, 2 forbidden, 64 usage`;
 
@@ -102,8 +104,23 @@ function formatContact(c) {
   return lines.join('\n');
 }
 
+// An agent view's reports_to (not null): the name, "(hidden)" for an agent the caller cannot see.
+const reportsTo = (r) => (r.hidden ? '(hidden)' : r.name);
+
+function formatAgent(a) {
+  const to = a.reports_to;
+  const where = !to || to.hidden ? '' : to.type === 'person' ? ' (person)' : ` (${to.space}${to.retired ? ', retired' : ''})`;
+  const rows = [
+    ['space', a.space_slug], ['node', `${a.node_name} (${a.node_state})`], ['status', a.status], ['kind', a.kind],
+    ['profile', a.profile], ['cwd', a.cwd], ['label', a.workspace_label], ['reports to', to ? reportsTo(to) + where : null],
+    ['tags', a.tags.join(', ') || null], ['enabled', a.enabled], ['revision', a.revision], ['notes', a.notes || null],
+  ];
+  return [`${a.name} (${a.id})`, ...rows.map(([k, v]) => `  ${k.padEnd(10)}  ${v ?? '-'}`),
+    ...a.channels.map((ch) => `  channel     ${ch.type} ${ch.state}`)].join('\n');
+}
+
 const AGENT_FIELDS = {
-  space: str, name: str, kind: str, node: str, profile: str, cwd: str, label: str, notes: str,
+  space: str, name: str, kind: str, node: str, profile: str, cwd: str, label: str, notes: str, 'reports-to': str,
   tag: { type: 'string', multiple: true },
 };
 
@@ -112,6 +129,7 @@ function agentBody(values) {
   for (const k of ['space', 'name', 'kind', 'node', 'profile', 'cwd', 'notes']) if (values[k] !== undefined) body[k] = values[k];
   if (values.label !== undefined) body.workspace_label = values.label;
   if (values.tag !== undefined) body.tags = values.tag;
+  if (values['reports-to'] !== undefined) body.reports_to = values['reports-to'] === 'none' ? null : values['reports-to'];
   return body;
 }
 
@@ -162,8 +180,14 @@ const COMMANDS = {
     for (const k of ['space', 'node', 'tag', 'status', 'name']) if (values[k] !== undefined) q.set(k, values[k]);
     const r = await api('GET', `/v1/agents${q.size ? `?${q}` : ''}`);
     if (values.json) return r;
-    return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'STATUS'],
-      r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, a.status]));
+    return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'STATUS', 'REPORTS TO'],
+      r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, a.status, a.reports_to && reportsTo(a.reports_to)]));
+  },
+
+  async 'agent show'(args) {
+    const { values, positionals: [ref] } = parse(args, {}, 1);
+    const r = await api('GET', `/v1/agents/${enc(ref)}`);
+    return values.json ? r : formatAgent(r.agent);
   },
 
   async usage(args) {

@@ -66,7 +66,7 @@ test('desiredFor: contract row shape, live agents of this node only, bindings, r
     revision: w.cio.revision,
     agents: [{ id: w.cio.id, space_id: w.space.work, space_slug: 'work', name: 'CIO', kind: 'omp', launcher: 'herdr', profile: 'omp',
       cwd: '/a/cio', workspace_label: null, session_id: null, resume: true, relaunch_on_exit: true, enabled: true, tags: [], revision: w.cio.revision,
-      channels: [] }],
+      reports_to: null, channels: [] }],
     bindings: {},
   });
   w.hello();
@@ -440,4 +440,141 @@ test('sweepNodes: node_stale then node_offline, once each; first sweep only seed
   w.model.sweepNodes();
   const types = w.types().filter((t) => t === 'node_stale' || t === 'node_offline');
   assert.deepEqual(types, ['node_stale', 'node_offline']);
+});
+
+// ---- agent_changes: worktree workers
+function workers() {
+  const w = world();
+  w.hello();
+  w.worker = (o = {}) => w.inst({ pane_id: 'w8:p1', workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', herdr_name: 'cio-68', status: 'working', session_id: 'S8', agent_id: null, ...o });
+  w.reg = (o = {}) => ({ op: 'register', pane_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
+    workspace_label: 'CIO-68', session_id: 'S8', reports_to: w.cio.id, ...o });
+  w.changes = (agentChanges, instances = [w.inst(), w.worker()]) => w.report({ instances, agent_changes: agentChanges });
+  w.live = () => w.db.prepare('SELECT * FROM agents WHERE retired_at IS NULL ORDER BY created_at, id').all();
+  w.named = (name) => w.db.prepare('SELECT * FROM agents WHERE name = ? AND retired_at IS NULL').get(name);
+  return w;
+}
+
+test('agent_changes register: an agent like adoption, bound to the pane, reporting to its manager; events by the node; desired has it', () => {
+  const w = workers();
+  const seq = w.seq();
+  w.changes([w.reg()]);
+  const a = w.named('CIO-68');
+  assert.deepEqual([a.space_id, a.node_id, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.enabled, a.resume, a.relaunch_on_exit, a.reports_to],
+    [w.space.work, w.office.id, 'omp', 'omp', '/w/a', 'CIO-68', 'S8', 1, 1, 1, w.cio.principal_id]);
+  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE pane_id = 'w8:p1'").get().agent_id, a.id);
+  const evs = w.db.prepare('SELECT type, actor_id, agent_id, node_id, data FROM events WHERE seq > ? AND agent_id = ? ORDER BY seq').all(seq, a.id);
+  assert.deepEqual(evs.map((e) => e.type), ['adopted', 'reports_to_changed']);
+  assert.ok(evs.every((e) => e.actor_id === w.office.id && e.node_id === w.office.id));
+  const adopted = JSON.parse(evs[0].data);
+  assert.deepEqual([adopted.pane_id, adopted.by, adopted.reason], ['w8:p1', 'node', 'worktree']);
+  assert.deepEqual(JSON.parse(evs[1].data), { old: null, new: w.cio.principal_id, by: 'node', reason: 'worktree' });
+  const d = w.model.desiredFor(w.office.id);
+  assert.equal(d.agents.find((x) => x.id === a.id).reports_to, w.cio.principal_id);
+  assert.equal(d.agents.find((x) => x.id === w.cio.id).reports_to, null);
+  assert.deepEqual(d.bindings[a.id], { pane_id: 'w8:p1' });
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.reports_to.name, 'CIO');
+});
+
+test('agent_changes register: a resent item creates nothing twice, before or after the node reports the binding', () => {
+  const w = workers();
+  w.changes([w.reg()]);
+  const a = w.named('CIO-68');
+  const count = () => w.db.prepare('SELECT COUNT(*) n FROM agents').get().n;
+  const before = count();
+  const events = w.db.prepare('SELECT COUNT(*) n FROM events WHERE type IN (?, ?)').pluck();
+  const logged = events.get('adopted', 'reports_to_changed');
+  w.changes([w.reg()]);                                          // the node had not seen the binding yet: pane unbound again
+  w.changes([w.reg()], [w.inst(), w.worker({ agent_id: a.id })]); // and once it has
+  w.changes([w.reg(), w.reg()]);                                 // twice in one report
+  assert.equal(count(), before);
+  assert.equal(events.get('adopted', 'reports_to_changed'), logged);
+});
+
+test('agent_changes register: name, then the first free name-2, name-3 among live agents of the space', () => {
+  const w = workers();
+  w.model.createAgent(w.alice(), { space: 'work', name: 'CIO-68', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/x' });
+  w.model.createAgent(w.alice(), { space: 'work', name: 'CIO-68-2', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/y' });
+  const old = w.model.createAgent(w.alice(), { space: 'work', name: 'CIO-68-3', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/z' }).agent;
+  w.model.retireAgent(w.alice(), old.id);                           // retired names are free
+  w.model.createAgent(w.alice(), { space: 'personal', name: 'CIO-68-3', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/p' }); // other space
+  w.changes([w.reg()]);
+  assert.deepEqual(w.live().filter((a) => a.space_id === w.space.work && a.name.startsWith('CIO-68')).map((a) => [a.name, a.node_id]),
+    [['CIO-68', w.laptop.id], ['CIO-68-2', w.laptop.id], ['CIO-68-3', w.office.id]]);
+});
+
+test('agent_changes register: dropped for an unaccepted space, unknown profile, foreign or retired manager, kind mismatch, bad pane or cwd', () => {
+  const w = workers();
+  const pcio = w.model.createAgent(w.alice(), { space: 'personal', name: 'PCIO', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/p' }).agent;
+  const remote = w.model.createAgent(w.alice(), { space: 'work', name: 'remote', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/r' }).agent;
+  const gone = w.model.createAgent(w.alice(), { space: 'work', name: 'gone', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/g' }).agent;
+  w.model.retireAgent(w.alice(), gone.id);
+  const live = w.live().length;
+  for (const item of [
+    w.reg({ space: 'personal', reports_to: pcio.id }),   // personal is not in the node's accepted spaces
+    w.reg({ space: 'nowhere' }),
+    w.reg({ profile: 'cl' }),                            // not a profile the node reported
+    w.reg({ reports_to: remote.id }),                    // manager on another node
+    w.reg({ reports_to: gone.id }),                      // manager retired
+    w.reg({ reports_to: pcio.id }),                      // manager in another space
+    w.reg({ reports_to: 'nobody' }),
+    w.reg({ kind: 'claude' }),                           // the pane runs omp
+    w.reg({ pane_id: 'w9:p9' }),                         // no such pane
+    w.reg({ cwd: 'relative/path' }),
+    w.reg({ name: '' }),
+  ]) w.changes([item]);
+  w.changes([w.reg()], [w.inst(), w.worker({ kind: null })]);   // a pane without an agent
+  assert.equal(w.live().length, live);
+  w.model.createAgent(w.alice(), { space: 'work', name: 'other', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/w/a' });
+  w.changes([w.reg()]);                                  // the worktree already has a live omp agent on this node
+  assert.equal(w.named('CIO-68'), undefined);
+  w.changes([w.reg({ unknown: 1, op: 'frobnicate' }), 'junk', null]);
+  assert.equal(w.named('CIO-68'), undefined);
+});
+
+test('agent_changes link: only when reports_to is null, to a live agent on this node, never itself, never a loop', () => {
+  const w = workers();
+  const dev = w.model.createAgent(w.alice(), { space: 'personal', name: 'dev', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/w/dev' }).agent;
+  const remote = w.model.createAgent(w.alice(), { space: 'work', name: 'remote', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/r' }).agent;
+  const seq = w.seq();
+  w.changes([{ op: 'link', agent_id: dev.id, reports_to: remote.id }, { op: 'link', agent_id: dev.id, reports_to: dev.id },
+    { op: 'link', agent_id: remote.id, reports_to: w.cio.id }]);        // target elsewhere, itself, an agent not on this node
+  assert.equal(w.model.agentRow(dev.id).reports_to, null);
+  assert.equal(w.model.agentRow(remote.id).reports_to, null);
+  w.changes([{ op: 'link', agent_id: dev.id, reports_to: w.cio.id }]);   // any space on this node
+  assert.equal(w.model.agentRow(dev.id).reports_to, w.cio.principal_id);
+  assert.ok(w.model.agentRow(dev.id).revision > dev.revision);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'reports_to_changed'),
+    [{ type: 'reports_to_changed', data: { old: null, new: w.cio.principal_id, by: 'node', reason: 'worktree' } }]);
+  w.changes([{ op: 'link', agent_id: w.cio.id, reports_to: dev.id }]);   // CIO → dev → CIO would loop
+  assert.equal(w.model.agentRow(w.cio.id).reports_to, null);
+  const other = w.model.createAgent(w.alice(), { space: 'work', name: 'other', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/o' }).agent;
+  w.model.updateAgent(w.alice(), dev.id, { reports_to: w.boot.principal_id });   // set by a person
+  w.changes([{ op: 'link', agent_id: dev.id, reports_to: other.id }]);   // never overwritten
+  assert.equal(w.model.agentRow(dev.id).reports_to, w.boot.principal_id);
+  assert.equal(w.after(seq).filter((e) => e.type === 'reports_to_changed').length, 2);
+});
+
+test('agent_changes retire: own live agents whose cwd is the checkout path or under it, not a sibling sharing the prefix', () => {
+  const w = workers();
+  const make = (name, cwd, node = w.office.id) => w.model.createAgent(w.alice(), { space: 'work', name, kind: 'omp', node, profile: 'omp', cwd }).agent;
+  const root = make('root', '/w/a');
+  const deep = make('deep', '/w/a/src/x');
+  const sibling = make('sibling', '/w/ab');
+  const remote = make('remote', '/w/a', w.laptop.id);
+  const seq = w.seq();
+  w.changes([{ op: 'retire', agent_id: root.id, checkout_path: '/w/a/' }, { op: 'retire', agent_id: deep.id, checkout_path: '/w/a' },
+    { op: 'retire', agent_id: sibling.id, checkout_path: '/w/a' }, { op: 'retire', agent_id: remote.id, checkout_path: '/w/a' },
+    { op: 'retire', agent_id: w.cio.id, checkout_path: 'relative' }]);
+  assert.ok(w.model.agentRow(root.id).retired_at);
+  assert.ok(w.model.agentRow(deep.id).retired_at);
+  assert.equal(w.model.agentRow(sibling.id).retired_at, null);
+  assert.equal(w.model.agentRow(remote.id).retired_at, null);
+  assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
+  const retired = w.after(seq).filter((e) => e.type === 'agent_retired');
+  assert.deepEqual(retired.map((e) => e.data), [{ by: 'node', reason: 'worktree_removed', checkout_path: '/w/a/' },
+    { by: 'node', reason: 'worktree_removed', checkout_path: '/w/a' }]);
+  w.changes([{ op: 'retire', agent_id: root.id, checkout_path: '/w/a' }]);   // resent: already retired
+  assert.equal(w.after(seq).filter((e) => e.type === 'agent_retired').length, 2);
+  assert.deepEqual(w.model.desiredFor(w.office.id).agents.map((a) => a.name).sort(), ['CIO', 'sibling']);
 });

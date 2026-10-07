@@ -203,6 +203,34 @@ test('configured channel changes push desired with channels to the agent node on
   office.ws.close(); laptop.ws.close();
 });
 
+test('agent_changes push the node its new desired state: register (with its reports_to and binding), link, retire', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const lead = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const dev = (await s.call('POST', '/v1/agents', agentBody(s.office.id, { name: 'dev', cwd: '/w/dev' }))).body.agent;
+  const node = connect(s.url, s.office.token);
+  await node.opened;
+  node.hello();
+  assert.deepEqual((await node.next('desired')).agents.map((a) => a.reports_to), [null, null]);
+  const pane = { pane_id: 'w8:p1', address: {}, workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', herdr_name: 'cio-68', status: 'working', session_id: null, agent_id: null };
+  const report = (agentChanges) => node.send({ type: 'report', instances: [pane], conflicts: [], sessions: [], results: [], channels: [], agent_changes: agentChanges });
+  report([{ op: 'register', pane_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp', reports_to: lead.id }]);
+  let d = await node.next('desired');
+  const worker = d.agents.find((a) => a.name === 'CIO-68');
+  assert.equal(worker.reports_to, lead.principal_id);
+  assert.deepEqual(d.bindings[worker.id], { pane_id: 'w8:p1' });
+  report([{ op: 'link', agent_id: dev.id, reports_to: lead.id }]);
+  d = await node.next('desired');
+  assert.equal(d.agents.find((a) => a.id === dev.id).reports_to, lead.principal_id);
+  report([{ op: 'retire', agent_id: worker.id, checkout_path: '/w/a' }]);
+  d = await node.next('desired');
+  assert.deepEqual(d.agents.map((a) => a.name).sort(), ['CIO', 'dev']);
+  report([{ op: 'retire', agent_id: worker.id, checkout_path: '/w/a' }]);   // resent, nothing changes: no push
+  await sleep(150);
+  assert.deepEqual(node.frames, []);
+  node.ws.close();
+});
+
 test('frames before hello, unparseable frames and revoked tokens get an error frame and a close', async (t) => {
   const s = await start();
   t.after(s.stop);

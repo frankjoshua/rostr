@@ -3,9 +3,10 @@ const { WebSocketServer } = require('ws');
 
 const PING_MS = 20_000;
 // Events after which a node's desired state changed. A move names the old node in data.changes.node_id.old;
-// channel_* edits name the agent's node. Report-driven events (channel_attached, …) are not here.
+// channel_* edits name the agent's node. Report-driven events (channel_attached, …) are not here, except the
+// ones a report's agent_changes write (adopted, reports_to_changed, agent_retired): the node waits for those.
 const PUSH_TYPES = new Set(['agent_created', 'agent_changed', 'agent_retired', 'adopted', 'session_recorded',
-  'channel_added', 'channel_changed', 'channel_removed']);
+  'channel_added', 'channel_changed', 'channel_removed', 'reports_to_changed']);
 const CLOSE_POLICY = 1008;
 const CLOSE_REPLACED = 4000;
 

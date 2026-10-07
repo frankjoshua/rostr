@@ -1,13 +1,15 @@
 'use strict';
 const { isKind } = require('../../shared/kinds');
+const { can } = require('../../shared/access');
 const { uuidv7, UUID_RE } = require('../ids');
 const { fail } = require('./errors');
-const { requireName } = require('./access');
+const { requireName, subjectFor } = require('./access');
 
 // Spec §4: the server checks a channel's type id and that config is a small JSON object, nothing more.
 const CHANNEL_TYPE_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const MAX_CONFIG_BYTES = 16384;
-const isConfig = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && Buffer.byteLength(JSON.stringify(v)) <= MAX_CONFIG_BYTES;
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isConfig = (v) => isObject(v) && Buffer.byteLength(JSON.stringify(v)) <= MAX_CONFIG_BYTES;
 
 const ONLINE_MS = 90_000;
 const STALE_MS = 600_000;
@@ -51,6 +53,7 @@ function agentsModel(ctx) {
       name: row.name, kind: row.kind, launcher: row.launcher, profile: row.profile, cwd: row.cwd,
       workspace_label: row.workspace_label, session_id: row.session_id, resume: !!row.resume,
       relaunch_on_exit: !!row.relaunch_on_exit, enabled: !!row.enabled, tags: parse(row.tags), revision: row.revision,
+      reports_to: row.reports_to ?? null,
     };
   }
 
@@ -80,10 +83,61 @@ function agentsModel(ctx) {
       ? channelEntries(row)
       : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
     return {
-      ...desiredRow(row), node_id: row.node_id, node_name: node.name, notes: row.notes, principal_id: row.principal_id,
-      created_at: row.created_at, retired_at: row.retired_at,
+      ...desiredRow(row), reports_to: reportsToView(caller, row.reports_to), node_id: row.node_id, node_name: node.name,
+      notes: row.notes, principal_id: row.principal_id, created_at: row.created_at, retired_at: row.retired_at,
       status: agentStatus(row, state, boundInstance(row)), node_state: state, channels,
     };
+  }
+
+  // An agent target is named only to a caller who may see that agent.
+  function reportsToView(caller, principalId) {
+    if (!principalId) return null;
+    const p = m.principalRow(principalId);
+    if (p?.type === 'person') return { type: 'person', principal_id: p.id, name: p.name };
+    const a = db.prepare('SELECT * FROM agents WHERE principal_id = ?').get(principalId);
+    if (!a || !visible(caller, a)) return { hidden: true };
+    return { type: 'agent', principal_id: a.principal_id, agent_id: a.id, name: a.name, space: m.spaceRow(a.space_id).slug, retired: !!a.retired_at };
+  }
+
+  // Whether following reports_to from `principalId` reaches `agentPrincipalId` (a loop if that agent pointed there).
+  function reportsLoop(agentPrincipalId, principalId) {
+    const seen = new Set();
+    for (let p = principalId; p && !seen.has(p); p = db.prepare('SELECT reports_to FROM agents WHERE principal_id = ?').get(p)?.reports_to) {
+      if (p === agentPrincipalId) return true;
+      seen.add(p);
+    }
+    return false;
+  }
+
+  // The principal a write's `reports_to` ref names for `agent` ({principal_id, space_id}; no principal_id
+  // yet on create). A person counts only with a grant on the agent's space, and an unknown or
+  // ungranted person gets the same answer as an invisible agent, so ids cannot be probed.
+  function reportsToTarget(caller, agent, ref) {
+    if (ref === null) return null;
+    const unknown = () => fail('not_found', `unknown agent or person ${ref}`);
+    const person = UUID_RE.test(ref) ? m.principalRow(ref) : null;
+    if (person?.type === 'person') {
+      return can(subjectFor(db, person.id), 'see', { space: agent.space_id }, now()) ? person.id : unknown();
+    }
+    let target;
+    try { target = resolveRef(caller, ref); } catch (e) { if (e.code === 'not_found') unknown(); throw e; }
+    if (target.retired_at) fail('conflict', `${target.name} is retired`);
+    if (target.principal_id === agent.principal_id) fail('bad_request', 'an agent cannot report to itself');
+    if (agent.principal_id && reportsLoop(agent.principal_id, target.principal_id)) {
+      fail('conflict', `loop: ${target.name} already reports to this agent, directly or through others`);
+    }
+    return target.principal_id;
+  }
+
+  // Inside tx(): one event per reports_to change; the caller has bumped the revision so the node gets it.
+  const reportsToEvent = (row, old, actorId, data = {}) => m.append({ type: 'reports_to_changed', actor_id: actorId, space_id: row.space_id,
+    node_id: row.node_id, agent_id: row.id, data: { old, new: row.reports_to ?? null, ...data } });
+
+  function setReportsTo(row, principalId, actorId, data) {
+    db.prepare('UPDATE agents SET reports_to = ?, revision = ? WHERE id = ?').run(principalId, nextRevision(), row.id);
+    const updated = agentRow(row.id);
+    reportsToEvent(updated, row.reports_to ?? null, actorId, data);
+    return updated;
   }
 
   function listAgents(caller, q = {}) {
@@ -140,6 +194,10 @@ function agentsModel(ctx) {
           if (!Array.isArray(v) || !v.every((t) => typeof t === 'string' && t && t.length <= 64)) fail('bad_request', 'tags must be an array of strings');
           out.tags = JSON.stringify([...new Set(v)]); break;
         case 'notes': if (typeof v !== 'string') fail('bad_request', 'notes must be a string'); out.notes = v; break;
+        case 'reports_to': // a ref, resolved by reportsToTarget; the object GET returns is an echo and ignored
+          if (v === null || typeof v === 'string') out.reports_to = v;
+          else if (!isObject(v)) fail('bad_request', 'reports_to must be an agent ref, a person principal id or null');
+          break;
         default: fail('bad_request', `unknown field ${rawKey}`);
       }
     }
@@ -157,14 +215,15 @@ function agentsModel(ctx) {
     if (!m.isNodeOwner(caller, nodeId) && !m.canDo(caller, 'manage', { node: nodeId })) fail('forbidden', 'node owner or operator on the node required');
   }
 
-  function insertAgent(caller, cols, eventType, eventData = {}) {
+  function insertAgent(caller, cols, eventType, eventData = {}, reportsToData = {}) {
     const p = m.insertPrincipal('agent', cols.name, callerId(caller));
-    const row = { ...DEFAULTS, session_id: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
+    const row = { ...DEFAULTS, session_id: null, reports_to: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
     db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, launcher, profile, cwd, workspace_label, session_id, resume,
-      relaunch_on_exit, enabled, tags, notes, revision, principal_id, created_at) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
-      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @notes, @revision, @principal_id, @created_at)`).run(row);
+      relaunch_on_exit, enabled, tags, notes, revision, principal_id, created_at, reports_to) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
+      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @notes, @revision, @principal_id, @created_at, @reports_to)`).run(row);
     const stored = agentRow(row.id);
     m.append({ type: eventType, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { ...eventData, agent: desiredRow(stored) } });
+    if (stored.reports_to) reportsToEvent(stored, null, callerId(caller), reportsToData);
     return stored;
   }
 
@@ -172,11 +231,13 @@ function agentsModel(ctx) {
     requireAll(body || {});
     const cols = normalize(body);
     requirePlacement(caller, cols.space_id, cols.node_id);
+    if (cols.reports_to !== undefined) cols.reports_to = reportsToTarget(caller, { space_id: cols.space_id }, cols.reports_to);
     const row = m.tx(() => insertAgent(caller, cols, 'agent_created'));
     return { agent: view(caller, row, { detail: true }) };
   }
 
-  // PATCH merges into the stored row; PUT (replace) resets every optional field to its default.
+  // PATCH merges into the stored row; PUT (replace) resets every optional field to its default except
+  // reports_to, which changes only when the body names it.
   function updateAgent(caller, ref, body, { replace = false } = {}) {
     const row = resolveRef(caller, ref);
     if (!m.canDo(caller, 'manage', m.agentTarget(row))) fail('forbidden', 'operator on the agent required');
@@ -184,6 +245,7 @@ function agentsModel(ctx) {
     if (replace) requireAll(body || {});
     const cols = { ...(replace ? DEFAULTS : {}), ...normalize(body) };
     const next = { ...row, ...cols };
+    if (cols.reports_to !== undefined) next.reports_to = reportsToTarget(caller, next, cols.reports_to);
     if (next.space_id !== row.space_id && !m.canDo(caller, 'manage', { space: next.space_id })) fail('forbidden', 'operator on the new space required');
     if (next.node_id !== row.node_id) requirePlacement(caller, next.space_id, next.node_id);
     const changes = {};
@@ -191,10 +253,14 @@ function agentsModel(ctx) {
       if (next[k] !== row[k]) changes[k] = k === 'tags' ? { old: parse(row[k]), new: parse(next[k]) } : { old: row[k], new: next[k] };
     }
     if (!Object.keys(changes).length) return { agent: view(caller, row, { detail: true }) };
+    const { reports_to: reportsTo, ...fields } = changes;
     const updated = m.tx(() => {
-      const sets = Object.keys(changes).map((k) => `${k} = @${k}`).join(', ');
-      db.prepare(`UPDATE agents SET ${sets}, revision = @revision WHERE id = @id`).run({ ...next, revision: nextRevision() });
-      m.append({ type: 'agent_changed', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: row.id, data: { changes } });
+      if (Object.keys(fields).length) {
+        const sets = Object.keys(fields).map((k) => `${k} = @${k}`).join(', ');
+        db.prepare(`UPDATE agents SET ${sets}, revision = @revision WHERE id = @id`).run({ ...next, revision: nextRevision() });
+        m.append({ type: 'agent_changed', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: row.id, data: { changes: fields } });
+      }
+      if (reportsTo) setReportsTo(agentRow(row.id), reportsTo.new, callerId(caller));
       return agentRow(row.id);
     });
     return { agent: view(caller, updated, { detail: true }) };
@@ -204,12 +270,14 @@ function agentsModel(ctx) {
     const row = resolveRef(caller, ref);
     if (!m.canDo(caller, 'manage', m.agentTarget(row))) fail('forbidden', 'operator on the agent required');
     if (row.retired_at) fail('conflict', 'agent is already retired');
-    const retired = m.tx(() => {
-      db.prepare('UPDATE agents SET retired_at = ?, revision = ? WHERE id = ?').run(now(), nextRevision(), row.id);
-      m.append({ type: 'agent_retired', actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: {} });
-      return agentRow(row.id);
-    });
-    return { agent: view(caller, retired, { detail: true }) };
+    return { agent: view(caller, m.tx(() => retireRow(row, callerId(caller))), { detail: true }) };
+  }
+
+  // Inside tx(): retire a live agent (API or node report).
+  function retireRow(row, actorId, data = {}) {
+    db.prepare('UPDATE agents SET retired_at = ?, revision = ? WHERE id = ?').run(now(), nextRevision(), row.id);
+    m.append({ type: 'agent_retired', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data });
+    return agentRow(row.id);
   }
 
   // Build a record from an untracked instance the node reported, and bind that instance to it.
@@ -223,12 +291,16 @@ function agentsModel(ctx) {
     const cols = normalize({ space: body.space, node: body.node, name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd,
       workspace_label: inst.workspace_label || null });
     requirePlacement(caller, cols.space_id, cols.node_id);
-    const row = m.tx(() => {
-      const agent = insertAgent(caller, { ...cols, session_id: inst.session_id }, 'adopted', { pane_id: inst.pane_id });
-      db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND pane_id = ?').run(agent.id, inst.node_id, inst.pane_id);
-      return agent;
-    });
+    const row = m.tx(() => adoptInstance(caller, inst, { ...cols, session_id: inst.session_id }));
     return { agent: view(caller, row, { detail: true }) };
+  }
+
+  // Inside tx(): an agent from an observed, unbound instance (cols as normalize returns them, plus session_id),
+  // bound to that instance. API adoption and a node's worktree registration both create agents this way.
+  function adoptInstance(caller, inst, cols, eventData = {}, reportsToData = {}) {
+    const agent = insertAgent(caller, cols, 'adopted', { pane_id: inst.pane_id, ...eventData }, reportsToData);
+    db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND pane_id = ?').run(agent.id, inst.node_id, inst.pane_id);
+    return agent;
   }
 
   // Body of POST (all of type and config required) or PUT (each optional) on a configured channel.
@@ -297,7 +369,8 @@ function agentsModel(ctx) {
   return {
     agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, boundInstance, resolveRef, listAgents, getAgent,
     createAgent, updateAgent, retireAgent, adoptAgent, addChannel, updateChannel, removeChannel,
+    normalize, adoptInstance, retireRow, reportsLoop, setReportsTo,
   };
 }
 
-module.exports = { agentsModel, nodeState, agentStatus, CHANNEL_TYPE_RE, isConfig };
+module.exports = { agentsModel, nodeState, agentStatus, CHANNEL_TYPE_RE, isConfig, isObject };

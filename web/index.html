@@ -261,7 +261,7 @@ async function follow() {
 }
 function setLive(text, cls) { const el = $('live'); el.textContent = text; el.className = `pill s-${cls}`; }
 
-const AGENT_EVENTS = /^(launched|resumed|renamed|relabeled|exited|launch_failed|launch_refused|status_changed|address_changed|conflict|channel_|agent_|adopted|session_recorded|untracked_seen)/;
+const AGENT_EVENTS = /^(launched|resumed|renamed|relabeled|exited|launch_failed|launch_refused|status_changed|address_changed|conflict|channel_|agent_|adopted|session_recorded|untracked_seen|reports_to_changed)/;
 function onEvent(e) {
   state.lastSeq = e.seq;
   addEvent(e, true);
@@ -297,7 +297,8 @@ function renderAgents() {
         onclick: () => select(a.id), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(a.id); } },
       },
       h('div', {}, pill(a.status.replace('_', ' '), a.status)),
-      h('div', {}, h('div', { class: 'name' }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`)),
+      h('div', {}, h('div', { class: 'name' }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`,
+        a.reports_to ? h('br') : null, a.reports_to ? `reports to ${reportsTo(a.reports_to)}` : null)),
       h('div', { class: 'meta' }, a.node_name, h('br'), a.workspace_label ? `label ${a.workspace_label}` : ''),
       h('div', { class: 'chips' }, (a.channels || []).map((c) => h('span', { class: `chip s-${c.state}`, title: `${c.source} ${c.type}: ${c.state}` }, `${c.type} ${c.state}`)))))));
   }));
@@ -329,6 +330,7 @@ async function renderDetail() {
       h('dt', {}, 'workspace'), h('dd', {}, a.workspace_label || '(herdr name)'),
       h('dt', {}, 'session'), h('dd', {}, a.session_id || (a.resume ? 'none recorded: relaunch continues the newest session in the folder' : 'none (resume off)')),
       h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'no relaunch on exit'].join(' · ')),
+      h('dt', {}, 'reports to'), h('dd', {}, a.reports_to ? reportsTo(a.reports_to, true) : 'nobody'),
     ),
     h('h2', {}, 'How to reach it'),
     contact.error ? h('div', { class: 'error' }, contact.error) : null,
@@ -337,6 +339,13 @@ async function renderDetail() {
     h('h2', { style: 'margin-top:12px' }, 'Recent events'),
     h('ul', { class: 'events panel' }, ev.events.slice(-12).reverse().map((e) => eventRow(e))),
   ));
+}
+
+// Who an agent reports to, read-only: an agent you cannot see shows as hidden; detail adds space or "person".
+function reportsTo(r, detail = false) {
+  if (r.hidden) return '(an agent you cannot see)';
+  if (!detail) return r.name;
+  return r.type === 'person' ? `${r.name} (person)` : `${r.name} (${r.space}${r.retired ? ', retired' : ''})`;
 }
 
 function channelView(c) {

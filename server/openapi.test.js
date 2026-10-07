@@ -273,11 +273,17 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(409, 'POST', '/v1/agents/{ref}/retire', { params: { ref: twin2.id } });
   await expect(200, 'GET', '/v1/agents', { query: '?status=retired' });
 
+  // -- reports to: an agent, a loop refused, a person; a viewer who cannot see the target gets it hidden
+  assert.equal((await expect(200, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { reports_to: twin.id } })).agent.reports_to.name, 'twin');
+  assert.match((await expect(409, 'PATCH', '/v1/agents/{ref}', { params: { ref: twin.id }, body: { reports_to: 'reviewer' } })).detail, /loop/);
+  assert.equal((await expect(200, 'PATCH', '/v1/agents/{ref}', { params: { ref: twin.id }, body: { reports_to: boot.principal_id } })).agent.reports_to.type, 'person');
+
   // -- grants and a second person
   const viewerGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'principal', subject: { principal: bob.principal.id }, role: 'viewer',
     object_type: 'agent', object: { agent: reviewer.id } } })).grant;
   const asViewer = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id }, token: bob.token.token })).agent;
   assert.ok(asViewer.channels.every((c) => !('config' in c)), 'a viewer sees channel summaries');
+  assert.deepEqual(asViewer.reports_to, { hidden: true });
   await expect(403, 'GET', '/v1/agents/{ref}/contact', { params: { ref: reviewer.id }, token: bob.token.token });
   await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { notes: 'mine now' }, token: bob.token.token });
   const claimGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'claim', subject: { provider: 'tailscale', claim: 'domain', value: 'example.net' },
@@ -334,12 +340,29 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(404, 'GET', '/v1/usage', { query: '?space=nope' });
   assert.match(await expect(200, 'GET', '/metrics', { token: null }), /^rostr_usage_tokens_total\{space="work",agent="reviewer",role="subagent",type="input"\} 19728$/m);
 
+  // -- worktree workers: a report registers an untracked pane (reporting to reviewer), links `other`, then retires the worker
+  const worktree = '/home/alice/src/app-wt/CTO-68';
+  const workerPane = { pane_id: 'w3:p1', address: address('w3:p1'), workspace_label: 'CTO-68', cwd: worktree, kind: 'omp', herdr_name: 'cto-68',
+    status: 'working', session_id: 'S9', agent_id: null };
+  const agentNamed = (name) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name);
+  node.send('NodeReport', report({ sessions: [], results: [], instances: [...report().instances, workerPane], agent_changes: [
+    { op: 'register', pane_id: 'w3:p1', name: 'CTO-68', space: 'work', kind: 'omp', cwd: worktree, profile: 'omp', workspace_label: 'CTO-68',
+      session_id: 'S9', reports_to: reviewer.id },
+    { op: 'link', agent_id: adopted.id, reports_to: reviewer.id },
+  ] }));
+  await waitFor(() => agentNamed('CTO-68'));
+  const worker = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: 'CTO-68' } })).agent;
+  assert.deepEqual([worker.reports_to.name, worker.cwd], ['reviewer', worktree]);
+  assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: adopted.id } })).agent.reports_to.agent_id, reviewer.id);
+  node.send('NodeReport', report({ sessions: [], results: [], agent_changes: [{ op: 'retire', agent_id: worker.id, checkout_path: worktree }] }));
+  await waitFor(() => agentNamed('CTO-68').retired_at);
+
   // -- events: the page and the stream
   const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });
   const types = new Set(page.events.map((e) => e.type));
   for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
-    'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created']) assert.ok(types.has(type), type);
+    'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed']) assert.ok(types.has(type), type);
   await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
   await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
 

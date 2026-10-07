@@ -57,3 +57,26 @@ test('channels: state must fit the source; detail defaults to {}', () => {
   const cols = db.prepare("SELECT name FROM pragma_table_info('channels')").all().map((c) => c.name);
   assert.ok(cols.includes('config') && !cols.includes('address') && !cols.includes('checked_at'));
 });
+
+test('migration: a database created before agents.reports_to gains the column on open, rows kept', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-db-')), 'old.db');
+  let db = openDb(file);
+  db.exec('ALTER TABLE agents DROP COLUMN reports_to'); // the agents table as released before the column
+  db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('p', 'person', 'alice', 'now')").run();
+  db.prepare("INSERT INTO spaces (id, name, slug, created_at) VALUES ('s', 'S', 's', 'now')").run();
+  db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('n', 'node', 'office', 'now')").run();
+  db.prepare("INSERT INTO nodes (id, name, owner_id) VALUES ('n', 'office', 'p')").run();
+  db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('a', 'agent', 'cio', 'now')").run();
+  db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, profile, cwd, principal_id, created_at)
+    VALUES ('a', 's', 'cio', 'omp', 'n', 'omp', '/a', 'a', 'now')`).run();
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('agents') WHERE name = 'reports_to'").get().n, 0);
+  db.close();
+  db = openDb(file);
+  assert.deepEqual(db.prepare("SELECT name, reports_to FROM agents WHERE id = 'a'").get(), { name: 'cio', reports_to: null });
+  db.prepare("UPDATE agents SET reports_to = 'p' WHERE id = 'a'").run();
+  assert.throws(() => db.prepare("UPDATE agents SET reports_to = 'nobody' WHERE id = 'a'").run(), /FOREIGN KEY/);
+  db.close();
+  db = openDb(file); // a second open finds the column and changes nothing
+  assert.equal(db.prepare("SELECT reports_to FROM agents WHERE id = 'a'").get().reports_to, 'p');
+  db.close();
+});

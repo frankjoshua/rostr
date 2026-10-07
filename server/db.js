@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS agents (
   revision INTEGER NOT NULL DEFAULT 1,
   principal_id TEXT NOT NULL REFERENCES principals(id),
   created_at TEXT NOT NULL,
-  retired_at TEXT
+  retired_at TEXT,
+  reports_to TEXT REFERENCES principals(id)
 );
 CREATE INDEX IF NOT EXISTS agents_node ON agents(node_id);
 CREATE INDEX IF NOT EXISTS agents_space ON agents(space_id);
@@ -154,11 +155,18 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
 `;
 
+// Columns added after a release: CREATE TABLE IF NOT EXISTS leaves an older table as it was, so each is
+// added on open when missing. Nullable, no default: SQLite allows that ALTER with foreign keys on.
+const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)']];
+
 function openDb(path = ':memory:') {
   const db = new Database(path);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
+  for (const [table, column, type] of ADDED_COLUMNS) {
+    if (!db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
   return db;
 }
 

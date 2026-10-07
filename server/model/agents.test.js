@@ -263,3 +263,88 @@ test('agent detail: full channels only with contact; viewers and lists get a sum
   assert.deepEqual(summary, { id: summary.id, type: 'buzz', source: 'configured', state: 'pending' });
   assert.equal(w.model.listAgents(w.alice()).agents[0].channels[0].config, undefined);
 });
+
+test('reports_to: an agent or a person; the view names it, null clears; each change bumps the revision and logs old → new', () => {
+  const w = world();
+  const cto = w.create({ name: 'CTO', space: 'personal', node: w.laptop });
+  const a = w.create();
+  const viaAgent = w.model.updateAgent(w.alice(), 'CIO', { reports_to: 'CTO' }).agent;
+  assert.deepEqual(viaAgent.reports_to, { type: 'agent', principal_id: cto.principal_id, agent_id: cto.id, name: 'CTO', space: 'personal', retired: false });
+  assert.ok(viaAgent.revision > a.revision);
+  assert.equal(w.model.desiredRow(w.model.agentRow(a.id)).reports_to, cto.principal_id);   // a node gets the principal id
+  const viaPerson = w.model.updateAgent(w.alice(), a.id, { reports_to: w.boot.principal_id }).agent;
+  assert.deepEqual(viaPerson.reports_to, { type: 'person', principal_id: w.boot.principal_id, name: 'alice' });
+  const cleared = w.model.updateAgent(w.alice(), a.id, { reports_to: null }).agent;
+  assert.equal(cleared.reports_to, null);
+  assert.equal(w.model.updateAgent(w.alice(), a.id, { reports_to: null }).agent.revision, cleared.revision);   // unchanged: no bump
+  const events = w.events('reports_to_changed');
+  assert.deepEqual(events.map((e) => JSON.parse(e.data)), [
+    { old: null, new: cto.principal_id }, { old: cto.principal_id, new: w.boot.principal_id }, { old: w.boot.principal_id, new: null }]);
+  assert.ok(events.every((e) => e.agent_id === a.id && e.node_id === w.office && e.actor_id === w.boot.principal_id));
+  assert.equal(w.events('agent_changed').length, 0);                  // reports_to has its own event
+});
+
+test('reports_to: on create; kept by PUT and by an echoed GET body; a retired target shows retired', () => {
+  const w = world();
+  const cto = w.create({ name: 'CTO' });
+  const a = w.create({ name: 'dev', reports_to: cto.id });
+  assert.equal(a.reports_to.agent_id, cto.id);
+  assert.deepEqual(w.events('reports_to_changed').map((e) => [e.agent_id, JSON.parse(e.data)]), [[a.id, { old: null, new: cto.principal_id }]]);
+  const put = w.model.updateAgent(w.alice(), a.id, w.body({ name: 'dev', notes: 'x' }), { replace: true }).agent;
+  assert.equal(put.reports_to.agent_id, cto.id);
+  const echoed = w.model.updateAgent(w.alice(), a.id, { ...put, notes: 'y' }).agent;   // GET shape sent back
+  assert.equal(echoed.reports_to.agent_id, cto.id);
+  assert.equal(echoed.notes, 'y');
+  w.model.retireAgent(w.alice(), cto.id);
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.reports_to.retired, true);
+});
+
+test('reports_to: rejections — manage, invisible or unknown target, person without a space grant, self, loop, retired, type', () => {
+  const w = world();
+  const a = w.create();
+  const b = w.create({ name: 'B' });
+  const c = w.create({ name: 'C' });
+  const hidden = w.create({ name: 'secret', space: 'personal', node: w.laptop });
+  const set = (ref, to, caller = w.alice()) => codeOf(() => w.model.updateAgent(caller, ref, { reports_to: to }));
+  const op = w.person('op', [{ role: 'operator', object_type: 'agent', object: { agent: a.id } },
+    { role: 'viewer', object_type: 'agent', object: { agent: b.id } }]);
+  const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  assert.equal(set(a.id, b.id, viewer.caller()), 'forbidden');                // needs manage on the agent
+  assert.equal(set(a.id, hidden.id, op.caller()), 'not_found');               // a target the caller cannot see
+  assert.equal(set(a.id, 'secret', op.caller()), 'not_found');
+  assert.equal(set(a.id, b.id, op.caller()), 'no error');                      // seeing is enough on the target
+  const outsider = w.person('outsider', [{ role: 'viewer', object_type: 'space', object: { space: 'personal' } }]);
+  assert.equal(set(a.id, outsider.id), 'not_found');                           // a person needs a grant on the agent's space
+  assert.equal(set(a.id, '01890000-0000-7000-8000-000000000000'), 'not_found');
+  assert.equal(codeOf(() => w.model.createAgent(w.alice(), w.body({ name: 'n', reports_to: outsider.id }))), 'not_found');
+  assert.equal(codeOf(() => w.model.createAgent(w.alice(), w.body({ name: 'n', space: 'personal', reports_to: outsider.id }))), 'no error');
+  const expired = w.person('gone', [{ role: 'viewer', object_type: 'space', object: { space: 'work' }, expires_at: '2026-01-01T00:00:00Z' }]);
+  assert.equal(set(a.id, expired.id), 'not_found');
+  w.model.issueGrant(w.alice(), { subject_type: 'principal', subject: { principal: outsider.id }, role: 'viewer', object_type: 'space', object: { space: 'work' } });
+  assert.equal(set(a.id, outsider.id), 'no error');
+  assert.equal(set(a.id, a.id), 'bad_request');                                // not itself
+  assert.equal(set(a.id, b.id), 'no error');                                   // CIO → B
+  assert.equal(set(b.id, c.id), 'no error');                                   // B → C
+  let err;
+  try { w.model.updateAgent(w.alice(), c.id, { reports_to: a.id }); } catch (e) { err = e; }   // C → CIO closes the loop
+  assert.equal(err.code, 'conflict');
+  assert.match(err.detail, /loop/);
+  assert.equal(set(c.id, w.boot.principal_id), 'no error');                    // a person ends the chain
+  w.model.retireAgent(w.alice(), hidden.id);
+  assert.equal(set(c.id, hidden.id), 'conflict');                              // retired, by id
+  assert.equal(set(c.id, 'secret'), 'not_found');                              // names resolve live agents only
+  assert.equal(set(c.id, 42), 'bad_request');
+  assert.equal(w.model.getAgent(w.alice(), c.id).agent.reports_to.type, 'person');
+});
+
+test('reports_to: an agent target the caller cannot see is { hidden: true }; a person is always named', () => {
+  const w = world();
+  const boss = w.create({ name: 'boss', space: 'personal', node: w.laptop });
+  const a = w.create({ reports_to: boss.id });
+  const v = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  assert.deepEqual(w.model.getAgent(v.caller(), a.id).agent.reports_to, { hidden: true });
+  assert.deepEqual(w.model.listAgents(v.caller()).agents[0].reports_to, { hidden: true });
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.reports_to.name, 'boss');
+  w.model.updateAgent(w.alice(), a.id, { reports_to: w.boot.principal_id });
+  assert.equal(w.model.getAgent(v.caller(), a.id).agent.reports_to.name, 'alice');
+});

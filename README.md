@@ -105,8 +105,10 @@ Agents already running in herdr can be adopted instead: `bin/rostr adopt --node 
 ## CLI
 
 `bin/rostr` is a thin client of the REST API (`ROSTR_URL`, `ROSTR_TOKEN`): `contact`, `agents`, `usage`,
-`agent add|edit|retire`, `adopt`, `channel add|rm`, `principal add`, `token create`, `grant add|rm`.
+`agent show|add|edit|retire`, `adopt`, `channel add|rm`, `principal add`, `token create`, `grant add|rm`.
 `rostr usage --since 7d --by agent,model` prints tokens and cost per group with a total.
+`rostr agent edit dev --reports-to CTO` records who an agent reports to (an agent, or a person's principal
+id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
 `bin/rostr --help` lists the options. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden,
 64 usage.
 
@@ -118,7 +120,7 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 | | |
 |---|---|
 | `GET /v1/me`, `GET/POST /v1/spaces` | the caller; spaces |
-| `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name) |
+| `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name); `reports_to` is set on create, PUT or PATCH |
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
@@ -127,6 +129,20 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 | `GET /v1/usage[?from=&to=&space=&agent=&node=&by=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
 | `GET /v1/node` | the nodes' WebSocket (node tokens only) |
 | `GET /health`, `GET /metrics`, `GET /`, `GET /openapi.yaml` | health, Prometheus metrics, status page, this contract (no token) |
+
+**Reports to.** Each agent may name one agent or person it reports to, in any space. It only describes;
+it grants nothing. Setting it needs `operator` on the agent and a target you can see: a live agent that
+does not already report to this one (directly or through others), or a person with a grant on the
+agent's space. Agent views show `reports_to` as `null`, `{type: "agent", principal_id, agent_id, name,
+space, retired}`, `{type: "person", principal_id, name}`, or `{hidden: true}` for an agent you cannot
+see. A node registers worktree workers itself (reporting to the agent the worktree's label names), links
+its agents that have none, and retires agents whose worktree it saw removed.
+
+**Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`,
+`agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
+`session_recorded`), channels (`channel_*`, `address_changed`), what nodes saw (`status_changed`,
+`conflict`, `untracked_seen`, `launched`, `resumed`, `launch_failed`, `launch_refused`, `renamed`,
+`relabeled`, `exited`), nodes (`node_*`) and access (`principal_created`, `credential_*`, `grant_*`).
 
 ## Monitoring
 
