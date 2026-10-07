@@ -3,8 +3,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
+const { isKind } = require('../shared/kinds');
 
-const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage']);
+const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage', 'workers']);
 const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
@@ -68,6 +69,31 @@ function loadConfig(file = configPath()) {
       }
     }
   }
+  // [workers]: agents started in herdr linked worktrees whose workspace label matches `label` are registered,
+  // reporting to the agent named by group 1, and relaunched with profiles[kind] (node/workers.js).
+  let workers = null;
+  if (raw.workers !== undefined) {
+    const w = raw.workers;
+    if (!isTable(w)) bad('workers must be a table [workers]');
+    else {
+      for (const key of Object.keys(w)) if (key !== 'label' && key !== 'profiles') bad(`workers: unknown key "${key}"`);
+      let label = null;
+      try {
+        label = new RegExp(w.label);
+        if (!str(w.label) || new RegExp(`${w.label}|`).exec('').length < 2) { label = null; bad('workers.label must have a capture group naming the agent workers report to'); }
+      } catch (e) { bad(`workers.label is not a valid regular expression: ${e.message}`); }
+      const wp = {};
+      if (!isTable(w.profiles)) bad('workers.profiles must be a table of kind = "profile"');
+      else {
+        for (const [kind, name] of Object.entries(w.profiles)) {
+          if (!isKind(kind)) bad(`workers.profiles: unknown kind "${kind}"`);
+          else if (!str(name) || !Object.hasOwn(profiles, name)) bad(`workers.profiles.${kind} must name a [profiles.<name>] of this file`);
+          else wp[kind] = name;
+        }
+      }
+      if (label) workers = { label, profiles: wp };
+    }
+  }
   if (problems.length) throw new Error(`${file}: ${problems.join('; ')}`);
 
   const base = server.href.replace(/\/+$/, '');
@@ -83,6 +109,7 @@ function loadConfig(file = configPath()) {
     profiles,
     channels,
     usage: { prices },
+    workers,
   };
 }
 

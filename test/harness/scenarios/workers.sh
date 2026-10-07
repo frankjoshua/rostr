@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Worktree workers ([workers] in node.toml): an agent started in a herdr linked worktree labelled CTO-<n> is
+# registered as CTO-<n>, reporting to the agent CTO; it is relaunched after a herdr kill like any agent; a
+# link set by hand is never overwritten (a null one is filled in); `herdr worktree remove` retires it and
+# it is not relaunched.
+set -euo pipefail
+. /rostr/test/harness/lib.sh
+
+say "setup: a manager CTO, an agent ops, [workers] in node.toml, a git repo"
+setup personal
+cat >>"$HOME/.config/rostr/node.toml" <<'EOF'
+
+[workers]
+label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'
+profiles = { omp = "omp", claude = "cl" }
+EOF
+MGR=$(agent CTO omp omp "$TMP/agents/CTO")
+OPS=$(agent ops omp omp "$TMP/agents/ops")
+git config --global user.email harness@example.net
+git config --global user.name harness
+REPO=$TMP/repo
+mkdir -p "$REPO" && git -C "$REPO" init -q && git -C "$REPO" commit -q --allow-empty -m init
+herdr_start
+for a in cto ops; do wait_for "$a running" 30 herdr agent get $a; done
+
+reports_to() { agent_field "$1" reports_to.agent_id; }   # <agent>: the agent it reports to, or null
+names_like() { api GET /v1/agents | jq -r --arg n "$1" '[.agents[] | select(.name | ascii_downcase | startswith($n))] | length'; }
+node_links() { events "$1" | jq '[.events[] | select(.type=="reports_to_changed" and .data.by=="node")] | length'; }
+worktree() { # <label> <branch> → prints "<root pane> <checkout path>"
+  herdr worktree create --cwd "$REPO" --branch "$2" --label "$1" --no-focus | jq -r '.result.root_pane | "\(.pane_id) \(.cwd)"'
+}
+
+say "1. an agent started by hand in worktree CTO-7 is registered as CTO-7, reporting to CTO"
+read -r P7 D7 < <(worktree CTO-7 w7)
+herdr pane run "$P7" omp >/dev/null
+wait_eq "CTO-7 registered in its worktree" 30 "$D7" agent_field CTO-7 cwd
+W7=$(agent_field CTO-7 id)
+[ "$(reports_to "$W7")" = "$MGR" ] || fail "CTO-7 reports to $(agent_field "$W7" reports_to)"
+api GET "/v1/agents/$W7" | jq -e '.agent | .kind=="omp" and .profile=="omp" and .space_slug=="personal" and .workspace_label=="CTO-7"' >/dev/null \
+  || fail "CTO-7 row: $(api GET "/v1/agents/$W7" | jq -c .agent)"
+events "$W7" | jq -e --arg p "$P7" 'any(.events[]; .type=="adopted" and .data.reason=="worktree" and .data.by=="node" and .data.pane_id==$p)' >/dev/null \
+  || fail "no adopted event with reason worktree"
+[ "$(node_links "$W7")" = 1 ] || fail "CTO-7: expected one reports_to_changed by the node"
+wait_eq "CTO-7 bound to its pane" 30 "$P7" contact_pane "$W7"
+wait_for "the node named it cto-7 in herdr" 30 herdr agent get cto-7
+[ "$(grep -c "^$P7 " "$FAKE/launches.log")" = 1 ] || fail "the worker's pane was launched into: $(grep "^$P7 " "$FAKE/launches.log")"
+
+say "2. a link set by hand stays; a null one is filled in by the node, once"
+read -r P8 D8 < <(worktree CTO-8 w8)
+SIDE=$(agent side omp omp "$D8" personal "\"workspace_label\":\"CTO-8\",\"reports_to\":\"$OPS\"")
+wait_for "side running" 30 herdr agent get side
+wait_eq "side in the CTO-8 worktree" 30 "$D8" bash -c "herdr agent get side | jq -r .result.agent.cwd"
+herdr plugin action invoke reconcile --plugin rostr >/dev/null
+sleep 4
+[ "$(reports_to "$SIDE")" = "$OPS" ] || fail "manual link overwritten: side reports to $(agent_field "$SIDE" reports_to)"
+api PATCH "/v1/agents/$SIDE" '{"reports_to":null}' >/dev/null
+wait_eq "the node links side to CTO" 30 "$MGR" reports_to "$SIDE"
+api PATCH "/v1/agents/$SIDE" "{\"reports_to\":\"$OPS\"}" >/dev/null
+herdr plugin action invoke reconcile --plugin rostr >/dev/null
+sleep 4
+[ "$(reports_to "$SIDE")" = "$OPS" ] || fail "manual link overwritten after a pass: $(agent_field "$SIDE" reports_to)"
+[ "$(node_links "$SIDE")" = 1 ] || fail "side: expected exactly one link by the node"
+[ "$(names_like cto-8)" = 0 ] || fail "side's pane was registered as a worker"
+
+say "3. herdr is killed and started again: the worker comes back, still CTO-7 reporting to CTO"
+S7=$(agent_field "$W7" session_id)
+herdr_kill
+herdr_start
+wait_for "cto-7 back" 60 herdr agent get cto-7
+wait_for "side back" 60 herdr agent get side
+P=$(pane_of cto-7)
+[ "$(herdr agent get cto-7 | jq -r .result.agent.cwd)" = "$D7" ] || fail "cto-7 back in another folder"
+[ "$S7" = null ] || [ "$(launch_line "$P")" = "omp --resume=$S7" ] || fail "cto-7 relaunch: $(launch_line "$P")"
+wait_eq "CTO-7 bound to its new pane" 60 "$P" contact_pane "$W7"
+herdr plugin action invoke reconcile --plugin rostr >/dev/null
+sleep 4
+[ "$(names_like cto-7)" = 1 ] || fail "the relaunched worker was registered again: $(api GET /v1/agents | jq -c '[.agents[].name]')"
+[ "$(reports_to "$W7")" = "$MGR" ] || fail "CTO-7 lost its manager"
+[ "$(reports_to "$SIDE")" = "$OPS" ] || fail "side lost its manual link"
+
+say "4. herdr worktree remove: the worker is retired and not relaunched; its sibling stays"
+WS=$(herdr agent get cto-7 | jq -r .result.agent.workspace_id)
+herdr worktree remove --workspace "$WS" --force >/dev/null
+wait_eq "CTO-7 retired" 30 retired agent_field "$W7" status
+events "$W7" | jq -e --arg d "$D7" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.reason=="worktree_removed" and .data.checkout_path==$d)' >/dev/null \
+  || fail "no agent_retired event with reason worktree_removed"
+N=$(wc -l <"$FAKE/launches.log")
+herdr plugin action invoke reconcile --plugin rostr >/dev/null
+sleep 5
+herdr agent get cto-7 >/dev/null 2>&1 && fail "the retired worker was relaunched"
+[ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the removal: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
+wait_eq "the removed path is forgotten once no agent is in it" 30 0 jq length "$STATE/removed-worktrees.json"
+herdr agent get side >/dev/null || fail "side went away with CTO-7's worktree"
+[ "$(agent_field "$SIDE" status)" != retired ] || fail "side retired"
+
+say PASS

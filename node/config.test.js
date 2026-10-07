@@ -44,6 +44,22 @@ test('loads spec §6.2 config, applies defaults, expands ~', () => {
   assert.deepEqual(c.usage, { prices: {} });
 });
 
+test('[workers]: absent is off; label is a regex with a capture group; profiles name kinds and profiles of this file', () => {
+  assert.equal(loadConfig(write(GOOD)).workers, null);
+  const c = loadConfig(write(`${GOOD}[workers]\nlabel = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'\nprofiles = { claude = "cl" }\n`));
+  assert.deepEqual(c.workers.profiles, { claude: 'cl' });
+  assert.equal(c.workers.label.exec('CTO-68')[1], 'CTO');
+  const bad = (body, re) => assert.throws(() => loadConfig(write(`${GOOD}[workers]\n${body}\n`)), re);
+  bad("label = '^(CTO-[0-9]+'\nprofiles = {}", /workers\.label is not a valid regular expression/);
+  bad("label = '^CTO-[0-9]+$'\nprofiles = {}", /workers\.label must have a capture group/);
+  bad("label = '^(?:CTO)-[0-9]+$'\nprofiles = {}", /workers\.label must have a capture group/);
+  bad('profiles = {}', /workers\.label must have a capture group/);
+  bad("label = '^(\\w+)-1$'", /workers\.profiles must be a table/);
+  bad("label = '^(\\w+)-1$'\nprofiles = { claude = \"nope\" }", /workers\.profiles\.claude must name a \[profiles\.<name>\]/);
+  bad("label = '^(\\w+)-1$'\nprofiles = { gemini = \"cl\" }", /workers\.profiles: unknown kind "gemini"/);
+  bad("label = '^(\\w+)-1$'\nprofiles = {}\nmanager = 1", /workers: unknown key "manager"/);
+});
+
 test('http server maps to ws://, explicit token_file and herdr_session kept', () => {
   const c = loadConfig(write('server = "http://127.0.0.1:8791"\nnode_id = "n1"\ntoken_file = "/tmp/t.token"\nherdr_session = "rostr-test"\naccepted_spaces = []\n'));
   assert.equal(c.ws_url, 'ws://127.0.0.1:8791/v1/node');

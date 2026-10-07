@@ -13,11 +13,13 @@ const { connect } = require('./link');
 const { planAttachments, runAttachments } = require('./attach');
 const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
 const { collectUsage, usageAgents, emptyState } = require('./usage');
+const { workerChanges, retiring, pruneRemoved } = require('./workers');
 const sys = require('./sys');
 
 // herdr 0.8.2 accepts these as session-wide subscriptions; `pane.agent_status_changed` needs a pane_id,
-// so status changes reach the server on the next 30 s pass instead.
-const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.renamed'];
+// so status changes reach the server on the next 30 s pass instead. `worktree.removed` arrives as
+// {event: "worktree_removed", data: {workspace_id, workspace?, worktree: {path, …}, forced}}.
+const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.renamed', 'worktree.removed'];
 const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 30_000;  // spec §6.3
 const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel']);
 
@@ -47,6 +49,11 @@ function main() {
   const usage = readJson('usage.json', emptyState());
   let attachments = readJson('attachments.json', {});
   let turnedOff = readJson('turned-off.json', {});
+  // Worktrees seen removed in herdr ({checkout_path: seen_at ms}): their agents are retired, never relaunched
+  // (node/workers.js). Seen only while herdr runs and the client watches, like a channel turned off by hand.
+  let removed = readJson('removed-worktrees.json', {});
+  const noProfileLogged = new Set();
+  let lastChanges = '[]';
   // Configured channels this run of the client has seen attached: only these can be detached by hand
   // (spec §6.3). Empty after a herdr restart, so a restart is never read as a decision.
   let watched = new Set();
@@ -72,6 +79,12 @@ function main() {
   });
 
   herdr.subscribe(EVENTS, (ev) => {
+    const gone = ev.event === 'worktree_removed' ? ev.data?.worktree?.path ?? ev.data?.workspace?.worktree?.checkout_path : null;
+    if (typeof gone === 'string' && gone.startsWith('/')) {
+      removed = { ...removed, [gone]: Date.now() };
+      writeJson('removed-worktrees.json', removed);
+      log(`worktree removed in herdr: ${gone}`);
+    }
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => request(ev.event), DEBOUNCE_MS);
   }, (err) => stop(err ? 1 : 0, err ? `herdr subscription failed: ${err.message}` : 'herdr socket closed'));
@@ -116,9 +129,25 @@ function main() {
   async function pass(why) {
     try {
       const snapshot = observe(herdr.cli);
-      const input = buildInput(desired, cfg, snapshot.observed, bindings);
-      const refused = new Set(input.refused.map((r) => r.agent_id));
+      const kept = pruneRemoved(removed, desired.agents, Date.now());
+      if (Object.keys(kept).length !== Object.keys(removed).length) { removed = kept; writeJson('removed-worktrees.json', removed); }
+      // agents of a removed worktree stay out of reconcile until the server retires them
+      const leaving = retiring(desired.agents, removed);
+      const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !leaving[a.id]) }, cfg, snapshot.observed, bindings);
+      const refused = new Set([...input.refused.map((r) => r.agent_id), ...Object.keys(leaving)]);
       const plan = reconcile(input.desired, input.observed, input.bindings, { now: Date.now(), backoff });
+      const runnable = new Set(input.desired.map((d) => d.id));
+      const held = new Set(desired.agents.filter((a) => !runnable.has(a.id))
+        .map((a) => (bindings[a.id] || desired.bindings?.[a.id])?.pane_id).filter(Boolean));
+      const work = workerChanges({
+        workers: cfg.workers, agents: desired.agents.filter((a) => runnable.has(a.id)), all: desired.agents,
+        observed: snapshot.observed, matches: plan.matches, held, removed,
+      });
+      for (const kind of work.missingProfiles) {
+        if (!noProfileLogged.has(kind)) { noProfileLogged.add(kind); log(`[workers] no profile for kind "${kind}": its worktree agents are not registered`); }
+      }
+      const changesText = JSON.stringify(work.changes);
+      if (changesText !== lastChanges) { lastChanges = changesText; if (work.changes.length) log(`agent changes: ${work.changes.map((c) => `${c.op}:${c.name || c.agent_id}`).join(' ')}`); }
       if (plan.actions.length) log(`${why}: ${plan.actions.map(describe).join(' ')}`);
       if (plan.actions.some((a) => a.type === 'launch')) {
         // A launch waits up to 90 s per agent: first tell the server what is down now, with its channels
@@ -156,7 +185,7 @@ function main() {
       writeJson('report.json', pending);
       writeJson('usage.json', usage);
       const step = attachStep(seen, bindings, refused);
-      const frame = buildReport({ observed: seen, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, ...step });
+      const frame = buildReport({ observed: seen, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, ...step, agentChanges: work.changes });
       link.send(frame, () => { markSent(pending, frame); writeJson('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
     } catch (e) {
