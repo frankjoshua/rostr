@@ -41,6 +41,7 @@ test('loads spec §6.2 config, applies defaults, expands ~', () => {
     pl: { argv: ['pl', '--flag'], env: { CLAUDE_CONFIG_DIR: path.join(home, '.claude-work') } },
   });
   assert.deepEqual(c.channels, {});
+  assert.deepEqual(c.usage, { prices: {} });
 });
 
 test('http server maps to ws://, explicit token_file and herdr_session kept', () => {
@@ -76,6 +77,19 @@ test('[channels.<type>] tables pass through as plug-in settings; a non-table is 
   assert.deepEqual(c.channels, { buzz: { bridge: '~/b/bridge', scope: false } }); // ~ is the plug-in's to expand
   assert.throws(() => loadConfig(write(`${head}channels = { buzz = "x" }\n`)), /channels\.buzz must be a table \[channels\.buzz\]/);
   assert.throws(() => loadConfig(write(`${head}channels = 1\n`)), /channels must be tables/);
+});
+
+test('[usage.prices."<model>"]: USD per million tokens; cache prices default to 0; bad entries rejected', () => {
+  const head = 'server = "http://x"\nnode_id = "n"\naccepted_spaces = []\n';
+  const c = loadConfig(write(`${head}[usage.prices."claude-sonnet-5-5"]\ninput = 3.0\noutput = 15\ncache_read = 0.3\ncache_write = 3.75\n[usage.prices."gpt-5.6"]\ninput = 1.25\noutput = 10\n`));
+  assert.deepEqual(c.usage.prices, {
+    'claude-sonnet-5-5': { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
+    'gpt-5.6': { input: 1.25, output: 10, cache_read: 0, cache_write: 0 },
+  });
+  assert.throws(() => loadConfig(write(`${head}[usage.prices.m]\ninput = 1\n`)), /usage\.prices\."m" must set input and output/);
+  assert.throws(() => loadConfig(write(`${head}[usage.prices.m]\ninput = 1\noutput = -2\n`)), /usage\.prices\."m"/);
+  assert.throws(() => loadConfig(write(`${head}[usage.prices.m]\ninput = 1\noutput = 2\nreasoning = 1\n`)), /usage\.prices\."m"/);
+  assert.throws(() => loadConfig(write(`${head}[usage]\nprice = 1\n`)), /usage: unknown key "price"/);
 });
 
 test('configPath honours ROSTR_NODE_CONFIG', () => {

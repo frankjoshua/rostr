@@ -11,7 +11,8 @@ const { observe } = require('./observe');
 const { applyActions } = require('./apply');
 const { connect } = require('./link');
 const { planAttachments, runAttachments } = require('./attach');
-const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, helloFrame } = require('./pass');
+const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
+const { collectUsage, usageAgents, emptyState } = require('./usage');
 const sys = require('./sys');
 
 // herdr 0.8.2 accepts these as session-wide subscriptions; `pane.agent_status_changed` needs a pane_id,
@@ -42,7 +43,8 @@ function main() {
   let desired = readJson('desired.json', { revision: 0, agents: [], bindings: {} });
   let bindings = readJson('bindings.json', {});
   let backoff = readJson('backoff.json', {});
-  const pending = readJson('report.json', { sessions: {}, results: [] });
+  const pending = readJson('report.json', { sessions: {}, results: [], usage: {} });
+  const usage = readJson('usage.json', emptyState());
   let attachments = readJson('attachments.json', {});
   let turnedOff = readJson('turned-off.json', {});
   // Configured channels this run of the client has seen attached: only these can be detached by hand
@@ -146,10 +148,13 @@ function main() {
       queueResults(pending, [...refusal.results, ...exit.results, ...applied.results]);
       writeJson('bindings.json', bindings);
       writeJson('backoff.json', backoff);
-      writeJson('report.json', pending);
       if (applied.sessions.length) writeJson('desired.json', desired);
 
       const seen = plan.actions.some((a) => HERDR_CHANGES.has(a.type)) ? observe(herdr.cli).observed : snapshot.observed;
+      // usage after the launches, so `seen` has a fresh agent's session ref; readers log, never throw
+      queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, seen), usage, { prices: cfg.usage.prices, log }));
+      writeJson('report.json', pending);
+      writeJson('usage.json', usage);
       const step = attachStep(seen, bindings, refused);
       const frame = buildReport({ observed: seen, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, ...step });
       link.send(frame, () => { markSent(pending, frame); writeJson('report.json', pending); });

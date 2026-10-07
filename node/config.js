@@ -4,8 +4,9 @@ const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
 
-const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels']);
+const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage']);
 const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
+const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
 const configPath = () => process.env.ROSTR_NODE_CONFIG || path.join(os.homedir(), '.config/rostr/node.toml');
 const expandHome = (p) => (p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
@@ -50,6 +51,23 @@ function loadConfig(file = configPath()) {
       else bad(`channels.${type} must be a table [channels.${type}]`);
     }
   }
+  // [usage.prices."<model>"]: what node/usage prices tokens at when the agent's own files carry no cost.
+  // input and output are required; an omitted cache price counts those tokens as free.
+  const prices = {};
+  const usage = raw.usage ?? {};
+  if (!isTable(usage)) bad('usage must be a table [usage]');
+  else {
+    for (const key of Object.keys(usage)) if (key !== 'prices') bad(`usage: unknown key "${key}"`);
+    if (usage.prices !== undefined && !isTable(usage.prices)) bad('usage.prices must be tables [usage.prices."<model>"]');
+    else {
+      for (const [model, p] of Object.entries(usage.prices || {})) {
+        const ok = isTable(p) && ['input', 'output'].every((f) => f in p)
+          && Object.entries(p).every(([f, v]) => PRICE_FIELDS.includes(f) && Number.isFinite(v) && v >= 0);
+        if (ok) prices[model] = { cache_read: 0, cache_write: 0, ...p };
+        else bad(`usage.prices."${model}" must set input and output (and may set cache_read, cache_write) in USD per million tokens`);
+      }
+    }
+  }
   if (problems.length) throw new Error(`${file}: ${problems.join('; ')}`);
 
   const base = server.href.replace(/\/+$/, '');
@@ -64,6 +82,7 @@ function loadConfig(file = configPath()) {
     accepted_spaces: raw.accepted_spaces,
     profiles,
     channels,
+    usage: { prices },
   };
 }
 
