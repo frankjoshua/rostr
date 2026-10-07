@@ -46,7 +46,8 @@ flowchart LR
 - **Access.** Spaces hold agents. Grants give a person, a service or a claim (e.g. a Tailscale
   domain) a role on a space, a tag, an agent or a node: `viewer` (see), `member` (+ contact),
   `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or Tailscale identity
-  behind `tailscale serve`.
+  behind `tailscale serve`. See [Access and grants](#access-and-grants) and
+  [Security model](#security-model); terms are in the [Glossary](#glossary).
 - **Status page.** `GET /` serves a read-only page: every agent with its status and channels, the
   computers, copyable herdr commands and the live event stream. Paste a token to use it.
 
@@ -189,6 +190,91 @@ in its repo's main checkout), links its agents that have none, and retires agent
 `conflict`, `untracked_seen`, `launched`, `resumed`, `launch_failed`, `launch_refused`, `renamed`,
 `relabeled`, `exited`), nodes (`node_*`) and access (`principal_created`, `credential_*`, `grant_*`).
 
+## Access and grants
+
+Everything that calls the API is a **principal**: a person, a service (a script, a dashboard), an agent
+or a node. A principal can do nothing until a **grant** gives it a **role** on an **object**:
+
+| role | adds | lets you |
+|---|---|---|
+| `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, channel types and states (not their settings); read events and usage |
+| `member` | `contact` | read an agent's channels and the commands to reach it |
+| `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels |
+| `owner` | `admin` | issue and revoke grants on the object; make principals and service tokens |
+
+The object is a **space** (every agent in it), one **agent**, a **tag** in a space (every agent in that
+space carrying the tag) or a **node** (every agent placed on that computer). Roles add up across
+grants; there are no deny rules. Grants can expire. The server's first owner (from `init`) owns every
+space it creates; only that owner creates spaces.
+
+**Give a service read access to one space** (for example a dashboard):
+
+```bash
+rostr principal add --type service --name dashboard --scope viewer   # prints its id and first token, once
+rostr grant add --principal <principal id> --role viewer --space work [--expires 2027-01-01T00:00:00Z]
+```
+
+Hand the token to the service out of band (an env file it alone can read). Use the same pattern for a
+script that must reach agents (`--role member`) or change them (`--role operator`). Narrower objects
+work the same way: `--agent <agent id>`, `--tag work:review`, `--node <node id>`.
+
+**A person**: `rostr principal add --type person --name bob` and grant as above; with `tailscale serve`
+in front, pass `tailscale_login` (API) so bob's Tailscale login identifies him without a token. To admit
+everyone with a given Tailscale login domain instead of naming each person, the space's `join_rules`
+must allow it (e.g. `{"tailscale": {"domain": ["example.net"]}}`, set when the space is created); then
+`rostr grant add --claim tailscale:domain=example.net --role viewer --space work`.
+
+**Check and revoke.** A principal sees its own grants with `GET /v1/me`. An object's owner lists its grants
+with `GET /v1/grants?object=space:work` (also `agent:<agent id>`, `tag:<space>:<tag>`, `node:<id>`) and removes
+one with `rostr grant rm <grant id>`; the effect is immediate. A token is revoked with
+`DELETE /v1/tokens/<id>`. Every issue and revoke is in the event log (`grant_issued`, `grant_revoked`,
+`credential_added`, `credential_revoked`).
+
+**Tokens and scope.** `rostr token create [--principal <id>] [--scope viewer|member|operator|owner]` makes
+a token for yourself, for a service (space owners) or for one of your nodes. A token's **scope** caps it
+below the principal's grants: an owner can carry a `viewer`-scoped token in a dashboard, and a scoped
+token can only create tokens of its scope or lower.
+
+## Security model
+
+**What is protected, and how.**
+
+- Every `/v1` endpoint needs a credential: a bearer token, or the `Tailscale-User-Login` header, which is
+  trusted only from the proxy address in `ROSTR_TRUSTED_PROXY`. Tokens are random (`rostr_` + 32 bytes),
+  shown once, and stored only as SHA-256 hashes.
+- One function decides every request (`shared/access.js`, unit-tested): a live grant whose subject is the
+  caller, whose object covers the agent, space or node, and whose role includes the verb, capped by the
+  token's scope. Lists and the event stream return only what the caller may `see`; addresses only to
+  `contact`.
+- Things you cannot see are not revealed: an agent that reports to an agent in a hidden space shows
+  `{hidden: true}`, and unknown and invisible targets get the same "not found".
+- **Reports-to and tags describe; they never grant** — with one exception you control: a tag grant
+  (`--tag work:review`) covers every agent carrying that tag, so anyone with `operator` who adds the tag
+  widens that grant. Use tag grants only for tags you reserve for access.
+
+**What a node can do.** A node's token is a principal of type node. It receives its own desired state
+and reports what it sees: instances, observed channels, sessions, usage numbers. It may change what should
+be only for its own agents and only from a deliberate action it saw in herdr: Buzz channels attached or
+detached by hand, worktree workers registered (only into a space where an operator already placed an
+agent on that node, with one of its own profiles), and agents retired when herdr reports their worktree
+removed. Placing an agent on a computer needs `operator` on the space and ownership of (or `operator`
+on) the node, and the computer's own `accepted_spaces` is final: the server cannot make a computer run
+agents for a space it did not accept.
+
+**What rostr never holds.** No prompts, transcripts or messages: usage is numbers only. Launch profiles
+(commands, accounts, environment) and channel secrets stay in each computer's `node.toml` and channel
+files. `contact` tells a caller *how* to reach an agent; actually running `herdr …` or `ssh …` still
+needs that caller's own access to the computer. rostr never sends prompts, and never starts or stops herdr.
+
+**What is open.** `GET /health` (issues name nodes and agents unless `ROSTR_HEALTH_DETAIL=0`),
+`GET /metrics` (agent and space names, token and cost totals), `GET /openapi.yaml` and the status page
+shell `GET /` need no token. Restrict `/health` and `/metrics` at your proxy to your network and
+monitoring. Browsers may call the API only from origins in `ROSTR_CORS_ORIGINS`.
+
+**Your part.** A token is a password: keep it in a file only its user can read (rostr writes node
+tokens with mode 0600), give services the lowest role and a scoped token, prefer expiring grants for
+temporary access, and revoke what you no longer use. Run the server behind TLS.
+
 ## Monitoring
 
 rostr sends no alerts. Point your monitoring at `GET /health`, which answers HTTP 200 with
@@ -282,3 +368,37 @@ Layout: `shared/` (pure policy: reconcile, access, names, kinds), `server/` (API
 SQLite model), `node/` (the client: loop, herdr adapters, channel plug-ins), `herdr-plugin/` (the herdr
 plugin manifest: startup hook and actions that run `node/`), `bin/` (CLI and `rostr-node`), `web/` (status
 page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
+
+## Glossary
+
+| term | meaning |
+|---|---|
+| **agent** | A long-running coding agent (Claude Code, Codex, Pi, omp) that rostr knows should exist: its kind, folder, computer, launch profile, space. |
+| **kind** | Which program the agent is: `claude`, `codex`, `pi` or `omp`. |
+| **node** | A computer as rostr sees it — more exactly one herdr session on a computer, with the client that runs for it. |
+| **client**, `rostr-node` | The program on each computer that makes herdr match what should run, and reports back. Started by the herdr plugin. |
+| **herdr session** | One herdr server on a computer (`default`, or a named one like `work2`). Each has its own rostr node. |
+| **space** | A group of agents with its own access, e.g. `personal`, `work`. Every agent is in exactly one. |
+| **principal** | Anyone or anything that calls the API: a person, a service, an agent or a node. |
+| **credential**, **token** | How a principal proves who it is: a bearer token, or a Tailscale login behind `tailscale serve`. |
+| **grant** | One permission: a principal (or a claim) gets a role on a space, agent, tag or node. |
+| **role** | `viewer` < `member` < `operator` < `owner`; each adds a verb (see, contact, manage, admin). |
+| **scope** | A cap on one token, below what its principal's grants allow. |
+| **claim**, **join rules** | A fact about a login (e.g. its Tailscale domain); a space's join rules say which claims may be granted on it. |
+| **profile** | A named way to launch an agent on one computer (`argv`, `env`), defined in that computer's `node.toml`. Only its name leaves the computer. |
+| **desired state** | The agents that should run on a node, pushed from the server to the client. |
+| **instance**, **observed** | What the client actually sees in herdr: panes with agents, their status and session. |
+| **binding** | Which herdr pane an agent currently lives in. |
+| **untracked** | An agent running in herdr that rostr has no record of. Shown, never touched. |
+| **conflict** | One agent apparently running in two panes. Reported, never resolved for you. |
+| **adopt** | Register an agent that is already running in a pane, instead of launching a new one. |
+| **retire** | Remove an agent from what should run; rostr leaves its pane alone and keeps its history. |
+| **channel** | A way to reach an agent. `herdr-pane` is observed; `buzz` is configured (a bridge the client runs). |
+| **contact** | The address-book answer for an agent: its channels and ready-made commands. |
+| **reports to** | The one agent or person an agent works for. Describes only; grants nothing. |
+| **worker** | An agent the client registered by itself because it runs in a herdr worktree that belongs to another agent. |
+| **tag** | A free-form label on an agent, for filtering — and for tag grants, if you make any. |
+| **accepted spaces** | The spaces a computer agrees to run agents for (`node.toml`); final, whatever the server says. |
+| **report** | What the client sends the server after each pass: instances, sessions, results, usage, changes it saw. |
+| **event** | One line in the append-only log of what happened (`launched`, `grant_issued`, …). |
+| **usage role** | Where tokens were spent: `main` (the agent), `advisor`, `subagent` (omp's in-process helpers), `helper`. |

@@ -55,6 +55,23 @@ rostr channel add reviewer --type buzz --config '{"identity":"reviewer"}'
 - "Reports to" only describes; it grants nothing. Loops, the agent itself and retired agents are refused.
 - Changes reach the computer at once over its WebSocket; the agent launches within seconds if it should run.
 
+## Give access (needs `owner` on the space)
+
+A principal (person, service) can do nothing until a grant gives it a role on a space, one agent (by id), a
+tag (`space:tag`) or a node: `viewer` sees, `member` also gets contact details, `operator` also changes
+agents, `owner` also grants.
+
+```bash
+rostr principal add --type service --name dashboard --scope viewer   # prints "<principal id> <token>" once
+rostr grant add --principal <principal id> --role viewer --space work [--expires 2027-01-01T00:00:00Z]
+curl -s -H "authorization: Bearer $ROSTR_TOKEN" "$ROSTR_URL/v1/grants?object=space:work"   # who has access
+rostr grant rm <grant id>                                             # takes effect at once
+```
+
+Never print a token; hand it over through a file only its user can read. Give the lowest role that
+works, and an expiry for temporary access. The README's "Access and grants" and "Security model"
+sections have the full rules.
+
 ## Usage and events
 
 ```bash
