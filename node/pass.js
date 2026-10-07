@@ -4,6 +4,7 @@
 // herdr, the server link and the state files.
 const { assignHerdrNames } = require('../shared/names');
 const { CHANNEL_TYPES, getChannelType } = require('./channels');
+const { keyOf } = require('./usage');
 
 const REFUSAL_REPEAT_MS = 30 * 60_000;             // keeps /health's "launch_refused in the last hour" true while it lasts
 const MAX_PENDING_RESULTS = 500;                   // bound the unsent buffer while the server is unreachable
@@ -105,16 +106,27 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, chan
     sessions: Object.entries(pending.sessions).map(([agent_id, session_id]) => ({ agent_id, session_id })),
     channel_changes: channelChanges,
     results: pending.results.slice(),
+    usage: Object.values(pending.usage || {}),
   };
 }
 
 // Drop what a delivered report carried from the unsent buffer (report.json). Sessions are latest-per-agent,
-// so a newer session recorded meanwhile stays; results are numbered, so everything up to the frame's last
-// number was in it.
+// so a newer session recorded meanwhile stays; so does a usage total that changed meanwhile; results are
+// numbered, so everything up to the frame's last number was in it.
 function markSent(pending, frame) {
   for (const s of frame.sessions) if (pending.sessions[s.agent_id] === s.session_id) delete pending.sessions[s.agent_id];
+  for (const u of frame.usage) {
+    const k = keyOf(u);
+    if (JSON.stringify(pending.usage?.[k]) === JSON.stringify(u)) delete pending.usage[k];
+  }
   const last = frame.results.at(-1)?.seq;
   if (last !== undefined) pending.results = pending.results.filter((r) => r.seq > last);
+}
+
+// report.usage items from node/usage: the latest total per key replaces any unsent one.
+function queueUsage(pending, items) {
+  pending.usage ??= {};
+  for (const u of items) pending.usage[keyOf(u)] = u;
 }
 
 // Number results for the server (spec §8.2): a frame can be sent again before its delivery is confirmed,
@@ -134,4 +146,4 @@ function helloFrame(cfg, versions, lastRevision) {
   };
 }
 
-module.exports = { buildInput, markExited, exitResults, dueRefusals, buildReport, markSent, queueResults, helloFrame };
+module.exports = { buildInput, markExited, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame };

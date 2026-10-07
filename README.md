@@ -169,7 +169,21 @@ env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
 
 [channels.buzz]                      # only for agents with Buzz channels
 bridge = "~/herdr-buzz/bin/bridge"
+
+[usage.prices."claude-sonnet-5-5"]   # optional: USD per million tokens, for usage files without a cost
+input = 3.0
+output = 15.0
+cache_read = 0.3                     # cache prices may be left out (counted as free)
+cache_write = 3.75
 ```
+
+Token usage: every 30 s pass the node reads the new lines of each bound agent's own session files
+(omp: `~/.omp/agent/sessions`, with advisors and subagents; Claude Code: `projects/` in the profile's
+`CLAUDE_CONFIG_DIR` or `~/.claude`; Codex: `sessions/` in `CODEX_HOME` or `~/.codex`) and reports only
+numbers: tokens and cost per session, role, model and hour. omp records its own cost; Claude Code and
+Codex are priced from `[usage.prices]`, and a model without a price has an unknown cost. Read
+positions live in `usage.json` in the node's state directory; deleting it rereads the files to the
+same totals.
 
 ## Development
 

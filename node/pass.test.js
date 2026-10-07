@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, helloFrame } = require('./pass');
+const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
 const { reconcile } = require('../shared/reconcile');
 const { CHANNEL_TYPES } = require('./channels');
 
@@ -125,11 +125,24 @@ test('buildReport: instances, observed herdr-pane channels via the plug-in, conf
 
 test('markSent drops what the frame carried, keeps what arrived since', () => {
   const pending = { seq: 2, sessions: { [A]: 'S1', [B]: 'S2' }, results: [{ seq: 1 }, { seq: 2 }] };
-  const frame = { sessions: [{ agent_id: A, session_id: 'S1' }, { agent_id: B, session_id: 'S2' }], results: [{ seq: 1 }, { seq: 2 }] };
+  const frame = { sessions: [{ agent_id: A, session_id: 'S1' }, { agent_id: B, session_id: 'S2' }], results: [{ seq: 1 }, { seq: 2 }], usage: [] };
   pending.sessions[B] = 'S3';
   pending.results = [...pending.results, { seq: 3 }];  // a later pass appended (a new array)
   markSent(pending, frame);
   assert.deepEqual(pending, { seq: 2, sessions: { [B]: 'S3' }, results: [{ seq: 3 }] });
+});
+
+test('usage: the latest total per key is reported until delivered; a total that changed after sending stays', () => {
+  const u = (over) => ({ agent_id: A, session: '/s.jsonl', role: 'main', name: null, model: 'm', hour: '2026-10-06T22:00:00Z', input: 1, output: 1, cache_read: 0, cache_write: 0, reasoning: 0, cost: null, ...over });
+  const pending = { sessions: {}, results: [] };              // a report.json from before usage tracking
+  queueUsage(pending, [u({ input: 5 }), u({ role: 'advisor', name: 'scribe' })]);
+  queueUsage(pending, [u({ input: 7 })]);                     // same key: replaces, the server keeps totals
+  const frame = buildReport({ observed: [], bindings: {}, conflicts: [], pending, herdr: {}, node: {} });
+  assert.deepEqual(frame.usage, [u({ input: 7 }), u({ role: 'advisor', name: 'scribe' })]);
+  queueUsage(pending, [u({ role: 'advisor', name: 'scribe', output: 9 })]); // changed before the write callback
+  markSent(pending, frame);
+  assert.deepEqual(Object.values(pending.usage), [u({ role: 'advisor', name: 'scribe', output: 9 })]);
+  assert.deepEqual(buildReport({ observed: [], bindings: {}, conflicts: [], pending: { sessions: {}, results: [] }, herdr: {}, node: {} }).usage, []);
 });
 
 test('queueResults numbers results in order from a time-based seed, so numbers grow across a lost report.json', () => {

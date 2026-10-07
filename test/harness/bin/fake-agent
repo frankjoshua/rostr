@@ -19,28 +19,70 @@ const sessions = path.join(home, kind);
 fs.mkdirSync(sessions, { recursive: true });
 fs.appendFileSync(path.join(home, 'launches.log'), `${pane} ${kind} ${args.join(' ')}\n`);
 
+// Each session has a bookkeeping file sessions/<id> (folder, then the pane it last ran in) and a transcript
+// in the agent's own format and place, with usage lines for rostr-node to read: omp
+// ~/.omp/agent/sessions/<cwd relative to $HOME, / → ->/<time>_<id>.jsonl (its path is omp's session ref)
+// with an advisor file beside it; claude $CLAUDE_CONFIG_DIR (or ~/.claude)/projects/<cwd, / _ . → ->/<id>.jsonl.
+const cwd = process.cwd();
+const HOME = process.env.HOME;
+const rel = cwd === HOME ? '' : cwd.startsWith(`${HOME}/`) ? cwd.slice(HOME.length) : cwd;
+const transcripts = kind === 'omp'
+  ? path.join(HOME, '.omp/agent/sessions', (rel || '/').replace(/\//g, '-'))
+  : path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects', cwd.replace(/[/_.]/g, '-'));
+
 const at = args.indexOf('--resume');
 const resume = kind === 'omp'
   ? args.find((a) => a.startsWith('--resume='))?.slice('--resume='.length)
   : at >= 0 ? args[at + 1] : undefined;
-const fileOf = (ref) => (path.isAbsolute(ref) ? ref : path.join(sessions, ref));
-if (resume && !fs.existsSync(fileOf(resume))) {
+if (resume && !fs.existsSync(kind === 'omp' ? resume : path.join(sessions, resume))) {
   console.error(`No conversation found with session ID: ${resume}`);
   process.exit(1);
 }
 // --continue: the most recent session saved in this folder. With none, claude exits ("No conversation
 // found to continue"); omp starts a new one.
-const latestHere = () => fs.readdirSync(sessions).map((f) => path.join(sessions, f))
-  .filter((f) => fs.readFileSync(f, 'utf8').split('\n')[0] === process.cwd())
-  .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
-let file = resume ? fileOf(resume) : args.includes('--continue') ? latestHere() : undefined;
-if (!file && args.includes('--continue') && kind === 'claude') {
+const latestHere = () => fs.readdirSync(sessions)
+  .filter((f) => fs.readFileSync(path.join(sessions, f), 'utf8').split('\n')[0] === cwd)
+  .sort((a, b) => fs.statSync(path.join(sessions, b)).mtimeMs - fs.statSync(path.join(sessions, a)).mtimeMs)[0];
+let id = resume ? (kind === 'omp' ? path.basename(resume, '.jsonl').split('_').pop() : resume)
+  : args.includes('--continue') ? latestHere() : undefined;
+if (!id && args.includes('--continue') && kind === 'claude') {
   console.error('No conversation found to continue');
   process.exit(1);
 }
-file ??= path.join(sessions, crypto.randomUUID());
-fs.writeFileSync(file, `${process.cwd()}\n${pane}\n`); // folder, then the pane it last ran in
-const ref = kind === 'omp' ? { agent_session_path: file } : { agent_session_id: path.basename(file) };
+id ??= crypto.randomUUID();
+fs.writeFileSync(path.join(sessions, id), `${cwd}\n${pane}\n`);
+fs.mkdirSync(transcripts, { recursive: true });
+const transcript = kind === 'claude' ? path.join(transcripts, `${id}.jsonl`) : resume
+  || path.join(transcripts, fs.readdirSync(transcripts).find((n) => n.endsWith(`_${id}.jsonl`)) ?? `${new Date().toISOString().replace(/[:.]/g, '-')}_${id}.jsonl`);
+const ref = kind === 'omp' ? { agent_session_path: transcript } : { agent_session_id: id };
+
+// Usage, the same every start (test/harness/scenarios/usage.sh checks the totals). claude writes one
+// response as three lines with the same message.id and a growing output count, as Claude Code does.
+const now = new Date().toISOString();
+const jsonl = (...rows) => rows.map((r) => `${JSON.stringify(r)}\n`).join('');
+if (kind === 'omp') {
+  const u = (input, output, cacheRead, cacheWrite, total, extra = {}) => ({ input, output, cacheRead, cacheWrite, ...extra, cost: { total } });
+  const msg = (model, usage) => ({ type: 'message', timestamp: now, message: { role: 'assistant', model, usage } });
+  fs.appendFileSync(transcript, jsonl(
+    msg('fake-opus', u(100, 20, 1000, 50, 0.01, { reasoningTokens: 5 })),
+    msg('fake-opus', u(200, 30, 2000, 0, 0.02)),
+    { type: 'model_usage', timestamp: now, purpose: 'title', model: 'fake-haiku', usage: u(7, 3, 0, 0, 0.001) },
+  ));
+  const side = transcript.slice(0, -'.jsonl'.length);
+  fs.mkdirSync(side, { recursive: true });
+  fs.appendFileSync(path.join(side, '__advisor.scribe.jsonl'), jsonl(msg('fake-gpt', u(40, 4, 0, 0, 0.004, { reasoningTokens: 2 }))));
+} else {
+  const start = Date.now();
+  const reply = (n, model, input, output, cacheRead, cacheCreate, over = {}) => ({
+    type: 'assistant', timestamp: now, isSidechain: false, sessionId: id, ...over,
+    message: { id: `msg_${start}_${n}`, model, role: 'assistant', usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheCreate } },
+  });
+  fs.appendFileSync(transcript, jsonl(
+    reply(1, 'fake-sonnet', 3, 10, 500, 100), reply(1, 'fake-sonnet', 3, 20, 500, 100), reply(1, 'fake-sonnet', 3, 30, 500, 100),
+    reply(2, 'fake-sonnet', 2, 5, 0, 0),
+    reply(3, 'fake-haiku', 1, 1, 0, 0, { isSidechain: true }),
+  ));
+}
 
 process.title = kind; // herdr identifies the agent by process name
 const source = `herdr:${kind}`;
