@@ -6,7 +6,7 @@ const TOML = require('smol-toml');
 const { isKind } = require('../shared/kinds');
 const { nodeSession } = require('./herdr');
 
-const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage', 'workers']);
+const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage', 'register']);
 const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
@@ -79,34 +79,36 @@ function loadConfig(file, session = nodeSession()) {
       }
     }
   }
-  // [workers]: agents started in herdr linked worktrees are registered, reporting to the agent named by group 1 of
-  // `label` (matched against the workspace label) or, with repo = true, to the agent in the repo's main checkout,
-  // and relaunched with profiles[kind] (node/workers.js).
-  let workers = null;
-  if (raw.workers !== undefined) {
-    const w = raw.workers;
-    if (!isTable(w)) bad('workers must be a table [workers]');
+  // [register]: every agent this node sees in herdr and does not run yet is registered (node/register.js) and
+  // relaunched with profiles[kind]. In a herdr linked worktree it reports to the agent named by group 1 of `label`
+  // (matched against the workspace label) or, with repo = true, to the agent in the repo's main checkout, in that
+  // agent's space; otherwise it goes to `space`, reporting to no one.
+  let register = null;
+  if (raw.register !== undefined) {
+    const r = raw.register;
+    if (!isTable(r)) bad('register must be a table [register]');
     else {
-      for (const key of Object.keys(w)) if (!['label', 'repo', 'profiles'].includes(key)) bad(`workers: unknown key "${key}"`);
+      for (const key of Object.keys(r)) if (!['space', 'profiles', 'label', 'repo'].includes(key)) bad(`register: unknown key "${key}"`);
+      if (!str(r.space)) bad('register.space must name the space for agents with no manager');
+      else if (Array.isArray(raw.accepted_spaces) && !raw.accepted_spaces.includes(r.space)) bad(`register.space "${r.space}" is not in accepted_spaces`);
       let label = null;
-      if (w.label !== undefined) {
+      if (r.label !== undefined) {
         try {
-          label = new RegExp(w.label);
-          if (!str(w.label) || new RegExp(`${w.label}|`).exec('').length < 2) { label = null; bad('workers.label must have a capture group naming the agent workers report to'); }
-        } catch (e) { bad(`workers.label is not a valid regular expression: ${e.message}`); }
+          label = new RegExp(r.label);
+          if (!str(r.label) || new RegExp(`${r.label}|`).exec('').length < 2) { label = null; bad('register.label must have a capture group naming the agent a worktree reports to'); }
+        } catch (e) { bad(`register.label is not a valid regular expression: ${e.message}`); }
       }
-      if (w.repo !== undefined && typeof w.repo !== 'boolean') bad('workers.repo must be true or false');
-      if (w.label === undefined && w.repo !== true) bad('workers needs label, repo = true, or both');
-      const wp = {};
-      if (!isTable(w.profiles)) bad('workers.profiles must be a table of kind = "profile"');
+      if (r.repo !== undefined && typeof r.repo !== 'boolean') bad('register.repo must be true or false');
+      const rp = {};
+      if (!isTable(r.profiles)) bad('register.profiles must be a table of kind = "profile"');
       else {
-        for (const [kind, name] of Object.entries(w.profiles)) {
-          if (!isKind(kind)) bad(`workers.profiles: unknown kind "${kind}"`);
-          else if (!str(name) || !Object.hasOwn(profiles, name)) bad(`workers.profiles.${kind} must name a [profiles.<name>] of this file`);
-          else wp[kind] = name;
+        for (const [kind, name] of Object.entries(r.profiles)) {
+          if (!isKind(kind)) bad(`register.profiles: unknown kind "${kind}"`);
+          else if (!str(name) || !Object.hasOwn(profiles, name)) bad(`register.profiles.${kind} must name a [profiles.<name>] of this file`);
+          else rp[kind] = name;
         }
       }
-      workers = { label, repo: w.repo === true, profiles: wp };
+      register = { space: r.space, profiles: rp, label, repo: r.repo === true };
     }
   }
   if (problems.length) throw new Error(`${file}: ${problems.join('; ')}`);
@@ -124,7 +126,7 @@ function loadConfig(file, session = nodeSession()) {
     profiles,
     channels,
     usage: { prices },
-    workers,
+    register,
   };
 }
 

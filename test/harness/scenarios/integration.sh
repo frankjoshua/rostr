@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Node integration (spec §13): launch, rename, relabel, relaunch, Buzz attach/re-attach/detach, refusal,
-# push-to-launch time, one loop per computer, loop exit when herdr stops.
+# push-to-launch time, a pane closed by hand retires its agent, one loop per computer, loop exit when herdr stops.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
@@ -54,9 +54,9 @@ sleep 5
 n=$(herdr agent list | jq '.result.agents | length')
 [ "$n" = 2 ] || fail "expected 2 agents, got $n"
 
-say "8. relaunch after pane close, resuming its session; the buzz channel is re-attached on the new pane"
+say "8. the pane's shell dies (pane.exited): relaunched in a new pane, resuming its session; the buzz channel is re-attached there"
 S=$(agent_field "$A" session_id)
-herdr pane close "$P" >/dev/null
+pane_die "$P"
 wait_for "it-alpha back" 30 herdr agent get it-alpha
 P2=$(pane_of it-alpha)
 [ "$P2" != "$P" ] || fail "it-alpha still reported in closed pane $P"
@@ -67,7 +67,7 @@ wait_for "resumed event" 20 has_event "$A" resumed
 wait_for "bridge on the new pane $P2" 30 bridge_on "$P2"
 [ "$(bridge_pid "$P2")" != "$BRIDGE1" ] || fail "bridge pid unchanged after relaunch"
 wait_for "old bridge $BRIDGE1 stopped" 10 bash -c "! kill -0 $BRIDGE1 2>/dev/null"
-[ ! -e "$(mark_of "$P")" ] || fail "mark for the closed pane $P left behind"
+[ ! -e "$(mark_of "$P")" ] || fail "mark for the dead pane $P left behind"
 wait_eq "buzz channel attached again" 30 attached channel_field "$A" "$CH" .state
 [ "$(count_events "$A" channel_attached)" -ge 2 ] || fail "expected two channel_attached events for it-alpha"
 
@@ -80,23 +80,19 @@ wait_for "bridge $BRIDGE2 stopped" 30 bash -c "! kill -0 $BRIDGE2 2>/dev/null"
 
 say "10. the agent quits but its pane stays open; restarted there by hand within the hold → kept, no second launch"
 PB=$(pane_of it-beta)
-quit_agent() { # <pane>: the agent quits; its shell and pane stay
-  kill -TERM -- "-$(herdr pane process-info --pane "$1" | jq -r .result.process_info.foreground_process_group_id)"
-}
-starts() { events "$B" | jq '[.events[] | select(.type=="launched" or .type=="resumed")] | length'; }
-N=$(starts)
+N=$(starts "$B")
 quit_agent "$PB"
 sleep 4
 herdr pane run "$PB" "omp --continue" >/dev/null
 sleep 30
-[ "$(starts)" = "$N" ] || fail "it-beta launched again while restarted by hand in $PB"
+[ "$(starts "$B")" = "$N" ] || fail "it-beta launched again while restarted by hand in $PB"
 [ "$(pane_of it-beta)" = "$PB" ] || fail "it-beta not back in $PB: $(pane_of it-beta)"
 [ "$(herdr agent list | jq '.result.agents | length')" = 2 ] || fail "expected 2 agents after the hand restart"
 
 say "11. the agent quits and nobody restarts it → relaunched after the 20 s hold, in its own pane"
 quit_agent "$PB"
 T0=$(date +%s)
-wait_eq "it-beta relaunched" 70 $((N + 1)) starts
+wait_eq "it-beta relaunched" 70 $((N + 1)) starts "$B"
 (( $(date +%s) - T0 >= 20 )) || fail "it-beta relaunched before the hold ended"
 wait_eq "it-beta back in $PB" 20 "$PB" pane_of it-beta
 
@@ -111,11 +107,24 @@ D=$(agent it-delta omp omp "$TMP/d")
 wait_for "it-delta running" 12 herdr agent get it-delta
 wait_for "it-delta launched event" 20 has_event "$D" launched
 
-say "14. one loop per computer: rostr-node run refuses while the loop runs"
+say "14. a pane closed by hand (herdr pane close): its agent is retired by the node and not relaunched"
+PD=$(pane_of it-delta)
+N=$(wc -l <"$FAKE/launches.log")
+herdr pane close "$PD" >/dev/null
+wait_eq "it-delta retired" 30 retired agent_field "$D" status
+events "$D" | jq -e --arg p "$PD" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.reason=="pane_closed" and .data.pane_id==$p)' >/dev/null \
+  || fail "no agent_retired event with reason pane_closed for $PD"
+herdr plugin action invoke reconcile --plugin rostr >/dev/null
+sleep 5
+herdr agent get it-delta >/dev/null 2>&1 && fail "the retired it-delta was relaunched"
+[ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the hand close: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
+wait_eq "the closed pane is forgotten once retired" 30 0 jq length "$STATE/closed-panes.json"
+
+say "15. one loop per computer: rostr-node run refuses while the loop runs"
 rc=0; timeout 5 rostr-node run 2>/dev/null || rc=$?
 [ "$rc" = 1 ] || fail "rostr-node run should exit 1 while a loop runs (exit $rc)"
 
-say "15. herdr stops → the loop exits"
+say "16. herdr stops → the loop exits"
 herdr_stop
 wait_for "loop exit" 15 bash -c "! kill -0 $LOOP 2>/dev/null"
 [ ! -e "$STATE/loop.pid" ] || fail "loop.pid left behind"

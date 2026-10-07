@@ -13,13 +13,14 @@ const { connect } = require('./link');
 const { planAttachments, runAttachments } = require('./attach');
 const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
 const { collectUsage, usageAgents, emptyState } = require('./usage');
-const { workerChanges, retiring, pruneRemoved } = require('./workers');
+const { agentChanges, handCloses, pruneClosed, releasedPanes, retiring, pruneRemoved, CONFIRM_MS } = require('./register');
 const sys = require('./sys');
 
 // herdr 0.8.2 accepts these as session-wide subscriptions; `pane.agent_status_changed` needs a pane_id,
 // so status changes reach the server on the next 30 s pass instead. `worktree.removed` arrives as
-// {event: "worktree_removed", data: {workspace_id, workspace?, worktree: {path, …}, forced}}.
-const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.renamed', 'worktree.removed'];
+// {event: "worktree_removed", data: {workspace_id, workspace?, worktree: {path, …}, forced}}; `pane.exited` as
+// {event: "pane_exited", data: {pane_id, workspace_id}} (the pane's process died; herdr removes the pane next).
+const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.closed', 'workspace.renamed', 'worktree.removed'];
 const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 30_000;  // spec §6.3
 const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel']);
 
@@ -50,8 +51,18 @@ function main() {
   let attachments = readJson('attachments.json', {});
   let turnedOff = readJson('turned-off.json', {});
   // Worktrees seen removed in herdr ({checkout_path: seen_at ms}): their agents are retired, never relaunched
-  // (node/workers.js). Seen only while herdr runs and the client watches, like a channel turned off by hand.
+  // (node/register.js). Seen only while herdr runs and the client watches, like a channel turned off by hand.
   let removed = readJson('removed-worktrees.json', {});
+  // Agents whose pane this run saw closed by hand ({agent_id: {pane_id, at}}): retired, never relaunched; kept
+  // until desired drops them, so a client restarted before the server confirmed does not relaunch them.
+  let closed = readJson('closed-panes.json', {});
+  // Panes whose agent left desired while it still ran there (retired through the API, moved away): not
+  // registered again while that agent runs ({pane_id: terminal_id}; node/register.js releasedPanes).
+  let released = readJson('released-panes.json', {});
+  // Hand-close watch for this run only (node/register.js handCloses): bound panes seen, those missing once, and
+  // panes herdr announced exited. Empty after a restart of herdr or the client, so neither closes anything.
+  let seen = new Map(), gone = new Map();
+  const exitedPanes = new Set();
   const noProfileLogged = new Set();
   let lastChanges = '[]';
   // Configured channels this run of the client has seen attached: only these can be detached by hand
@@ -61,7 +72,7 @@ function main() {
   // node.toml has no node name and `desired` carries none: display text uses the short hostname
   const node = { name: os.hostname().split('.')[0], ssh_target: cfg.ssh_target };
   const herdrInfo = { session: cfg.herdr_session, socketPath };
-  let running = false, again = null, debounceTimer = null, idleTimer = null;
+  let running = false, again = null, debounceTimer = null, idleTimer = null, confirmTimer = null;
 
   function stop(code, why) { log(`${why}; exiting`); link.close(); process.exit(code); }
 
@@ -79,12 +90,13 @@ function main() {
   });
 
   herdr.subscribe(EVENTS, (ev) => {
-    const gone = ev.event === 'worktree_removed' ? ev.data?.worktree?.path ?? ev.data?.workspace?.worktree?.checkout_path : null;
-    if (typeof gone === 'string' && gone.startsWith('/')) {
-      removed = { ...removed, [gone]: Date.now() };
+    const gonePath = ev.event === 'worktree_removed' ? ev.data?.worktree?.path ?? ev.data?.workspace?.worktree?.checkout_path : null;
+    if (typeof gonePath === 'string' && gonePath.startsWith('/')) {
+      removed = { ...removed, [gonePath]: Date.now() };
       writeJson('removed-worktrees.json', removed);
-      log(`worktree removed in herdr: ${gone}`);
+      log(`worktree removed in herdr: ${gonePath}`);
     }
+    if (ev.event === 'pane_exited' && typeof ev.data?.pane_id === 'string') exitedPanes.add(ev.data.pane_id);
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => request(ev.event), DEBOUNCE_MS);
   }, (err) => stop(err ? 1 : 0, err ? `herdr subscription failed: ${err.message}` : 'herdr socket closed'));
@@ -128,23 +140,46 @@ function main() {
 
   async function pass(why) {
     try {
+      const revision = desired.revision; // the desired state this pass works from; a push may replace it meanwhile
       const snapshot = observe(herdr.cli);
-      const kept = pruneRemoved(removed, desired.agents, Date.now());
+      const now = Date.now();
+      const kept = pruneRemoved(removed, desired.agents, now);
       if (Object.keys(kept).length !== Object.keys(removed).length) { removed = kept; writeJson('removed-worktrees.json', removed); }
-      // agents of a removed worktree stay out of reconcile until the server retires them
+      const stillClosed = pruneClosed(closed, desired.agents);
+      if (Object.keys(stillClosed).length !== Object.keys(closed).length) { closed = stillClosed; writeJson('closed-panes.json', closed); }
+      const nowReleased = releasedPanes(released, { bindings, agents: desired.agents, observed: snapshot.observed });
+      if (JSON.stringify(nowReleased) !== JSON.stringify(released)) { released = nowReleased; writeJson('released-panes.json', released); }
       const leaving = retiring(desired.agents, removed);
-      const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !leaving[a.id]) }, cfg, snapshot.observed, bindings);
-      const refused = new Set([...input.refused.map((r) => r.agent_id), ...Object.keys(leaving)]);
-      const plan = reconcile(input.desired, input.observed, input.bindings, { now: Date.now(), backoff });
+      // a bound pane this run saw, missing now while herdr answers: closed by hand once a second look confirms it
+      // (a removed worktree's agents are retired for that instead)
+      const present = new Set(snapshot.observed.flatMap((p) => [p.pane_id, p.terminal_id].filter(Boolean)));
+      const hand = handCloses({ seen: new Map([...seen].filter(([id]) => !leaving[id])), gone, present, exited: exitedPanes, now });
+      ({ seen, gone } = hand);
+      for (const id of exitedPanes) if (!present.has(id)) exitedPanes.delete(id);
+      if (hand.confirmed.length) {
+        for (const c of hand.confirmed) { closed[c.agent_id] = { pane_id: c.pane_id, at: now }; log(`pane ${c.pane_id} closed by hand: retiring agent ${c.agent_id}`); }
+        writeJson('closed-panes.json', closed);
+      }
+      clearTimeout(confirmTimer);
+      if (gone.size) confirmTimer = setTimeout(() => request('confirm close'), CONFIRM_MS);
+      // agents of a removed worktree or a closed pane stay out of reconcile until the server retires them, and so
+      // do those whose pane is missing until the second look
+      const out = new Set([...Object.keys(leaving), ...Object.keys(closed), ...gone.keys()]);
+      const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !out.has(a.id)) }, cfg, snapshot.observed, bindings);
+      const refused = new Set([...input.refused.map((r) => r.agent_id), ...out]);
+      const plan = reconcile(input.desired, input.observed, input.bindings, { now, backoff });
       const runnable = new Set(input.desired.map((d) => d.id));
-      const held = new Set(desired.agents.filter((a) => !runnable.has(a.id))
-        .map((a) => (bindings[a.id] || desired.bindings?.[a.id])?.pane_id).filter(Boolean));
-      const work = workerChanges({
-        workers: cfg.workers, agents: desired.agents.filter((a) => runnable.has(a.id)), all: desired.agents,
-        observed: snapshot.observed, matches: plan.matches, held, removed,
+      const held = new Set([
+        ...desired.agents.filter((a) => !runnable.has(a.id)).map((a) => (bindings[a.id] || desired.bindings?.[a.id])?.pane_id).filter(Boolean),
+        ...plan.conflicts.flatMap((c) => c.pane_ids),
+        ...Object.keys(released),
+      ]);
+      const work = agentChanges({
+        register: cfg.register, agents: desired.agents.filter((a) => runnable.has(a.id)), all: desired.agents,
+        observed: snapshot.observed, matches: plan.matches, held, removed, closed,
       });
       for (const kind of work.missingProfiles) {
-        if (!noProfileLogged.has(kind)) { noProfileLogged.add(kind); log(`[workers] no profile for kind "${kind}": its worktree agents are not registered`); }
+        if (!noProfileLogged.has(kind)) { noProfileLogged.add(kind); log(`[register] no profile for kind "${kind}": its agents are not registered`); }
       }
       const changesText = JSON.stringify(work.changes);
       if (changesText !== lastChanges) { lastChanges = changesText; if (work.changes.length) log(`agent changes: ${work.changes.map((c) => `${c.op}:${c.name || c.agent_id}`).join(' ')}`); }
@@ -154,7 +189,7 @@ function main() {
         // detached. State only; sessions and results go in the pass's final report.
         const matched = Object.fromEntries(Object.entries(plan.matches).map(([id, pane_id]) => [id, { pane_id }]));
         const step = attachStep(snapshot.observed, matched, refused);
-        link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, ...step }));
+        link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, revision, ...step }));
       }
       const applied = await applyActions(plan.actions, {
         cli: herdr.cli, observed: snapshot.observed, workspaces: snapshot.workspaces,
@@ -179,13 +214,22 @@ function main() {
       writeJson('backoff.json', backoff);
       if (applied.sessions.length) writeJson('desired.json', desired);
 
-      const seen = plan.actions.some((a) => HERDR_CHANGES.has(a.type)) ? observe(herdr.cli).observed : snapshot.observed;
-      // usage after the launches, so `seen` has a fresh agent's session ref; readers log, never throw
-      queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, seen), usage, { prices: cfg.usage.prices, log }));
+      const after = plan.actions.some((a) => HERDR_CHANGES.has(a.type)) ? observe(herdr.cli).observed : snapshot.observed;
+      // usage after the launches, so `after` has a fresh agent's session ref; readers log, never throw
+      queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log }));
       writeJson('report.json', pending);
       writeJson('usage.json', usage);
-      const step = attachStep(seen, bindings, refused);
-      const frame = buildReport({ observed: seen, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, ...step, agentChanges: work.changes });
+      // watch the bound panes for hand closes; one bound at the start of the pass and gone since stays watched
+      const afterById = new Map(after.map((p) => [p.pane_id, p]));
+      const watching = new Map([...seen].filter(([id]) => gone.has(id)));
+      for (const [id, b] of Object.entries(bindings)) {
+        const p = afterById.get(b.pane_id);
+        if (p) watching.set(id, { pane_id: p.pane_id, terminal_id: p.terminal_id ?? null });
+        else if (seen.get(id)?.pane_id === b.pane_id) watching.set(id, seen.get(id));
+      }
+      seen = watching;
+      const step = attachStep(after, bindings, refused);
+      const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, ...step, agentChanges: work.changes });
       link.send(frame, () => { markSent(pending, frame); writeJson('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
     } catch (e) {

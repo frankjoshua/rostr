@@ -3,8 +3,8 @@
 # and started again; rostr-node, started by herdr's startup hook, brings every agent back with its profile,
 # herdr name, label and session, and re-attaches Buzz; an agent that never reported a session (no herdr
 # integration, like omp agents started before it was installed) continues the newest session in its
-# folder. Then: the rostr server goes away and the node keeps reconciling; a session the agent never
-# saved is started fresh; a new agent launches within 10 s.
+# folder; nothing is retired. Then: the rostr server goes away and the node keeps reconciling; a session the
+# agent never saved is started fresh; a new agent launches within 10 s.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
@@ -51,6 +51,7 @@ done
 wait_for "quiet: launched, continued" 30 bash -c \
   "curl -sf -H 'authorization: Bearer $OWNER' '$URL/v1/events?agent=$QUIET' | jq -e '[.events[] | select(.type==\"launched\" and .data.continued==true)] | length == 2'"
 [ "$(herdr agent list | jq '.result.agents | length')" = 4 ] || fail "expected 4 agents after the restart"
+[ "$(retired_count)" = 0 ] || fail "the restart retired an agent: $(api GET '/v1/events?since=0&limit=1000' | jq -c '[.events[] | select(.type=="agent_retired")]')"
 
 say "3. names and labels restored; the project agent shares its exec's workspace"
 [ "$(label_of "$(herdr agent get ops | jq -r .result.agent.workspace_id)")" = ops ] || fail "ops label"
@@ -70,7 +71,7 @@ echo "   ops was in $OPS_PANE, now $(pane_of ops)"
 say "5. the rostr server goes away: the node keeps reconciling from its cached desired state"
 server_stop
 P=$(pane_of cto)
-herdr pane close "$P" >/dev/null
+pane_die "$P"
 wait_for "CTO relaunched without the server" 30 herdr agent get cto
 P2=$(pane_of cto)
 [ "$(launch_line "$P2")" = "claude --chrome --dangerously-skip-permissions --effort high --resume ${SESSION[$CTO]}" ] || fail "CTO relaunch: $(launch_line "$P2")"
@@ -82,7 +83,7 @@ wait_for "the relaunch, buffered while the server was down, reached the server" 
 say "6. a session the agent never saved: the resume exits, the node starts it fresh in the same pane"
 rm "${SESSION[$OPS]}"
 P=$(pane_of ops)
-herdr pane close "$P" >/dev/null
+pane_die "$P"
 wait_for "ops back" 30 herdr agent get ops
 wait_for "launched with resume_failed" 30 bash -c \
   "curl -sf -H 'authorization: Bearer $OWNER' '$URL/v1/events?agent=$OPS' | jq -e 'any(.events[]; .type==\"launched\" and .data.resume_failed==\"${SESSION[$OPS]}\")'"

@@ -442,14 +442,16 @@ test('sweepNodes: node_stale then node_offline, once each; first sweep only seed
   assert.deepEqual(types, ['node_stale', 'node_offline']);
 });
 
-// ---- agent_changes: worktree workers
+// ---- agent_changes: registered agents, links, retires
 function workers() {
   const w = world();
   w.hello();
   w.worker = (o = {}) => w.inst({ pane_id: 'w8:p1', workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', herdr_name: 'cio-68', status: 'working', session_id: 'S8', agent_id: null, ...o });
   w.reg = (o = {}) => ({ op: 'register', pane_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
     workspace_label: 'CIO-68', session_id: 'S8', reports_to: w.cio.id, ...o });
-  w.changes = (agentChanges, instances = [w.inst(), w.worker()]) => w.report({ instances, agent_changes: agentChanges });
+  w.revision = () => w.model.desiredFor(w.office.id).revision;
+  // a report built on the node's current desired state unless `revision` says otherwise
+  w.changes = (agentChanges, instances = [w.inst(), w.worker()], revision = w.revision()) => w.report({ instances, agent_changes: agentChanges, revision });
   w.live = () => w.db.prepare('SELECT * FROM agents WHERE retired_at IS NULL ORDER BY created_at, id').all();
   w.named = (name) => w.db.prepare('SELECT * FROM agents WHERE name = ? AND retired_at IS NULL').get(name);
   return w;
@@ -478,17 +480,73 @@ test('agent_changes register: an agent like adoption, bound to the pane, reporti
 
 test('agent_changes register: a resent item creates nothing twice, before or after the node reports the binding', () => {
   const w = workers();
+  const stale = w.revision();
   w.changes([w.reg()]);
   const a = w.named('CIO-68');
   const count = () => w.db.prepare('SELECT COUNT(*) n FROM agents').get().n;
   const before = count();
   const events = w.db.prepare('SELECT COUNT(*) n FROM events WHERE type IN (?, ?)').pluck();
   const logged = events.get('adopted', 'reports_to_changed');
-  w.changes([w.reg()]);                                          // the node had not seen the binding yet: pane unbound again
+  w.changes([w.reg()], undefined, stale);                        // the node had not seen the binding yet: pane unbound again
   w.changes([w.reg()], [w.inst(), w.worker({ agent_id: a.id })]); // and once it has
   w.changes([w.reg(), w.reg()]);                                 // twice in one report
+  w.changes([w.reg()]);                                          // a current report showing the pane unbound: its session is a's
   assert.equal(count(), before);
   assert.equal(events.get('adopted', 'reports_to_changed'), logged);
+});
+
+test('agent_changes register: only from a report built on the current desired state; links and retires apply regardless', () => {
+  const w = workers();
+  const dev = w.model.createAgent(w.alice(), { space: 'work', name: 'dev', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/w/dev' }).agent;
+  w.changes([w.reg(), { op: 'link', agent_id: dev.id, reports_to: w.cio.id }], undefined, dev.revision - 1); // built before dev was created
+  assert.equal(w.named('CIO-68'), undefined);
+  assert.equal(w.model.agentRow(dev.id).reports_to, w.cio.principal_id);
+  w.changes([w.reg()], undefined, null);                         // a report without a revision registers nothing
+  w.changes([w.reg()], undefined, 'x');
+  assert.equal(w.named('CIO-68'), undefined);
+  w.changes([w.reg()]);
+  assert.ok(w.named('CIO-68'));
+  // the report's own session record bumps the revision; its register still counts as current
+  const w2 = workers();
+  w2.report({ instances: [w2.inst(), w2.worker()], sessions: [{ agent_id: w2.cio.id, session_id: 'S1' }], agent_changes: [w2.reg()], revision: w2.revision() });
+  assert.ok(w2.named('CIO-68'));
+});
+
+test('agent_changes register: two agents with no session in one folder both register, once each, across the desired race', () => {
+  const w = workers();
+  const quiet = (pane, o = {}) => w.worker({ pane_id: pane, workspace_label: 'notes', cwd: '/home/alice/notes', herdr_name: null, session_id: null, ...o });
+  const item = (pane) => w.reg({ pane_id: pane, name: 'notes', cwd: '/home/alice/notes', workspace_label: 'notes', session_id: null, reports_to: null });
+  const stale = w.revision();
+  w.changes([item('w2:p1'), item('w2:p2')], [w.inst(), quiet('w2:p1'), quiet('w2:p2')]);
+  const [a, b] = [w.named('notes'), w.named('notes-2')];
+  assert.deepEqual([a.cwd, a.session_id, b.cwd, b.session_id], ['/home/alice/notes', null, '/home/alice/notes', null]);
+  const live = w.live().length;
+  // resent in a report the node built before it received a and b (their panes unbound again), then after
+  w.changes([item('w2:p1'), item('w2:p2')], [w.inst(), quiet('w2:p1'), quiet('w2:p2')], stale);
+  w.changes([item('w2:p1'), item('w2:p2')], [w.inst(), quiet('w2:p1', { agent_id: a.id }), quiet('w2:p2', { agent_id: b.id })]);
+  assert.equal(w.live().length, live);
+  // a third one started there later is a third agent
+  w.changes([item('w2:p3')], [w.inst(), quiet('w2:p1', { agent_id: a.id }), quiet('w2:p2', { agent_id: b.id }), quiet('w2:p3')]);
+  assert.equal(w.named('notes-3').cwd, '/home/alice/notes');
+});
+
+test('agent_changes register without a manager: into an accepted space where the node already runs an agent; adopted by node, reason seen', () => {
+  const w = workers();
+  const seq = w.seq();
+  const item = w.reg({ pane_id: 'w2:p1', name: 'notes', cwd: '/home/alice/notes', workspace_label: 'notes', session_id: 'S2', reports_to: null });
+  const pane = w.worker({ pane_id: 'w2:p1', workspace_label: 'notes', cwd: '/home/alice/notes', herdr_name: null, session_id: 'S2' });
+  w.changes([{ ...item, space: 'personal' }], [w.inst(), pane]);   // personal: not accepted by this node
+  assert.equal(w.named('notes'), undefined);
+  w.hello(w.office.id, { accepted_spaces: ['work', 'personal'] });
+  w.changes([{ ...item, space: 'personal' }], [w.inst(), pane]);   // accepted, but no agent of the node is in personal
+  assert.equal(w.named('notes'), undefined);
+  w.changes([item], [w.inst(), pane]);
+  const a = w.named('notes');
+  assert.deepEqual([a.space_id, a.node_id, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.reports_to],
+    [w.space.work, w.office.id, 'omp', 'omp', '/home/alice/notes', 'notes', 'S2', null]);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'adopted' || e.type === 'reports_to_changed').map((e) => [e.type, e.data.pane_id, e.data.by, e.data.reason]),
+    [['adopted', 'w2:p1', 'node', 'seen']]);
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[a.id], { pane_id: 'w2:p1' });
 });
 
 test('agent_changes register: two agents in one worktree (two sessions) become name and name-2; resent after the desired race, nothing new', () => {
@@ -544,8 +602,9 @@ test('agent_changes register: dropped for an unaccepted space, unknown profile, 
   w.changes([w.reg()], [w.inst(), w.worker({ kind: null })]);   // a pane without an agent
   assert.equal(w.live().length, live);
   w.model.createAgent(w.alice(), { space: 'work', name: 'other', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/w/a' });
-  w.changes([w.reg({ session_id: null })], [w.inst(), w.worker({ session_id: null })]); // no session: a live omp agent in the worktree is it
-  assert.equal(w.named('CIO-68'), undefined);
+  w.changes([w.reg({ session_id: null })], [w.inst(), w.worker({ session_id: null })]); // no session: another omp agent in that folder is not this one
+  assert.ok(w.named('CIO-68'));
+  w.model.retireAgent(w.alice(), w.named('CIO-68').id);
   w.changes([w.reg({ unknown: 1, op: 'frobnicate' }), 'junk', null]);
   assert.equal(w.named('CIO-68'), undefined);
 });
@@ -595,4 +654,19 @@ test('agent_changes retire: own live agents whose cwd is the checkout path or un
   w.changes([{ op: 'retire', agent_id: root.id, checkout_path: '/w/a' }]);   // resent: already retired
   assert.equal(w.after(seq).filter((e) => e.type === 'agent_retired').length, 2);
   assert.deepEqual(w.model.desiredFor(w.office.id).agents.map((a) => a.name).sort(), ['CIO', 'sibling']);
+});
+
+test('agent_changes retire pane_closed: own live agents, with the pane in the event; resent or foreign items change nothing', () => {
+  const w = workers();
+  const remote = w.model.createAgent(w.alice(), { space: 'work', name: 'remote', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/r' }).agent;
+  const seq = w.seq();
+  const close = (agentId, o = {}) => ({ op: 'retire', agent_id: agentId, reason: 'pane_closed', pane_id: 'w1:p1', ...o });
+  w.changes([close(remote.id), close(w.cio.id, { pane_id: '' })]);
+  assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
+  assert.equal(w.model.agentRow(remote.id).retired_at, null);
+  w.changes([close(w.cio.id)], [], 0);                                       // applies whatever desired state the report was built on
+  assert.ok(w.model.agentRow(w.cio.id).retired_at);
+  w.changes([close(w.cio.id)], []);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', reason: 'pane_closed', pane_id: 'w1:p1' }]);
+  assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
 });

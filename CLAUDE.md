@@ -17,12 +17,17 @@ environment, which stay out of this repo.
   (it starts and supervises the herdr-buzz bridge); the channel's software
   carries the messages. rostr sends no alerts; monitoring polls `/health`.
 - Conflicts (one agent, two panes) are reported, never resolved automatically.
-  Untracked agents are shown, never touched.
-- The client rule: the node may change what should be (today: configured
-  Buzz channels) only from a deliberate action it saw in herdr while herdr ran
-  and it was watching (a bridge attached or detached by hand). Something
-  disappearing is status, never a decision: crashes, restarts and closed panes
-  never change what should be.
+  Untracked agents are registered by the node when its `[register]` is set
+  (into its accepted spaces where an operator already placed an agent on it),
+  and shown, never touched, when it is not.
+- The client rule: the node may change what should be (configured Buzz
+  channels, retiring an agent) only from a deliberate action it saw in herdr
+  while herdr ran and it was watching: a bridge attached or detached by hand,
+  a pane (or workspace) closed by hand. Something disappearing otherwise is
+  status, never a decision: crashes, an agent exiting, herdr stops, kills and
+  restarts, and anything that happened while the client was not watching
+  never change what should be. Registering what it sees running adds agents;
+  it never removes or changes one.
 - A node runs agents only for spaces in its local `accepted_spaces`. Launch
   profiles, credentials and keys stay on the node.
 - `shared/reconcile` and `shared/access` are pure functions with a unit test

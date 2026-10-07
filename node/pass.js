@@ -78,13 +78,15 @@ function dueRefusals(refused, seen, now) {
 }
 
 // spec §8.2 `report`. observed: raw herdr observation (not exit-adjusted); herdr: {session, socketPath};
-// node: {name, ssh_target} for display; channelItems: configured channel states and channelChanges: channels
-// added or removed by hand in herdr, both from attachStep(); agentChanges: worktree workers' register, link
-// and retire items from node/workers.js, recomputed every pass, so each repeats until desired shows its result.
+// node: {name, ssh_target} for display; revision: that of the desired state this pass worked from (the server
+// applies a register only from a report built on its current desired state); channelItems: configured channel
+// states and channelChanges: channels added or removed by hand in herdr, both from attachStep(); agentChanges:
+// register, link and retire items from node/register.js, recomputed every pass, so each repeats until desired
+// shows its result.
 // Instances: every pane with an agent, plus bound panes whose agent exited (kind null, status `exited`).
 // Channels: one observed herdr-pane per bound pane that has a herdr name (an exited agent has none), built by
 // the herdr-pane plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
-function buildReport({ observed, bindings, conflicts, pending, herdr, node, channelItems = [], channelChanges = [], agentChanges = [] }) {
+function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, channelItems = [], channelChanges = [], agentChanges = [] }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, id]));
   const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map((p) => ({
     ...p,
@@ -101,6 +103,7 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, chan
   });
   return {
     type: 'report',
+    revision,
     instances,
     conflicts: conflicts.map((c) => ({ agent_id: c.id, pane_ids: c.pane_ids })),
     channels: [...observedChannels, ...channelItems],

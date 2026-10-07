@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Worktree workers ([workers] in node.toml): an agent started in a herdr linked worktree labelled CTO-<n> is
-# registered as CTO-<n>, reporting to the agent CTO; it is relaunched after a herdr kill like any agent; a
-# link set by hand is never overwritten (a null one is filled in); `herdr worktree remove` retires it and
-# it is not relaunched. With repo = true, a worktree whose label names no agent reports to the agent in the
-# repo's main checkout, and two agents in one worktree are both registered (name, name-2).
+# Registering what the node sees ([register] in node.toml): an agent started in a herdr linked worktree labelled
+# CTO-<n> is registered as CTO-<n>, reporting to the agent CTO; it is relaunched after a herdr kill like any agent;
+# a link set by hand is never overwritten (a null one is filled in); `herdr worktree remove` retires it and it is
+# not relaunched. With repo = true, a worktree whose label names no agent reports to the agent in the repo's main
+# checkout, and two agents in one worktree are both registered (name, name-2). An agent started by hand in a plain
+# folder is registered in register.space, reporting to no one; two agents without sessions in one folder are both
+# registered, once each.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
-say "setup: a manager CTO, an agent ops, a git repo with an agent lead in its main checkout, [workers] in node.toml"
+say "setup: a manager CTO, an agent ops, a git repo with an agent lead in its main checkout, [register] in node.toml"
 setup personal
 cat >>"$HOME/.config/rostr/node.toml" <<'EOF'
 
-[workers]
+[register]
+space = "personal"
 label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'
 repo = true
 profiles = { omp = "omp", claude = "cl" }
@@ -112,5 +115,39 @@ wait_eq "each bound to its own pane" 30 "$(printf '%s\n' "$PF" "$PF2" | sort | p
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
 sleep 4
 test "$(names_like feature)" = 2 || fail "registered again: $(api GET /v1/agents | jq -c '[.agents[].name]')"
+
+say "6. an agent started by hand in a plain folder is registered in personal as its workspace label, reporting to no one"
+mkdir -p "$TMP/plain/notes" "$TMP/plain/duo"
+PN=$(herdr workspace create --cwd "$TMP/plain/notes" --label notes --no-focus | jq -r .result.root_pane.pane_id)
+herdr pane run "$PN" omp >/dev/null
+wait_eq "notes registered" 30 "$TMP/plain/notes" agent_field notes cwd
+NOTES=$(agent_field notes id)
+api GET "/v1/agents/$NOTES" | jq -e '.agent | .space_slug=="personal" and .reports_to==null and .kind=="omp" and .profile=="omp" and .workspace_label=="notes"' >/dev/null \
+  || fail "notes row: $(api GET "/v1/agents/$NOTES" | jq -c .agent)"
+events "$NOTES" | jq -e --arg p "$PN" 'any(.events[]; .type=="adopted" and .data.reason=="seen" and .data.by=="node" and .data.pane_id==$p)' >/dev/null \
+  || fail "no adopted event with reason seen"
+[ "$(count_events "$NOTES" reports_to_changed)" = 0 ] || fail "notes got a reports_to"
+wait_eq "notes bound to its pane" 30 "$PN" contact_pane "$NOTES"
+[ "$(grep -c "^$PN " "$FAKE/launches.log")" = 1 ] || fail "the registered pane was launched into: $(grep "^$PN " "$FAKE/launches.log")"
+
+say "7. two agents without a session in one folder: both registered, once each (duo, duo-2)"
+PD1=$(herdr workspace create --cwd "$TMP/plain/duo" --label duo --no-focus | jq -r .result.root_pane.pane_id)
+PD2=$(herdr pane split "$PD1" --direction right --cwd "$TMP/plain/duo" --no-focus | jq -r .result.pane.pane_id)
+herdr pane run "$PD1" "FAKE_AGENT_SILENT=1 omp" >/dev/null
+herdr pane run "$PD2" "FAKE_AGENT_SILENT=1 omp" >/dev/null
+wait_eq "duo registered" 30 "$TMP/plain/duo" agent_field duo cwd
+wait_eq "duo-2 registered" 30 "$TMP/plain/duo" agent_field duo-2 cwd
+for n in duo duo-2; do [ "$(agent_field "$n" session_id)" = null ] || fail "$n has a session"; done
+duo_panes() { for n in duo duo-2; do contact_pane "$n"; done | sort | paste -sd' '; }
+wait_eq "each bound to its own pane" 30 "$(printf '%s\n' "$PD1" "$PD2" | sort | paste -sd' ')" duo_panes
+for _ in 1 2 3; do herdr plugin action invoke reconcile --plugin rostr >/dev/null; sleep 3; done
+test "$(names_like duo)" = 2 || fail "registered again: $(api GET /v1/agents | jq -c '[.agents[].name]')"
+[ "$(grep -c "^$PD1 \|^$PD2 " "$FAKE/launches.log")" = 2 ] || fail "duo panes launched into: $(grep "^$PD1 \|^$PD2 " "$FAKE/launches.log")"
+
+say "8. notes retired through the API while it runs: its pane is left alone and not registered again"
+api POST "/v1/agents/$NOTES/retire" >/dev/null
+for _ in 1 2 3; do herdr plugin action invoke reconcile --plugin rostr >/dev/null; sleep 3; done
+[ "$(names_like notes)" = 0 ] || fail "notes registered again after its retire: $(api GET /v1/agents | jq -c '[.agents[].name]')"
+herdr agent list | jq -e --arg p "$PN" 'any(.result.agents[]; .pane_id==$p)' >/dev/null || fail "the retired agent's pane was touched"
 
 say PASS

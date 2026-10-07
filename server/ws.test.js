@@ -211,11 +211,12 @@ test('agent_changes push the node its new desired state: register (with its repo
   const node = connect(s.url, s.office.token);
   await node.opened;
   node.hello();
-  assert.deepEqual((await node.next('desired')).agents.map((a) => a.reports_to), [null, null]);
-  const pane = { pane_id: 'w8:p1', address: {}, workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', herdr_name: 'cio-68', status: 'working', session_id: null, agent_id: null };
-  const report = (agentChanges) => node.send({ type: 'report', instances: [pane], conflicts: [], sessions: [], results: [], channels: [], agent_changes: agentChanges });
-  report([{ op: 'register', pane_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp', reports_to: lead.id }]);
   let d = await node.next('desired');
+  assert.deepEqual(d.agents.map((a) => a.reports_to), [null, null]);
+  const pane = { pane_id: 'w8:p1', address: {}, workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', herdr_name: 'cio-68', status: 'working', session_id: null, agent_id: null };
+  const report = (agentChanges) => node.send({ type: 'report', revision: d.revision, instances: [pane], conflicts: [], sessions: [], results: [], channels: [], agent_changes: agentChanges });
+  report([{ op: 'register', pane_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp', reports_to: lead.id }]);
+  d = await node.next('desired');
   const worker = d.agents.find((a) => a.name === 'CIO-68');
   assert.equal(worker.reports_to, lead.principal_id);
   assert.deepEqual(d.bindings[worker.id], { pane_id: 'w8:p1' });

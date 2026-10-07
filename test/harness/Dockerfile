@@ -10,7 +10,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 FROM node:22-slim
-# git: the workers scenario opens herdr linked worktrees (`herdr worktree create`).
+# git: the register scenario opens herdr linked worktrees (`herdr worktree create`).
 RUN apt-get update && apt-get install -y --no-install-recommends jq curl procps git \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /rostr

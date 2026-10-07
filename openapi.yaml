@@ -1325,6 +1325,9 @@ components:
       required: [type]
       properties:
         type: { const: report }
+        revision:
+          type: integer
+          description: The `revision` of the desired state this report was built from. `register` items apply only when it is the node's current one.
         instances:
           description: Every pane with an agent, plus bound panes whose agent exited.
           type: array
@@ -1393,16 +1396,19 @@ components:
                   channel_id: { type: string }
         agent_changes:
           description: |
-            Worktree workers (node.toml `[workers]`), applied after `instances`. `register` creates an agent from
-            an untracked pane in a matching worktree (as adoption does; name `name`, else the first free
-            `name-2`, `name-3`, … in the space), bound to that pane, reporting to `reports_to` (an agent id). It
-            needs the pane unbound with that kind, the space accepted by this node, the manager a live agent on
-            this node in that space, the profile one this node reported, and no live agent on the node with the
-            item's `session_id` (an item without one: no live agent of that kind with that cwd on the node, so
-            two agents in one worktree with their own sessions are both registered). `link` sets `reports_to`
-            (an agent id, live on this node) of the node's own agent when it has none, never overwriting, never
-            a loop. `retire` retires the node's own agent whose cwd is `checkout_path` or under it. The node
-            repeats an item until its desired state shows the result; items that do not hold are dropped.
+            What the node registers and retires by itself (node.toml `[register]`, worktrees removed and panes closed by
+            hand in herdr), applied after `instances`. `register` creates an agent from an untracked pane (as adoption
+            does; name `name`, else the first free `name-2`, `name-3`, … in the space), bound to that pane, reporting to
+            `reports_to` (an agent id, a live agent on this node in that space, for a worktree's agent) or to no one
+            (null). It needs a report whose `revision` is the node's current desired revision, the pane unbound with
+            that kind, the space accepted by this node with a live agent of this node in it, the profile one this node
+            reported, and no live agent on the node with the item's `session_id`; several agents in one folder, with
+            or without sessions, are each registered. Its `adopted` event has `by: node` and `reason: worktree` (with a
+            manager) or `seen`. `link` sets `reports_to` (an agent id, live on this node) of the node's own agent when
+            it has none, never overwriting, never a loop. `retire` retires the node's own agent: whose cwd is
+            `checkout_path` or under it (`agent_retired` reason `worktree_removed`), or whose pane `pane_id` the node
+            saw closed by hand (reason `pane_closed`). The node repeats an item until its desired state shows the
+            result; items that do not hold are dropped.
           type: array
           items:
             oneOf:
@@ -1418,7 +1424,7 @@ components:
                   profile: { type: string }
                   workspace_label: { type: [string, 'null'] }
                   session_id: { type: [string, 'null'] }
-                  reports_to: { type: string, description: Agent id of the manager. }
+                  reports_to: { type: [string, 'null'], description: 'Agent id of a worktree''s manager; null for none.' }
               - type: object
                 required: [op, agent_id, reports_to]
                 properties:
@@ -1431,6 +1437,13 @@ components:
                   op: { const: retire }
                   agent_id: { type: string }
                   checkout_path: { type: string, pattern: '^/' }
+              - type: object
+                required: [op, agent_id, reason, pane_id]
+                properties:
+                  op: { const: retire }
+                  agent_id: { type: string }
+                  reason: { const: pane_closed }
+                  pane_id: { type: string }
         results:
           description: Numbered outcomes; only those above the last recorded seq become events.
           type: array

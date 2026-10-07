@@ -45,26 +45,25 @@ test('loads spec §6.2 config, applies defaults, expands ~', () => {
   assert.deepEqual(c.usage, { prices: {} });
 });
 
-test('[workers]: absent is off; label is a regex with a capture group; repo is a boolean; profiles name kinds and profiles of this file', () => {
-  assert.equal(loadConfig(write(GOOD)).workers, null);
-  const c = loadConfig(write(`${GOOD}[workers]\nlabel = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'\nprofiles = { claude = "cl" }\n`));
-  assert.deepEqual(c.workers.profiles, { claude: 'cl' });
-  assert.equal(c.workers.label.exec('CTO-68')[1], 'CTO');
-  assert.equal(c.workers.repo, false);
-  const r = loadConfig(write(`${GOOD}[workers]\nrepo = true\nprofiles = { claude = "cl" }\n`)); // label is optional with repo
-  assert.deepEqual([r.workers.label, r.workers.repo], [null, true]);
-  assert.equal(loadConfig(write(`${GOOD}[workers]\nlabel = '^(\\w+)-1$'\nrepo = true\nprofiles = {}\n`)).workers.repo, true);
-  const bad = (body, re) => assert.throws(() => loadConfig(write(`${GOOD}[workers]\n${body}\n`)), re);
-  bad("label = '^(CTO-[0-9]+'\nprofiles = {}", /workers\.label is not a valid regular expression/);
-  bad("label = '^CTO-[0-9]+$'\nprofiles = {}", /workers\.label must have a capture group/);
-  bad("label = '^(?:CTO)-[0-9]+$'\nprofiles = {}", /workers\.label must have a capture group/);
-  bad('profiles = {}', /workers needs label, repo = true, or both/);
-  bad('repo = false\nprofiles = {}', /workers needs label, repo = true, or both/);
-  bad('repo = "yes"\nprofiles = {}', /workers\.repo must be true or false/);
-  bad("label = '^(\\w+)-1$'", /workers\.profiles must be a table/);
-  bad("label = '^(\\w+)-1$'\nprofiles = { claude = \"nope\" }", /workers\.profiles\.claude must name a \[profiles\.<name>\]/);
-  bad("label = '^(\\w+)-1$'\nprofiles = { gemini = \"cl\" }", /workers\.profiles: unknown kind "gemini"/);
-  bad("label = '^(\\w+)-1$'\nprofiles = {}\nmanager = 1", /workers: unknown key "manager"/);
+test('[register]: absent is off; space is an accepted space; label is a regex with a capture group; repo is a boolean; profiles name kinds and profiles of this file', () => {
+  assert.equal(loadConfig(write(GOOD)).register, null);
+  const c = loadConfig(write(`${GOOD}[register]\nspace = "personal"\nprofiles = { claude = "cl" }\n`));
+  assert.deepEqual(c.register, { space: 'personal', profiles: { claude: 'cl' }, label: null, repo: false });
+  const l = loadConfig(write(`${GOOD}[register]\nspace = "work"\nlabel = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'\nrepo = true\nprofiles = {}\n`));
+  assert.equal(l.register.label.exec('CTO-68')[1], 'CTO');
+  assert.equal(l.register.repo, true);
+  const bad = (body, re) => assert.throws(() => loadConfig(write(`${GOOD}[register]\n${body}\n`)), re);
+  bad('profiles = {}', /register\.space must name the space/);
+  bad('space = "other"\nprofiles = {}', /register\.space "other" is not in accepted_spaces/);
+  bad("space = 'work'\nlabel = '^(CTO-[0-9]+'\nprofiles = {}", /register\.label is not a valid regular expression/);
+  bad("space = 'work'\nlabel = '^CTO-[0-9]+$'\nprofiles = {}", /register\.label must have a capture group/);
+  bad("space = 'work'\nlabel = '^(?:CTO)-[0-9]+$'\nprofiles = {}", /register\.label must have a capture group/);
+  bad("space = 'work'\nrepo = 'yes'\nprofiles = {}", /register\.repo must be true or false/);
+  bad("space = 'work'", /register\.profiles must be a table/);
+  bad("space = 'work'\nprofiles = { claude = \"nope\" }", /register\.profiles\.claude must name a \[profiles\.<name>\]/);
+  bad("space = 'work'\nprofiles = { gemini = \"cl\" }", /register\.profiles: unknown kind "gemini"/);
+  bad("space = 'work'\nprofiles = {}\nmanager = 1", /register: unknown key "manager"/);
+  assert.throws(() => loadConfig(write(`${GOOD}[workers]\nrepo = true\nprofiles = {}\n`)), /unknown key "workers"/);
 });
 
 test('http server maps to ws://, explicit token_file and herdr_session kept', () => {

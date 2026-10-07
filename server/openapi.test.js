@@ -340,22 +340,30 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(404, 'GET', '/v1/usage', { query: '?space=nope' });
   assert.match(await expect(200, 'GET', '/metrics', { token: null }), /^rostr_usage_tokens_total\{space="work",agent="reviewer",role="subagent",type="input"\} 19728$/m);
 
-  // -- worktree workers: a report registers an untracked pane (reporting to reviewer), links `other`, then retires the worker
+  // -- registered agents: a report registers an untracked worktree pane (reporting to reviewer) and one in a plain folder (no
+  // manager), links `other`, then retires the worker (worktree removed) and the other one (pane closed by hand)
   const worktree = '/home/alice/src/app-wt/CTO-68';
   const workerPane = { pane_id: 'w3:p1', address: address('w3:p1'), workspace_label: 'CTO-68', cwd: worktree, kind: 'omp', herdr_name: 'cto-68',
     status: 'working', session_id: 'S9', agent_id: null };
+  const notesPane = { pane_id: 'w4:p1', address: address('w4:p1'), workspace_label: 'notes', cwd: '/home/alice/notes', kind: 'omp', herdr_name: null,
+    status: 'idle', session_id: null, agent_id: null };
   const agentNamed = (name) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name);
-  node.send('NodeReport', report({ sessions: [], results: [], instances: [...report().instances, workerPane], agent_changes: [
+  const revision = db.prepare('SELECT MAX(revision) r FROM agents WHERE node_id = ?').get(office.id).r; // the desired state the node has
+  node.send('NodeReport', report({ sessions: [], results: [], revision, instances: [...report().instances, workerPane, notesPane], agent_changes: [
     { op: 'register', pane_id: 'w3:p1', name: 'CTO-68', space: 'work', kind: 'omp', cwd: worktree, profile: 'omp', workspace_label: 'CTO-68',
       session_id: 'S9', reports_to: reviewer.id },
+    { op: 'register', pane_id: 'w4:p1', name: 'notes', space: 'work', kind: 'omp', cwd: '/home/alice/notes', profile: 'omp', workspace_label: 'notes',
+      session_id: null, reports_to: null },
     { op: 'link', agent_id: adopted.id, reports_to: reviewer.id },
   ] }));
-  await waitFor(() => agentNamed('CTO-68'));
+  await waitFor(() => agentNamed('CTO-68') && agentNamed('notes'));
   const worker = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: 'CTO-68' } })).agent;
   assert.deepEqual([worker.reports_to.name, worker.cwd], ['reviewer', worktree]);
+  assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: 'notes' } })).agent.reports_to, null);
   assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: adopted.id } })).agent.reports_to.agent_id, reviewer.id);
-  node.send('NodeReport', report({ sessions: [], results: [], agent_changes: [{ op: 'retire', agent_id: worker.id, checkout_path: worktree }] }));
-  await waitFor(() => agentNamed('CTO-68').retired_at);
+  node.send('NodeReport', report({ sessions: [], results: [], agent_changes: [{ op: 'retire', agent_id: worker.id, checkout_path: worktree },
+    { op: 'retire', agent_id: agentNamed('notes').id, reason: 'pane_closed', pane_id: 'w4:p1' }] }));
+  await waitFor(() => agentNamed('CTO-68').retired_at && agentNamed('notes').retired_at);
 
   // -- events: the page and the stream
   const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });

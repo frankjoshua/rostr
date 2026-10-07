@@ -3,11 +3,11 @@
 A registry, reconciler and address book for long-running coding agents (Claude Code, Codex, Pi, omp)
 that live in [herdr](https://github.com/herdrdev/herdr) panes on one or more computers.
 
-You tell rostr which agents should exist — in which folder, on which computer, launched how. A small
-client on each computer makes herdr match: it launches what is missing, puts agents back after a
-herdr restart or a crash with their own session, name and label, and never starts a duplicate. rostr
-also keeps the current way to reach every agent (its pane, its Buzz channel, ready-made commands), so
-scripts look addresses up instead of guessing them.
+You tell rostr which agents should exist — in which folder, on which computer, launched how — or let it pick up
+the agents you start in herdr yourself. A small client on each computer makes herdr match: it launches what is
+missing, puts agents back after a herdr restart or a crash with their own session, name and label, and never
+starts a duplicate. rostr also keeps the current way to reach every agent (its pane, its Buzz channel, ready-made
+commands), so scripts look addresses up instead of guessing them.
 
 rostr never sends prompts or carries messages, and never starts or stops herdr itself.
 
@@ -31,8 +31,11 @@ flowchart LR
   least every 30 s it compares what should run with what herdr shows, then launches, renames,
   relabels or relaunches. It resumes the recorded session, or continues the newest session in the
   folder when none was recorded. An agent that quits in a pane left open is relaunched there after
-  20 s, so you can restart it by hand first. Conflicts (one agent in two panes) and untracked agents
-  are reported, never resolved for you.
+  20 s, so you can restart it by hand first. Conflicts (one agent in two panes) are reported, never
+  resolved for you.
+- **Registers what you start.** With `[register]` in the client's config, every coding agent it sees running
+  in herdr that rostr does not know yet is registered as an agent on that computer (a worktree's agent
+  reporting to the agent the worktree belongs to) and from then on comes back like any other.
 - **Address book.** `GET /v1/agents/:ref/contact` returns every channel of an agent with its state
   and, for herdr panes, runnable commands (`herdr agent prompt …`, prefixed with `ssh` for other
   computers).
@@ -42,7 +45,9 @@ flowchart LR
   The server stores channel settings as opaque JSON and never interprets them.
 - **Hand changes are kept.** The client may change what should be only from a deliberate action it
   saw in herdr: a Buzz bridge attached by hand on an agent's pane is saved as that agent's channel,
-  one detached by hand is removed. Crashes, restarts and closed panes are never read as decisions.
+  one detached by hand is removed, and an agent whose pane (or workspace) you close by hand is retired.
+  Crashes, an agent process exiting, herdr stops, kills and restarts, and anything that happened while the
+  client was not running are never read as decisions: those agents come back.
 - **Access.** Spaces hold agents. Grants give a person, a service or a claim (e.g. a Tailscale
   domain) a role on a space, a tag, an agent or a node: `viewer` (see), `member` (+ contact),
   `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or Tailscale identity
@@ -85,7 +90,8 @@ herdr or touches the agents already running in it.
    bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>   # writes ~/.config/rostr/node.toml + node.token
    ```
 3. **Say what it runs.** In `~/.config/rostr/node.toml`, set `accepted_spaces` and add one
-   `[profiles.<name>]` per way you launch an agent (see [Configuration](#configuration)).
+   `[profiles.<name>]` per way you launch an agent, and `[register]` if the client should register the agents
+   you start in herdr yourself (see [Configuration](#configuration)).
 4. **Stop herdr restoring agents itself**, so agents come back with your profiles rather than a bare
    `claude --resume`:
    ```toml
@@ -136,7 +142,9 @@ rostr contact reviewer
 
 Agents already running in herdr can be adopted instead: `rostr adopt --node <id> --pane w3:p1 --space work
 --name reviewer --profile claude`. (The herdr action *rostr: adopt this pane* does the same when
-`ROSTR_TOKEN` is set in herdr's environment.)
+`ROSTR_TOKEN` is set in herdr's environment.) With `[register]` in the computer's `node.toml`, the client does
+this by itself for every agent it sees running, once you have placed one agent of the target space on that
+computer.
 
 ### Agent skill
 
@@ -181,14 +189,17 @@ it grants nothing. Setting it needs `operator` on the agent and a target you can
 does not already report to this one (directly or through others), or a person with a grant on the
 agent's space. Agent views show `reports_to` as `null`, `{type: "agent", principal_id, agent_id, name,
 space, retired}`, `{type: "person", principal_id, name}`, or `{hidden: true}` for an agent you cannot
-see. A node registers worktree workers itself (reporting to the agent the worktree's label names, or the one
-in its repo's main checkout), links its agents that have none, and retires agents whose worktree it saw removed.
+see. A node registering a worktree's agent links it to the agent the worktree's label names, or the one in its
+repo's main checkout, and links its agents in a worktree that have none.
 
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`,
 `agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
 `session_recorded`), channels (`channel_*`, `address_changed`), what nodes saw (`status_changed`,
 `conflict`, `untracked_seen`, `launched`, `resumed`, `launch_failed`, `launch_refused`, `renamed`,
-`relabeled`, `exited`), nodes (`node_*`) and access (`principal_created`, `credential_*`, `grant_*`).
+`relabeled`, `exited`), nodes (`node_*`) and access (`principal_created`, `credential_*`, `grant_*`). What a
+node did by itself carries `by: "node"` and a `reason`: `adopted` with `seen` (an agent it saw running) or
+`worktree` (a worktree's agent, with its manager); `agent_retired` with `pane_closed` (its pane closed by hand,
+with `pane_id`) or `worktree_removed` (with `checkout_path`).
 
 ## Access and grants
 
@@ -254,11 +265,14 @@ token can only create tokens of its scope or lower.
 
 **What a node can do.** A node's token is a principal of type node, so treat it like an operator's token
 for that computer. It receives its own desired state and reports what it sees: instances, observed
-channels, sessions, usage numbers. It may change what should be only for agents on its own computer and
-only from a deliberate action it saw in herdr: add or remove a Buzz channel attached or detached by hand;
-register a worktree worker (only into a space where an operator already placed an agent on that node, with
-one of its own profiles); set an agent's reports-to when it has none (never overwrite or clear one); and
-retire its agents when herdr reports their worktree removed. Placing an agent on a computer needs
+channels, sessions, usage numbers. It may change what should be only for agents on its own computer: register
+any coding agent it sees running in herdr that no agent is bound to (into a space it accepts where it already
+runs a live agent, which an operator placed there first, with one of its own profiles; a worktree's agent into
+its manager's space); and, only from a deliberate action it saw in herdr while it ran, add or remove a Buzz
+channel attached or detached by hand, retire an agent whose pane or workspace was closed by hand, and retire its
+agents when herdr reports their worktree removed. It sets an agent's reports-to only when it has none (never
+overwriting or clearing one). A compromised node token can therefore add agents to, and retire agents from, that
+computer within those spaces, but never elsewhere. Placing an agent on a computer needs
 `operator` on the space and ownership of (or `operator` on) the node, and the computer's own
 `accepted_spaces` is final: the server cannot make a computer run agents for a space it did not accept.
 
@@ -325,10 +339,11 @@ output = 15.0
 cache_read = 0.3                     # cache prices may be left out (counted as free)
 cache_write = 3.75
 
-[workers]                            # optional: register agents started in herdr worktrees
-label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'   # worktree workspace label; group 1 names the agent they report to
-repo = true                          # else: the agent whose folder is the worktree's repo (label and/or repo)
-profiles = { claude = "claude" }    # profile a registered worker is relaunched with, per kind
+[register]                           # optional: register every agent this node sees in herdr
+space = "personal"                   # space for an agent with no manager (one of accepted_spaces)
+profiles = { omp = "omp", claude = "claude" }  # profile a registered agent is relaunched with, per kind
+label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'   # optional: a worktree label whose group 1 names the agent it reports to
+repo = true                          # optional: a worktree of a registered agent's repo reports to that agent
 ```
 
 Token usage: every 30 s pass the node reads the new lines of each bound agent's own session files
@@ -339,17 +354,32 @@ Codex are priced from `[usage.prices]`, and a model without a price has an unkno
 positions live in `usage.json` in the node's state directory; deleting it rereads the files to the
 same totals.
 
-Worktree workers: with `[workers]`, an agent someone starts in a herdr linked worktree (`herdr
-worktree create`) whose workspace label matches `label` is registered by the node as an agent named
-after the label, in the space of the agent named by the pattern's first group (matched
-case-insensitively among this node's agents; none or several → nothing), reporting to it. A kind
-without a `profiles` entry is skipped. An agent already running in such a worktree gets that link only
-while it reports to no one; the node never overwrites or clears a link. A registered worker is
-relaunched like any agent; when herdr reports its worktree removed (`herdr worktree remove`), the node
-has its agents retired and never relaunches them (the removed paths live in `removed-worktrees.json`
-in the state directory until no agent is in them, at most 7 days). With `repo = true`, a worktree that no `label`
-match resolves reports to the one agent of this node whose folder is the repo's main checkout. Each agent
-started in a worktree is registered, so two in one worktree become `name` and `name-2`.
+Registering: with `[register]`, every coding agent the node sees running in herdr (`omp`, `claude`, … started
+by hand in any pane) that no agent of this node is bound to is registered as an agent on this computer and
+bound to its pane, so from then on it is relaunched after crashes and herdr restarts like any other. Its name
+is the pane's herdr agent name, else its workspace label, else its folder's name; the server takes the first
+free `name`, `name-2`, `name-3`, … in the space, so two agents in one folder (with or without sessions) become
+`name` and `name-2`. It goes into `space`, reporting to no one, except in a herdr linked worktree (`herdr
+worktree create`) whose workspace label matches `label`: there it reports to the agent named by the
+pattern's first group (matched case-insensitively among this node's agents; none or several → no manager) and
+joins that agent's space; with `repo = true`, a worktree no `label` match resolves reports to the one agent of
+this node whose folder is the repo's main checkout. A kind without a `profiles` entry is skipped. The server
+registers only into a space this computer accepts where it already runs an agent an operator placed, so it
+registers nothing until you have added one agent of `space` to the computer yourself. An agent already running in
+a worktree gets its manager link only while it reports to no one; the node never overwrites or clears a link. An
+agent you retire (or move to another computer) while it runs keeps its pane and is not registered again while it
+runs there (`released-panes.json` in the state directory); a new agent started in that pane later is.
+
+Hand closes: closing an agent's pane or workspace by hand while herdr runs (`herdr pane close`, `herdr workspace
+close`, the close key in herdr's UI) retires that agent and it is not relaunched. The client calls it a hand close
+when a pane it saw bound to the agent during this run is gone from two looks 3 s apart while herdr answers,
+and herdr announced no exit for it; the agent stays out of reconcile from the first look and its pending retire
+lives in `closed-panes.json` in the state directory until the server confirms it. Everything else brings the
+agent back: its process exiting (the pane stays, or herdr announces `pane.exited`), a herdr stop, kill or
+restart (herdr refuses requests while stopping, and its event socket closing ends the client), and any pane
+that disappeared while the client was not running. When herdr reports a worktree removed (`herdr worktree
+remove`), the node has its agents retired and never relaunches them (the removed paths live in
+`removed-worktrees.json` until no agent is in them, at most 7 days).
 
 ## Development
 
@@ -390,14 +420,16 @@ page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
 | **desired state** | The agents that should run on a node, pushed from the server to the client. |
 | **instance**, **observed** | What the client actually sees in herdr: panes with agents, their status and session. |
 | **binding** | Which herdr pane an agent currently lives in. |
-| **untracked** | An agent running in herdr that rostr has no record of. Shown, never touched. |
+| **untracked** | An agent running in herdr that rostr has no record of. With `[register]` the client registers it; without, it is shown and left alone. |
 | **conflict** | One agent apparently running in two panes. Reported, never resolved for you. |
 | **adopt** | Register an agent that is already running in a pane, instead of launching a new one. |
+| **register** | What the client does with `[register]`: adopt an untracked agent it sees, by itself, as an agent on its computer. |
+| **hand close** | A pane or workspace you close in herdr while it runs and the client watches; retires the agent in it. A crash, an exit or a herdr restart is not one. |
 | **retire** | Remove an agent from what should run; rostr leaves its pane alone and keeps its history. |
 | **channel** | A way to reach an agent. `herdr-pane` is observed; `buzz` is configured (a bridge the client runs). |
 | **contact** | The address-book answer for an agent: its channels and ready-made commands. |
 | **reports to** | The one agent or person an agent works for. Describes only; grants nothing. |
-| **worker** | An agent the client registered by itself because it runs in a herdr worktree that belongs to another agent. |
+| **worker** | An agent the client registered in a herdr worktree that belongs to another agent; it reports to that agent. |
 | **tag** | A free-form label on an agent, for filtering — and for tag grants, if you make any. |
 | **accepted spaces** | The spaces a computer agrees to run agents for (`node.toml`); final, whatever the server says. |
 | **report** | What the client sends the server after each pass: instances, sessions, results, usage, changes it saw. |

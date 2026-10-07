@@ -100,9 +100,10 @@ test('buildReport: instances, observed herdr-pane channels via the plug-in, conf
   const channelItems = [{ channel_id: 'c1', source: 'configured', state: 'attached', detail: { display: { text: 'Buzz #cio' } } }];
   const f = buildReport({
     observed, bindings: { [A]: { pane_id: 'w1:p1' }, [B]: { pane_id: 'w3:p1' } }, conflicts: [{ id: 'x', pane_ids: ['w5:p1', 'w6:p1'] }],
-    pending, herdr, node: { name: 'workstation', ssh_target: 'alice@workstation' }, channelItems,
+    pending, herdr, node: { name: 'workstation', ssh_target: 'alice@workstation' }, revision: 42, channelItems,
   });
   assert.equal(f.type, 'report');
+  assert.equal(f.revision, 42); // the desired state the pass worked from: the server registers only from the current one
   assert.deepEqual(f.instances.map((i) => [i.pane_id, i.agent_id, i.status, i.herdr_name]), [
     ['w1:p1', A, 'idle', 'cio'], ['w2:p1', null, 'idle', null], ['w3:p1', B, 'exited', null],
   ]);

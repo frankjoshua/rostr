@@ -107,6 +107,11 @@ has_event() { events "$1" | jq -e --arg t "$2" 'any(.events[]; .type==$t)'; }
 pane_of() { herdr agent get "$1" | jq -r .result.agent.pane_id; }        # <herdr name>
 label_of() { herdr workspace list | jq -r --arg w "$1" '.result.workspaces[] | select(.workspace_id==$w) | .label'; }
 launch_line() { grep "^$1 " "$FAKE/launches.log" | tail -1 | cut -d' ' -f2-; } # <pane>: the last argv started there
+process_info() { herdr pane process-info --pane "$1" | jq -r ".result.process_info.$2"; } # <pane> <field>
+quit_agent() { kill -TERM -- "-$(process_info "$1" foreground_process_group_id)"; } # <pane>: the agent quits; its shell and pane stay
+pane_die() { kill -KILL "$(process_info "$1" shell_pid)"; } # <pane>: its shell dies as in a crash: herdr announces pane.exited, removes the pane
+retired_count() { api GET '/v1/events?since=0&limit=1000' | jq '[.events[] | select(.type=="agent_retired")] | length'; }
+starts() { events "$1" | jq '[.events[] | select(.type=="launched" or .type=="resumed")] | length'; } # <agent>: launches
 session_file() { agent_field "$1" session_id; }                          # omp session refs are file paths
 session_recorded() { [ "$(agent_field "$1" session_id)" != null ]; }     # <agent>: the node has reported its session
 mark_of() { echo "$MARKS/${1//:/_}"; }

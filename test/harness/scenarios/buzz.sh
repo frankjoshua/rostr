@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Buzz two-way sync (spec §6.3): a bridge attached by hand in herdr is saved to rostr; one detached by hand
-# while the agent is still in its pane is removed and stays off. A crash, a herdr restart and a closed pane
-# are accidents: rostr puts the bridge back and keeps the channel.
+# while the agent is still in its pane is removed and stays off. A crash, a herdr restart and a pane whose
+# process died are accidents: rostr puts the bridge back and keeps the channel.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
@@ -44,8 +44,8 @@ P=$(pane_of handy)
 wait_for "bridge back on $P" 60 bridge_on "$P"
 wait_eq "channel kept" 30 "$CH attached" buzz
 
-say "4. the agent's pane is closed (herdr-buzz's clean-up deletes the marker) → relaunched, bridge back, channel kept"
-herdr pane close "$P" >/dev/null
+say "4. the agent's pane dies (herdr-buzz's clean-up deletes the marker) → relaunched, bridge back, channel kept"
+pane_die "$P"
 hand detach "$P"
 wait_for "handy relaunched" 60 bash -c "p=\$(herdr agent get handy 2>/dev/null | jq -r '.result.agent.pane_id // empty') && [ -n \"\$p\" ] && [ \"\$p\" != '$P' ]"
 P=$(pane_of handy)

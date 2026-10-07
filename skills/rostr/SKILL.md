@@ -84,16 +84,20 @@ curl -s "$ROSTR_URL/health"                      # ok | degraded | critical, wit
 ## Rules that matter
 
 - **Never restart herdr** to fix rostr, and never test on herdr sessions people are working in.
-- Conflicts (one agent in two panes) and untracked agents are reported, never resolved for you: tell the
-  user, don't kill panes.
-- The client changes what should be only from deliberate actions it saw in herdr (a Buzz bridge attached or
-  detached by hand, a worktree removed). Crashes, restarts and closed panes never change it: a closed agent
-  is relaunched. To stop an agent for good, `--disable` or `retire` it through rostr.
+- Conflicts (one agent in two panes) are reported, never resolved for you: tell the user, don't kill panes.
+- With `[register]` in node.toml, every coding agent the client sees running in herdr that rostr does not know
+  yet is registered automatically (name: its herdr name, else its workspace label, else its folder; `name-2`,
+  … when taken) into `space`, reporting to no one — or, in a herdr worktree whose label names another agent
+  (e.g. `LEAD-12`), or with `repo = true` in a worktree of the repo another agent works in, into that agent's
+  space, reporting to it. Nothing is registered into a space until an operator has added one agent of it to
+  that computer. Without `[register]`, untracked agents are only shown.
+- The client changes what should be only from deliberate actions it saw in herdr while it ran: a Buzz bridge
+  attached or detached by hand, a worktree removed, an agent's pane or workspace closed by hand (`herdr pane
+  close`, `herdr workspace close`, closing it in herdr's UI) — that agent is retired, not relaunched. Crashes,
+  an agent exiting, herdr stops, kills and restarts, and anything that happened while the client was not
+  running never change it: those agents come back. To stop an agent for good, close its pane, `--disable` it
+  or `retire` it through rostr.
 - An agent that quits in a pane left open is relaunched there after 20 s, so a restart by hand wins.
-- Worktree workers (with `[workers]` in node.toml): an agent started in a herdr worktree whose label names
-  another agent (e.g. `LEAD-12`), or with `repo = true` in a worktree of the repo another agent works in, is
-  registered automatically, reporting to that agent, and retired when the worktree is removed. Two agents in
-  one worktree become `name` and `name-2`.
 
 ## Add rostr to a computer's herdr
 
@@ -110,9 +114,10 @@ curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: applic
 bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>   # writes ~/.config/rostr/node.toml + node.token
 ```
 
-3. Edit `~/.config/rostr/node.toml`: `accepted_spaces` (spaces this computer runs agents for) and one
-   `[profiles.<name>]` per way of launching an agent (`argv`, optional `env`). See the README's
-   Configuration section for every key.
+3. Edit `~/.config/rostr/node.toml`: `accepted_spaces` (spaces this computer runs agents for), one
+   `[profiles.<name>]` per way of launching an agent (`argv`, optional `env`), and optionally `[register]`
+   (`space`, `profiles` per kind, optional `label`, `repo`) to register agents started by hand. See the
+   README's Configuration section for every key.
 4. In `~/.config/herdr/config.toml`, set `[session] resume_agents_on_restore = false`, so herdr does not
    restart agents itself with a bare `claude --resume` (rostr restarts them with their profiles).
 5. Install herdr's integration for each agent kind you run (`herdr integration install claude`, `omp`,
@@ -136,8 +141,9 @@ computer entry, `bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --ses
 ## Troubleshoot
 
 - Client log and state: `~/.local/state/herdr/plugins/rostr/` (`loop.log`, `loop.pid`, `desired.json`,
-  `bindings.json`) for the default herdr session's node; `…/plugins/rostr/sessions/<session>/` for the node of
-  a named session. One loop per herdr session that has a node.
+  `bindings.json`, `closed-panes.json` for hand closes waiting for the server) for the default herdr session's
+  node; `…/plugins/rostr/sessions/<session>/` for the node of a named session. One loop per herdr session that
+  has a node.
 - Force a pass: `herdr plugin action invoke reconcile --plugin rostr` (add `--session <session>` before
   `plugin` for a named session; also starts that session's loop if it is down, and touches no other session).
 - After updating the client code, restart only the loops: `kill $(jq -r .pid
