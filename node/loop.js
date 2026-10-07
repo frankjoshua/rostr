@@ -5,7 +5,7 @@ const path = require('node:path');
 const TOML = require('smol-toml');
 const { reconcile } = require('../shared/reconcile');
 const { loadConfig, readToken } = require('./config');
-const { readJson, writeJson, statePath } = require('./state');
+const { readJson, writeJson, statePath, stateDir } = require('./state');
 const { makeHerdr, socketPathFor } = require('./herdr');
 const { observe } = require('./observe');
 const { applyActions } = require('./apply');
@@ -29,7 +29,7 @@ function main() {
   const log = (...a) => console.log(new Date().toISOString(), ...a);
   const cfg = loadConfig();
   const token = readToken(cfg);
-  const socketPath = process.env.HERDR_SOCKET_PATH || socketPathFor(cfg.herdr_session);
+  const socketPath = socketPathFor(cfg.herdr_session);
   const herdr = makeHerdr({ socketPath });
   const versions = {
     node: require('../package.json').version,
@@ -92,7 +92,7 @@ function main() {
   process.on('SIGTERM', () => stop(0, 'SIGTERM'));
   process.on('SIGINT', () => stop(0, 'SIGINT'));
 
-  log(`rostr-node up: node=${cfg.node_id} server=${cfg.server} herdr=${socketPath} session=${cfg.herdr_session}`);
+  log(`rostr-node up: node=${cfg.node_id} server=${cfg.server} herdr=${socketPath} session=${cfg.herdr_session} state=${stateDir()}`);
   request('startup');
 
   // One pass at a time; requests during a pass coalesce into one more pass.

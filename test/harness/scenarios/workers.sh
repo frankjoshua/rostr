@@ -2,16 +2,18 @@
 # Worktree workers ([workers] in node.toml): an agent started in a herdr linked worktree labelled CTO-<n> is
 # registered as CTO-<n>, reporting to the agent CTO; it is relaunched after a herdr kill like any agent; a
 # link set by hand is never overwritten (a null one is filled in); `herdr worktree remove` retires it and
-# it is not relaunched.
+# it is not relaunched. With repo = true, a worktree whose label names no agent reports to the agent in the
+# repo's main checkout, and two agents in one worktree are both registered (name, name-2).
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
-say "setup: a manager CTO, an agent ops, [workers] in node.toml, a git repo"
+say "setup: a manager CTO, an agent ops, a git repo with an agent lead in its main checkout, [workers] in node.toml"
 setup personal
 cat >>"$HOME/.config/rostr/node.toml" <<'EOF'
 
 [workers]
 label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'
+repo = true
 profiles = { omp = "omp", claude = "cl" }
 EOF
 MGR=$(agent CTO omp omp "$TMP/agents/CTO")
@@ -20,8 +22,9 @@ git config --global user.email harness@example.net
 git config --global user.name harness
 REPO=$TMP/repo
 mkdir -p "$REPO" && git -C "$REPO" init -q && git -C "$REPO" commit -q --allow-empty -m init
+LEAD=$(agent lead omp omp "$REPO")
 herdr_start
-for a in cto ops; do wait_for "$a running" 30 herdr agent get $a; done
+for a in cto ops lead; do wait_for "$a running" 30 herdr agent get $a; done
 
 reports_to() { agent_field "$1" reports_to.agent_id; }   # <agent>: the agent it reports to, or null
 names_like() { api GET /v1/agents | jq -r --arg n "$1" '[.agents[] | select(.name | ascii_downcase | startswith($n))] | length'; }
@@ -92,5 +95,22 @@ herdr agent get cto-7 >/dev/null 2>&1 && fail "the retired worker was relaunched
 wait_eq "the removed path is forgotten once no agent is in it" 30 0 jq length "$STATE/removed-worktrees.json"
 herdr agent get side >/dev/null || fail "side went away with CTO-7's worktree"
 [ "$(agent_field "$SIDE" status)" != retired ] || fail "side retired"
+
+say "5. repo = true: worktree 'feature' (no label rule match) reports to lead, the agent in the repo's main checkout; its two agents are feature and feature-2"
+read -r PF DF < <(worktree feature wf)
+PF2=$(herdr pane split "$PF" --direction right | jq -r .result.pane.pane_id)
+herdr pane run "$PF" omp >/dev/null
+herdr pane run "$PF2" omp >/dev/null
+wait_eq "feature registered in its worktree" 30 "$DF" agent_field feature cwd
+wait_eq "feature-2 registered in the same worktree" 30 "$DF" agent_field feature-2 cwd
+for n in feature feature-2; do
+  test "$(reports_to "$n")" = "$LEAD" || fail "$n reports to $(agent_field "$n" reports_to)"
+done
+test "$(agent_field feature session_id)" != "$(agent_field feature-2 session_id)" || fail "feature and feature-2 share a session"
+bound_panes() { for n in feature feature-2; do contact_pane "$n"; done | sort | paste -sd' '; }
+wait_eq "each bound to its own pane" 30 "$(printf '%s\n' "$PF" "$PF2" | sort | paste -sd' ')" bound_panes
+herdr plugin action invoke reconcile --plugin rostr >/dev/null
+sleep 4
+test "$(names_like feature)" = 2 || fail "registered again: $(api GET /v1/agents | jq -c '[.agents[].name]')"
 
 say PASS

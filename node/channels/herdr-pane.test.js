@@ -28,8 +28,9 @@ test('display: default session gives v1 contact commands plus remote_prefix from
   });
 });
 
-test('display: named session adds --session to every command', () => {
-  const { commands } = herdrPane.display({ ...CONFIG, herdr_session: 'rostr-test', herdr_name: 'x' }, OFFICE);
+test('display: named session adds --session to every command and names the session in the text', () => {
+  const { text, commands } = herdrPane.display({ ...CONFIG, herdr_session: 'rostr-test', herdr_name: 'x' }, OFFICE);
+  assert.equal(text, 'pane w25:p4 on workstation (session rostr-test)');
   assert.deepEqual(commands.prompt, ['herdr', '--session', 'rostr-test', 'agent', 'prompt', 'x', '<text>']);
   assert.deepEqual(commands.read, ['herdr', '--session', 'rostr-test', 'agent', 'read', 'x', '--source', 'recent-unwrapped']);
   assert.deepEqual(commands.status, ['herdr', '--session', 'rostr-test', 'agent', 'get', 'x']);

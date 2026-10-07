@@ -20,7 +20,7 @@ function display(config, { node }) {
     attach: [...base, 'terminal', 'session', 'control', name],
   };
   if (node.ssh_target) commands.remote_prefix = ['ssh', node.ssh_target];
-  return { text: `pane ${pane} on ${node.name}`, commands };
+  return { text: `pane ${pane} on ${node.name}${session !== 'default' ? ` (session ${session})` : ''}`, commands };
 }
 
 module.exports = { id: 'herdr-pane', version: 1, source: 'observed', validate, display };

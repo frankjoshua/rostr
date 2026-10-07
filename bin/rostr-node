@@ -1,24 +1,37 @@
 #!/usr/bin/env node
 'use strict';
-const USAGE = 'usage: rostr-node enroll <server-url> <node-id> <token>\n       rostr-node run    (the loop in the foreground; the herdr plugin normally starts it)';
+const USAGE = `usage: rostr-node enroll <server-url> <node-id> <token> [--session <name>]
+       rostr-node run [--session <name>]   (the loop in the foreground; the herdr plugin normally starts it)
+One node per herdr session: --session names it (default: the session of HERDR_SOCKET_PATH for run, else default).`;
 const [cmd, ...args] = process.argv.slice(2);
+
+const usage = () => { console.error(USAGE); process.exit(2); };
+const at = args.indexOf('--session');
+let session;
+if (at >= 0) {
+  session = args[at + 1];
+  args.splice(at, 2);
+  try { require('../node/herdr').checkSession(session); } catch (e) { console.error(`rostr-node: --session: ${e.message}`); usage(); }
+}
 
 if (cmd === 'enroll' && args.length === 3) {
   try {
-    const { file, tokenFile } = require('../node/enroll').enroll({ server: args[0], nodeId: args[1], token: args[2] });
+    const { file, tokenFile } = require('../node/enroll').enroll({ server: args[0], nodeId: args[1], token: args[2], session });
     console.log(`enrolled: wrote ${file} and ${tokenFile} (0600). Next: set accepted_spaces and [profiles.*] in ${file}.`);
   } catch (e) {
     console.error(`rostr-node enroll: ${e.message}`);
     process.exit(1);
   }
 } else if (cmd === 'run' && args.length === 0) {
-  const other = require('../node/state').liveLoop();
-  if (other) {
-    console.error(`rostr-node run: a loop is already running (pid ${other.pid}, herdr ${other.socket})`);
-    process.exit(1);
-  }
-  try { require('../node/loop').main(); } catch (e) { console.error(`rostr-node: ${e.message}`); process.exit(1); }
+  if (session) process.env.ROSTR_NODE_SESSION = session;
+  try {
+    const other = require('../node/state').liveLoop();
+    if (other) {
+      console.error(`rostr-node run: a loop is already running (pid ${other.pid}, herdr ${other.socket})`);
+      process.exit(1);
+    }
+    require('../node/loop').main();
+  } catch (e) { console.error(`rostr-node: ${e.message}`); process.exit(1); }
 } else {
-  console.error(USAGE);
-  process.exit(2);
+  usage();
 }

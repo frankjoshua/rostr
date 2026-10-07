@@ -4,17 +4,24 @@ const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
 const { isKind } = require('../shared/kinds');
+const { nodeSession } = require('./herdr');
 
 const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage', 'workers']);
 const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
-const configPath = () => process.env.ROSTR_NODE_CONFIG || path.join(os.homedir(), '.config/rostr/node.toml');
+// One node per herdr session: node.toml and node.token for the default session, node.<session>.toml and
+// node.<session>.token for any other. ROSTR_NODE_CONFIG names the file outright.
+const configPath = (session = nodeSession()) => process.env.ROSTR_NODE_CONFIG
+  || path.join(os.homedir(), '.config/rostr', session === 'default' ? 'node.toml' : `node.${session}.toml`);
+const tokenFileFor = (session) => (session === 'default' ? DEFAULT_TOKEN_FILE : `~/.config/rostr/node.${session}.token`);
 const expandHome = (p) => (p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
 const isTable = (v) => typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Date);
 
-// Parse and validate node.toml (spec §6.2). Throws one Error naming the file and every bad field.
-function loadConfig(file = configPath()) {
+// Parse and validate node.toml (spec §6.2) for the node of herdr session `session`. Throws one Error naming the
+// file and every bad field.
+function loadConfig(file, session = nodeSession()) {
+  file ??= configPath(session);
   const raw = TOML.parse(fs.readFileSync(file, 'utf8'));
   const problems = [];
   const bad = (msg) => problems.push(msg);
@@ -30,6 +37,9 @@ function loadConfig(file = configPath()) {
   if (raw.token_file !== undefined && !str(raw.token_file)) bad('token_file must be a path');
   if (raw.ssh_target !== undefined && !str(raw.ssh_target)) bad('ssh_target must be a string like "you@this-computer"');
   if (raw.herdr_session !== undefined && !str(raw.herdr_session)) bad('herdr_session must be a session name');
+  else if (raw.herdr_session !== undefined && raw.herdr_session !== session) {
+    bad(`herdr_session = "${raw.herdr_session}" but this is the config of herdr session "${session}" (each session's node has its own file: node.toml for default, node.<session>.toml otherwise)`);
+  }
   if (!Array.isArray(raw.accepted_spaces) || !raw.accepted_spaces.every(str)) bad('accepted_spaces must be a list of space slugs');
   const profiles = {};
   if (raw.profiles !== undefined && (typeof raw.profiles !== 'object' || Array.isArray(raw.profiles))) bad('profiles must be tables [profiles.<name>]');
@@ -69,19 +79,24 @@ function loadConfig(file = configPath()) {
       }
     }
   }
-  // [workers]: agents started in herdr linked worktrees whose workspace label matches `label` are registered,
-  // reporting to the agent named by group 1, and relaunched with profiles[kind] (node/workers.js).
+  // [workers]: agents started in herdr linked worktrees are registered, reporting to the agent named by group 1 of
+  // `label` (matched against the workspace label) or, with repo = true, to the agent in the repo's main checkout,
+  // and relaunched with profiles[kind] (node/workers.js).
   let workers = null;
   if (raw.workers !== undefined) {
     const w = raw.workers;
     if (!isTable(w)) bad('workers must be a table [workers]');
     else {
-      for (const key of Object.keys(w)) if (key !== 'label' && key !== 'profiles') bad(`workers: unknown key "${key}"`);
+      for (const key of Object.keys(w)) if (!['label', 'repo', 'profiles'].includes(key)) bad(`workers: unknown key "${key}"`);
       let label = null;
-      try {
-        label = new RegExp(w.label);
-        if (!str(w.label) || new RegExp(`${w.label}|`).exec('').length < 2) { label = null; bad('workers.label must have a capture group naming the agent workers report to'); }
-      } catch (e) { bad(`workers.label is not a valid regular expression: ${e.message}`); }
+      if (w.label !== undefined) {
+        try {
+          label = new RegExp(w.label);
+          if (!str(w.label) || new RegExp(`${w.label}|`).exec('').length < 2) { label = null; bad('workers.label must have a capture group naming the agent workers report to'); }
+        } catch (e) { bad(`workers.label is not a valid regular expression: ${e.message}`); }
+      }
+      if (w.repo !== undefined && typeof w.repo !== 'boolean') bad('workers.repo must be true or false');
+      if (w.label === undefined && w.repo !== true) bad('workers needs label, repo = true, or both');
       const wp = {};
       if (!isTable(w.profiles)) bad('workers.profiles must be a table of kind = "profile"');
       else {
@@ -91,7 +106,7 @@ function loadConfig(file = configPath()) {
           else wp[kind] = name;
         }
       }
-      if (label) workers = { label, profiles: wp };
+      workers = { label, repo: w.repo === true, profiles: wp };
     }
   }
   if (problems.length) throw new Error(`${file}: ${problems.join('; ')}`);
@@ -101,10 +116,10 @@ function loadConfig(file = configPath()) {
     file,
     server: base,
     ws_url: `${base.replace(/^http/, 'ws')}/v1/node`,
-    token_file: expandHome(raw.token_file || DEFAULT_TOKEN_FILE),
+    token_file: expandHome(raw.token_file || tokenFileFor(session)),
     node_id: raw.node_id,
     ssh_target: raw.ssh_target || null,
-    herdr_session: raw.herdr_session || 'default',
+    herdr_session: session,
     accepted_spaces: raw.accepted_spaces,
     profiles,
     channels,
@@ -123,4 +138,4 @@ function readToken(cfg) {
   return token;
 }
 
-module.exports = { loadConfig, readToken, configPath, expandHome, DEFAULT_TOKEN_FILE };
+module.exports = { loadConfig, readToken, configPath, tokenFileFor, expandHome, DEFAULT_TOKEN_FILE };

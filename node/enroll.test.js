@@ -6,6 +6,7 @@ const path = require('node:path');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
 process.env.HOME = home;
+for (const v of ['HERDR_SOCKET_PATH', 'ROSTR_NODE_SESSION', 'ROSTR_NODE_CONFIG']) delete process.env[v];
 const { enroll } = require('./enroll');
 const { loadConfig } = require('./config');
 
@@ -19,6 +20,22 @@ test('missing config: written from the template, token 0600 at the default token
   assert.match(text, /^server = "https:\/\/rostr\.example\.net"$/m);
   assert.match(text, /^node_id = "n-1"$/m);
   assert.equal(loadConfig(file).node_id, 'n-1'); // the template is a valid config
+});
+
+test("--session: node.<session>.toml with herdr_session and its own token; the default node's files are left alone", () => {
+  const dir = path.join(home, '.config/rostr');
+  const before = ['node.toml', 'node.token'].map((f) => fs.readFileSync(path.join(dir, f), 'utf8')); // from the test above
+  const r = enroll({ server: 'https://rostr.example.net', nodeId: 'n-w2', token: 'rostr_w2', session: 'work2' });
+  assert.deepEqual([r.file, r.tokenFile], [path.join(dir, 'node.work2.toml'), path.join(dir, 'node.work2.token')]);
+  assert.equal(fs.readFileSync(r.tokenFile, 'utf8'), 'rostr_w2\n');
+  const c = loadConfig(r.file, 'work2');
+  assert.deepEqual([c.node_id, c.herdr_session, c.token_file], ['n-w2', 'work2', r.tokenFile]);
+  assert.deepEqual(['node.toml', 'node.token'].map((f) => fs.readFileSync(path.join(dir, f), 'utf8')), before);
+  // enrolling again (a new node id) into an existing session file keeps its edits and its session
+  fs.appendFileSync(r.file, '\n[profiles.cl]\nargv = ["cl"]\n');
+  enroll({ server: 'https://rostr.example.net', nodeId: 'n-w2b', token: 'rostr_w2b', session: 'work2' });
+  assert.deepEqual(Object.keys(loadConfig(r.file, 'work2').profiles), ['cl']);
+  assert.equal(loadConfig(r.file, 'work2').node_id, 'n-w2b');
 });
 
 test('existing config: only server and node_id change; comments, profiles and token_file stay', () => {

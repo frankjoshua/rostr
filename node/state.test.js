@@ -5,16 +5,23 @@ const os = require('node:os');
 const path = require('node:path');
 const { stateDir, readJson, writeJson } = require('./state');
 
-test("state dir: HERDR_PLUGIN_STATE_DIR, then ROSTR_NODE_STATE, then herdr's state dir for the rostr plugin", () => {
+for (const v of ['HERDR_SOCKET_PATH', 'ROSTR_NODE_SESSION', 'ROSTR_NODE_STATE', 'HERDR_PLUGIN_STATE_DIR', 'XDG_CONFIG_HOME']) delete process.env[v];
+
+test("state dir: ROSTR_NODE_STATE, else herdr's state dir for the rostr plugin; a named session's node in sessions/<session> below it", () => {
   // `rostr-node run` and the plugin actions run outside a hook must find the loop the hook started
   process.env.HERDR_PLUGIN_STATE_DIR = '/a';
+  assert.equal(stateDir(), '/a'); // the default session's node: unchanged from before sessions
+  process.env.HERDR_SOCKET_PATH = path.join(os.homedir(), '.config/herdr/sessions/work2/herdr.sock');
+  assert.equal(stateDir(), '/a/sessions/work2');
+  process.env.ROSTR_NODE_SESSION = 'other';
+  assert.equal(stateDir(), '/a/sessions/other');
   process.env.ROSTR_NODE_STATE = '/b';
-  assert.equal(stateDir(), '/a');
-  delete process.env.HERDR_PLUGIN_STATE_DIR;
   assert.equal(stateDir(), '/b');
-  delete process.env.ROSTR_NODE_STATE;
+  for (const v of ['HERDR_PLUGIN_STATE_DIR', 'ROSTR_NODE_STATE', 'ROSTR_NODE_SESSION']) delete process.env[v];
   const xdg = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = '/x';
+  assert.equal(stateDir(), '/x/herdr/plugins/rostr/sessions/work2');
+  delete process.env.HERDR_SOCKET_PATH;
   assert.equal(stateDir(), '/x/herdr/plugins/rostr');
   delete process.env.XDG_STATE_HOME;
   assert.equal(stateDir(), path.join(os.homedir(), '.local/state/herdr/plugins/rostr'));

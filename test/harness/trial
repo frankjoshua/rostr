@@ -24,7 +24,7 @@ unset HERDR_SOCKET_PATH HERDR_SESSION HERDR_PLUGIN_STATE_DIR HERDR_ENV HERDR_PAN
 export XDG_CONFIG_HOME=$DIR/config XDG_STATE_HOME=$DIR/state ROSTR_NODE_CONFIG=$DIR/node.toml
 
 say() { echo "== $*"; }
-fail() { echo "FAIL: $*"; echo "--- loop.log"; tail -n 40 "$XDG_STATE_HOME/herdr/plugins/rostr/loop.log" 2>/dev/null || true; exit 1; }
+fail() { echo "FAIL: $*"; echo "--- loop.log"; tail -n 40 "$XDG_STATE_HOME/herdr/plugins/rostr/sessions/$SESSION/loop.log" 2>/dev/null || true; exit 1; }
 wait_for() { # <what> <seconds> <command…>
   local what=$1 secs=$2; shift 2
   for _ in $(seq "$secs"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done

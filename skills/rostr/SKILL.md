@@ -50,7 +50,8 @@ rostr agent retire reviewer                      # rostr forgets it and leaves i
 rostr channel add reviewer --type buzz --config '{"identity":"reviewer"}'
 ```
 
-- Profiles are names defined in the computer's `~/.config/rostr/node.toml`; rostr never sees their commands.
+- Profiles are names defined in the computer's `~/.config/rostr/node.toml` (`node.<session>.toml` for the node
+  of a named herdr session); rostr never sees their commands.
 - "Reports to" only describes; it grants nothing. Loops, the agent itself and retired agents are refused.
 - Changes reach the computer at once over its WebSocket; the agent launches within seconds if it should run.
 
@@ -73,8 +74,9 @@ curl -s "$ROSTR_URL/health"                      # ok | degraded | critical, wit
   is relaunched. To stop an agent for good, `--disable` or `retire` it through rostr.
 - An agent that quits in a pane left open is relaunched there after 20 s, so a restart by hand wins.
 - Worktree workers (with `[workers]` in node.toml): an agent started in a herdr worktree whose label names
-  another agent (e.g. `LEAD-12`) is registered automatically, reporting to that agent, and retired when the
-  worktree is removed.
+  another agent (e.g. `LEAD-12`), or with `repo = true` in a worktree of the repo another agent works in, is
+  registered automatically, reporting to that agent, and retired when the worktree is removed. Two agents in
+  one worktree become `name` and `name-2`.
 
 ## Add rostr to a computer's herdr
 
@@ -109,13 +111,21 @@ herdr plugin action invoke reconcile --plugin rostr    # starts rostr-node now; 
    `curl -s -H "authorization: Bearer $ROSTR_TOKEN" $ROSTR_URL/v1/nodes` shows the computer connected;
    `rostr agents` lists what it runs. Then add or adopt agents.
 
+Another herdr session on the same computer (`herdr --session work2`) gets its own node: register a second
+computer entry, `bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --session work2` (writes
+`node.work2.toml` + `node.work2.token`), edit `~/.config/rostr/node.work2.toml`, then
+`herdr --session work2 plugin action invoke reconcile --plugin rostr`. Sessions without such a file are left alone.
+
 ## Troubleshoot
 
 - Client log and state: `~/.local/state/herdr/plugins/rostr/` (`loop.log`, `loop.pid`, `desired.json`,
-  `bindings.json`). `rostr-node` runs one loop per computer.
-- Force a pass: `herdr plugin action invoke reconcile --plugin rostr` (also starts the loop if it is down).
-- After updating the client code, restart only the loop: `kill $(jq -r .pid
-  ~/.local/state/herdr/plugins/rostr/loop.pid)`, then the reconcile action above. Never restart herdr.
+  `bindings.json`) for the default herdr session's node; `…/plugins/rostr/sessions/<session>/` for the node of
+  a named session. One loop per herdr session that has a node.
+- Force a pass: `herdr plugin action invoke reconcile --plugin rostr` (add `--session <session>` before
+  `plugin` for a named session; also starts that session's loop if it is down, and touches no other session).
+- After updating the client code, restart only the loops: `kill $(jq -r .pid
+  ~/.local/state/herdr/plugins/rostr/loop.pid)` (and each `sessions/<session>/loop.pid`), then the reconcile
+  action above in each session. Never restart herdr.
 - `/health` `degraded`: read `issues` — `missing` (should run, no pane: see `launch_failed` events),
   `conflict`, `stale` node, `launch_refused` (space not in `accepted_spaces`), a channel not attached.
 - `launch_failed` repeats with backoff up to 10 min; fix the profile or folder, then force a pass.

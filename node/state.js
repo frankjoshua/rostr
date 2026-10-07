@@ -3,12 +3,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { nodeSession } = require('./herdr');
 
-// Plugin hooks get HERDR_PLUGIN_STATE_DIR. Outside a hook (`rostr-node run`, a terminal) the default is the
-// same directory, by herdr's rule ($XDG_STATE_HOME or ~/.local/state, then herdr/plugins/<plugin id>), so
-// both see one loop.pid; ROSTR_NODE_STATE overrides it for tests.
-const stateDir = () => process.env.HERDR_PLUGIN_STATE_DIR || process.env.ROSTR_NODE_STATE
-  || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'), 'herdr/plugins/rostr');
+// Plugin hooks get HERDR_PLUGIN_STATE_DIR, the same for every herdr session. Outside a hook (`rostr-node run`, a
+// terminal) the default is that directory, by herdr's rule ($XDG_STATE_HOME or ~/.local/state, then
+// herdr/plugins/<plugin id>), so both see one loop.pid. The default session's node keeps its files there; the
+// node of any other session in sessions/<session> below it. ROSTR_NODE_STATE overrides it (tests).
+function stateDir() {
+  if (process.env.ROSTR_NODE_STATE) return process.env.ROSTR_NODE_STATE;
+  const plugin = process.env.HERDR_PLUGIN_STATE_DIR
+    || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'), 'herdr/plugins/rostr');
+  const session = nodeSession();
+  return session === 'default' ? plugin : path.join(plugin, 'sessions', session);
+}
 const statePath = (name) => path.join(stateDir(), name);
 
 // Missing file → fallback. Corrupt file → keep the evidence as <name>.corrupt, log, then fallback.

@@ -165,8 +165,9 @@ function nodesModel(ctx) {
     }
   }
 
-  // One worker per worktree and kind: a live agent of that kind with that cwd on this node means the item was
-  // applied already (the node may resend it before the binding reaches it), so nothing is created twice.
+  // Applied already? The node may resend an item before the binding reaches it (the pane reported unbound again),
+  // so nothing is created twice: an item with a session is applied when a live agent on this node has that session
+  // (two agents in one worktree have two); one without falls back to a live agent of that kind and cwd.
   function registerWorker(nodeId, c, { actor, accepted, profiles, liveOwn }) {
     const inst = typeof c.pane_id === 'string' ? db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(nodeId, c.pane_id) : null;
     if (!inst || !inst.kind || inst.agent_id || c.kind !== inst.kind || !profiles.has(c.profile)) return;
@@ -174,11 +175,15 @@ function nodesModel(ctx) {
       workspace_label: c.workspace_label ?? null });
     const manager = liveOwn(c.reports_to);
     if (!accepted.has(cols.space_id) || !manager || manager.space_id !== cols.space_id) return;
-    if (db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND kind = ? AND cwd = ? AND retired_at IS NULL').get(nodeId, cols.kind, cols.cwd)) return;
+    const session = str(c.session_id);
+    const applied = session
+      ? db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND session_id = ? AND retired_at IS NULL').get(nodeId, session)
+      : db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND kind = ? AND cwd = ? AND retired_at IS NULL').get(nodeId, cols.kind, cols.cwd);
+    if (applied) return;
     const taken = new Set(db.prepare('SELECT name FROM agents WHERE space_id = ? AND retired_at IS NULL').all(cols.space_id).map((a) => a.name));
     let name = cols.name;
     for (let n = 2; taken.has(name); n += 1) name = `${cols.name}-${n}`;
-    m.adoptInstance(actor, inst, { ...cols, name: requireName(name), session_id: str(c.session_id) ?? inst.session_id, reports_to: manager.principal_id },
+    m.adoptInstance(actor, inst, { ...cols, name: requireName(name), session_id: session ?? inst.session_id, reports_to: manager.principal_id },
       { by: 'node', reason: 'worktree' }, { by: 'node', reason: 'worktree' });
   }
 

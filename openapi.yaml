@@ -1397,11 +1397,12 @@ components:
             an untracked pane in a matching worktree (as adoption does; name `name`, else the first free
             `name-2`, `name-3`, … in the space), bound to that pane, reporting to `reports_to` (an agent id). It
             needs the pane unbound with that kind, the space accepted by this node, the manager a live agent on
-            this node in that space, the profile one this node reported, and no live agent of that kind with
-            that cwd on the node. `link` sets `reports_to` (an agent id, live on this node) of the node's own
-            agent when it has none, never overwriting, never a loop. `retire` retires the node's own agent
-            whose cwd is `checkout_path` or under it. The node repeats an item until its desired state shows
-            the result; items that do not hold are dropped.
+            this node in that space, the profile one this node reported, and no live agent on the node with the
+            item's `session_id` (an item without one: no live agent of that kind with that cwd on the node, so
+            two agents in one worktree with their own sessions are both registered). `link` sets `reports_to`
+            (an agent id, live on this node) of the node's own agent when it has none, never overwriting, never
+            a loop. `retire` retires the node's own agent whose cwd is `checkout_path` or under it. The node
+            repeats an item until its desired state shows the result; items that do not hold are dropped.
           type: array
           items:
             oneOf:

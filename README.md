@@ -104,7 +104,26 @@ herdr or touches the agents already running in it.
    computer's `state` is `online` in `curl -s -H "authorization: Bearer $ROSTR_TOKEN" $ROSTR_URL/v1/nodes`.
 
 To remove rostr from a computer: `herdr plugin unlink rostr`, then stop the client with `kill $(jq -r .pid
-~/.local/state/herdr/plugins/rostr/loop.pid)`. Its agents keep running; herdr just stops being reconciled.
+~/.local/state/herdr/plugins/rostr/loop.pid)` (and each other session's `sessions/<name>/loop.pid` there). Its
+agents keep running; herdr just stops being reconciled.
+
+#### Several herdr sessions on one computer
+
+Each herdr session (`herdr --session work2`) gets its own rostr node: its own computer entry, config, token
+and state. The plugin is linked once for all sessions; its startup hook and actions start the node of the
+session they run in, and do nothing in a session without a config file. To add one for session `work2`:
+
+```bash
+curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"workstation-work2","ssh_target":"alice@workstation"}' "$ROSTR_URL/v1/nodes"   # → {id, token}
+bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --session work2   # writes node.work2.toml + node.work2.token
+# set accepted_spaces and [profiles.*] in ~/.config/rostr/node.work2.toml, then start it without a restart:
+herdr --session work2 plugin action invoke reconcile --plugin rostr
+```
+
+Its loop keeps its files in `~/.local/state/herdr/plugins/rostr/sessions/work2/` (`loop.log`, `loop.pid`, …);
+the default session's node keeps `node.toml`, `node.token` and the state directory itself. `rostr-node run
+--session work2` runs that node in the foreground.
 
 ### 3. Add agents
 
@@ -161,8 +180,8 @@ it grants nothing. Setting it needs `operator` on the agent and a target you can
 does not already report to this one (directly or through others), or a person with a grant on the
 agent's space. Agent views show `reports_to` as `null`, `{type: "agent", principal_id, agent_id, name,
 space, retired}`, `{type: "person", principal_id, name}`, or `{hidden: true}` for an agent you cannot
-see. A node registers worktree workers itself (reporting to the agent the worktree's label names), links
-its agents that have none, and retires agents whose worktree it saw removed.
+see. A node registers worktree workers itself (reporting to the agent the worktree's label names, or the one
+in its repo's main checkout), links its agents that have none, and retires agents whose worktree it saw removed.
 
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`,
 `agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
@@ -193,15 +212,15 @@ are unauthenticated: expose them only where your monitoring needs them.
 serve` proxy whose `Tailscale-User-Login` header is trusted), `ROSTR_HEALTH_DETAIL` (`0` hides agent
 names and attach errors in `/health`), `ROSTR_EVENT_RETENTION_DAYS` (90), `ROSTR_USAGE_RETENTION_DAYS` (400).
 
-**Node** (`~/.config/rostr/node.toml`, written by `rostr-node enroll`; launch profiles and channel
-settings never leave the computer):
+**Node** (`~/.config/rostr/node.toml`, or `node.<session>.toml` for a named herdr session, written by `rostr-node
+enroll`; launch profiles and channel settings never leave the computer):
 
 ```toml
 server = "https://rostr.example.net"
 node_id = "…"
 token_file = "~/.config/rostr/node.token"
 ssh_target = "alice@workstation"     # optional: contact commands for other computers start with ssh
-herdr_session = "default"
+herdr_session = "default"            # the file's session (node.work2.toml: "work2", the default there)
 accepted_spaces = ["personal", "work"]
 
 [profiles.claude]
@@ -221,6 +240,7 @@ cache_write = 3.75
 
 [workers]                            # optional: register agents started in herdr worktrees
 label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'   # worktree workspace label; group 1 names the agent they report to
+repo = true                          # else: the agent whose folder is the worktree's repo (label and/or repo)
 profiles = { claude = "claude" }    # profile a registered worker is relaunched with, per kind
 ```
 
@@ -240,7 +260,9 @@ without a `profiles` entry is skipped. An agent already running in such a worktr
 while it reports to no one; the node never overwrites or clears a link. A registered worker is
 relaunched like any agent; when herdr reports its worktree removed (`herdr worktree remove`), the node
 has its agents retired and never relaunches them (the removed paths live in `removed-worktrees.json`
-in the state directory until no agent is in them, at most 7 days).
+in the state directory until no agent is in them, at most 7 days). With `repo = true`, a worktree that no `label`
+match resolves reports to the one agent of this node whose folder is the repo's main checkout. Each agent
+started in a worktree is registered, so two in one worktree become `name` and `name-2`.
 
 ## Development
 

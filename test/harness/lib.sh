@@ -19,6 +19,7 @@ OWNER='' NODE_ID='' SRV='' HERDR_PID=''
 say() { echo "== $*"; }
 logs() {
   echo "--- loop.log"; tail -n 60 "$STATE/loop.log" 2>/dev/null || true
+  for f in "$STATE"/sessions/*/loop.log; do if [ -e "$f" ]; then echo "--- $f"; tail -n 60 "$f"; fi; done
   echo "--- server.log"; tail -n 30 "$TMP/server.log" 2>/dev/null || true
   echo "--- herdr.log"; tail -n 20 "$TMP/herdr.log" 2>/dev/null || true
   echo "--- launches.log"; cat "$FAKE/launches.log" 2>/dev/null || true

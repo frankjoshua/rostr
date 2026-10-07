@@ -6,6 +6,7 @@ const path = require('node:path');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
 process.env.HOME = home; // os.homedir() follows HOME, so ~ expands into the temp dir
+for (const v of ['HERDR_SOCKET_PATH', 'ROSTR_NODE_SESSION', 'ROSTR_NODE_CONFIG', 'XDG_CONFIG_HOME']) delete process.env[v]; // a herdr pane sets the first
 const { loadConfig, readToken, configPath } = require('./config');
 
 function write(text) {
@@ -44,16 +45,22 @@ test('loads spec §6.2 config, applies defaults, expands ~', () => {
   assert.deepEqual(c.usage, { prices: {} });
 });
 
-test('[workers]: absent is off; label is a regex with a capture group; profiles name kinds and profiles of this file', () => {
+test('[workers]: absent is off; label is a regex with a capture group; repo is a boolean; profiles name kinds and profiles of this file', () => {
   assert.equal(loadConfig(write(GOOD)).workers, null);
   const c = loadConfig(write(`${GOOD}[workers]\nlabel = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'\nprofiles = { claude = "cl" }\n`));
   assert.deepEqual(c.workers.profiles, { claude: 'cl' });
   assert.equal(c.workers.label.exec('CTO-68')[1], 'CTO');
+  assert.equal(c.workers.repo, false);
+  const r = loadConfig(write(`${GOOD}[workers]\nrepo = true\nprofiles = { claude = "cl" }\n`)); // label is optional with repo
+  assert.deepEqual([r.workers.label, r.workers.repo], [null, true]);
+  assert.equal(loadConfig(write(`${GOOD}[workers]\nlabel = '^(\\w+)-1$'\nrepo = true\nprofiles = {}\n`)).workers.repo, true);
   const bad = (body, re) => assert.throws(() => loadConfig(write(`${GOOD}[workers]\n${body}\n`)), re);
   bad("label = '^(CTO-[0-9]+'\nprofiles = {}", /workers\.label is not a valid regular expression/);
   bad("label = '^CTO-[0-9]+$'\nprofiles = {}", /workers\.label must have a capture group/);
   bad("label = '^(?:CTO)-[0-9]+$'\nprofiles = {}", /workers\.label must have a capture group/);
-  bad('profiles = {}', /workers\.label must have a capture group/);
+  bad('profiles = {}', /workers needs label, repo = true, or both/);
+  bad('repo = false\nprofiles = {}', /workers needs label, repo = true, or both/);
+  bad('repo = "yes"\nprofiles = {}', /workers\.repo must be true or false/);
   bad("label = '^(\\w+)-1$'", /workers\.profiles must be a table/);
   bad("label = '^(\\w+)-1$'\nprofiles = { claude = \"nope\" }", /workers\.profiles\.claude must name a \[profiles\.<name>\]/);
   bad("label = '^(\\w+)-1$'\nprofiles = { gemini = \"cl\" }", /workers\.profiles: unknown kind "gemini"/);
@@ -61,12 +68,24 @@ test('[workers]: absent is off; label is a regex with a capture group; profiles 
 });
 
 test('http server maps to ws://, explicit token_file and herdr_session kept', () => {
-  const c = loadConfig(write('server = "http://127.0.0.1:8791"\nnode_id = "n1"\ntoken_file = "/tmp/t.token"\nherdr_session = "rostr-test"\naccepted_spaces = []\n'));
+  const c = loadConfig(write('server = "http://127.0.0.1:8791"\nnode_id = "n1"\ntoken_file = "/tmp/t.token"\nherdr_session = "rostr-test"\naccepted_spaces = []\n'), 'rostr-test');
   assert.equal(c.ws_url, 'ws://127.0.0.1:8791/v1/node');
   assert.equal(c.token_file, '/tmp/t.token');
   assert.equal(c.herdr_session, 'rostr-test');
   assert.equal(c.ssh_target, null);
   assert.deepEqual(c.profiles, {});
+});
+
+test("a named session's config: herdr_session and token_file default to that session's; another session's file is an error", () => {
+  const file = write('server = "http://x"\nnode_id = "n"\naccepted_spaces = []\n');
+  const c = loadConfig(file, 'work2');
+  assert.equal(c.herdr_session, 'work2');
+  assert.equal(c.token_file, path.join(home, '.config/rostr/node.work2.token')); // never the default node's token
+  assert.equal(loadConfig(file, 'default').token_file, path.join(home, '.config/rostr/node.token'));
+  assert.throws(() => loadConfig(write('server = "http://x"\nnode_id = "n"\nherdr_session = "work2"\naccepted_spaces = []\n'), 'default'),
+    /herdr_session = "work2" but this is the config of herdr session "default"/);
+  assert.throws(() => loadConfig(write('server = "http://x"\nnode_id = "n"\nherdr_session = "default"\naccepted_spaces = []\n'), 'work2'),
+    /herdr_session = "default" but this is the config of herdr session "work2"/);
 });
 
 test('rejects bad fields with one message naming each', () => {
@@ -108,11 +127,15 @@ test('[usage.prices."<model>"]: USD per million tokens; cache prices default to 
   assert.throws(() => loadConfig(write(`${head}[usage]\nprice = 1\n`)), /usage: unknown key "price"/);
 });
 
-test('configPath honours ROSTR_NODE_CONFIG', () => {
-  delete process.env.ROSTR_NODE_CONFIG;
+test("configPath: node.toml for the default session, node.<session>.toml otherwise (the session from herdr's socket); ROSTR_NODE_CONFIG wins", () => {
   assert.equal(configPath(), path.join(home, '.config/rostr/node.toml'));
+  assert.equal(configPath('default'), path.join(home, '.config/rostr/node.toml'));
+  assert.equal(configPath('work2'), path.join(home, '.config/rostr/node.work2.toml'));
+  process.env.HERDR_SOCKET_PATH = path.join(home, '.config/herdr/sessions/work2/herdr.sock'); // a hook of session work2
+  assert.equal(configPath(), path.join(home, '.config/rostr/node.work2.toml'));
+  delete process.env.HERDR_SOCKET_PATH;
   process.env.ROSTR_NODE_CONFIG = '/x/node.toml';
-  assert.equal(configPath(), '/x/node.toml');
+  assert.equal(configPath('work2'), '/x/node.toml');
   delete process.env.ROSTR_NODE_CONFIG;
 });
 

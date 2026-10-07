@@ -2,14 +2,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const TOML = require('smol-toml');
-const { configPath, expandHome, DEFAULT_TOKEN_FILE } = require('./config');
+const { configPath, tokenFileFor, expandHome } = require('./config');
 
-const TEMPLATE = `# rostr node config (spec §6.2). Profiles and env never leave this computer.
+// The node of one herdr session (`default` unless `rostr-node enroll … --session <name>`).
+const template = (session) => `# rostr node config (spec §6.2). Profiles and env never leave this computer.
 server = ""
 node_id = ""
-token_file = "${DEFAULT_TOKEN_FILE}"
+token_file = "${tokenFileFor(session)}"
 # ssh_target = "you@this-computer"   # contact commands then start with "ssh you@this-computer"
-herdr_session = "default"
+herdr_session = "${session}"
 accepted_spaces = []            # space slugs this computer runs agents for, e.g. ["personal", "work"]
 
 # [profiles.claude]             # a launch profile: what runs in the pane (a wrapper script works too)
@@ -35,26 +36,28 @@ function setTopLevel(text, key, value) {
   return lines.join('\n');
 }
 
-// `rostr-node enroll <server-url> <node-id> <token>`: write server + node_id into node.toml
-// (from the template when missing) and the token to token_file with mode 0600.
-function enroll({ server, nodeId, token, file = configPath() }) {
+// `rostr-node enroll <server-url> <node-id> <token> [--session <name>]`: write server + node_id into the session's
+// config file (node.toml, or node.<session>.toml; from the template when missing; herdr_session set for a named
+// session) and the token to its token_file with mode 0600.
+function enroll({ server, nodeId, token, session = 'default', file = configPath(session) }) {
   const url = new URL(server); // throws on a bad URL
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('server must be an http:// or https:// URL');
   if (!nodeId) throw new Error('node id missing');
   if (!/^rostr_\S+$/.test(token || '')) throw new Error('token must start with rostr_');
 
   let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; text = TEMPLATE; }
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; text = template(session); }
   text = setTopLevel(setTopLevel(text, 'server', server.replace(/\/+$/, '')), 'node_id', nodeId);
+  if (session !== 'default') text = setTopLevel(text, 'herdr_session', session);
   const parsed = TOML.parse(text); // never write a config we cannot read back
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text);
 
-  const tokenFile = expandHome(parsed.token_file || DEFAULT_TOKEN_FILE);
+  const tokenFile = expandHome(parsed.token_file || tokenFileFor(session));
   fs.mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
   fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
   fs.chmodSync(tokenFile, 0o600); // mode above only applies when the file is created
   return { file, tokenFile };
 }
 
-module.exports = { enroll, setTopLevel, TEMPLATE };
+module.exports = { enroll, setTopLevel, template };

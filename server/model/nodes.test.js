@@ -491,6 +491,24 @@ test('agent_changes register: a resent item creates nothing twice, before or aft
   assert.equal(events.get('adopted', 'reports_to_changed'), logged);
 });
 
+test('agent_changes register: two agents in one worktree (two sessions) become name and name-2; resent after the desired race, nothing new', () => {
+  const w = workers();
+  const second = (o = {}) => w.worker({ pane_id: 'w8:p2', herdr_name: null, session_id: 'S9', ...o });
+  const unbound = [w.inst(), w.worker(), second()];
+  w.changes([w.reg(), w.reg({ pane_id: 'w8:p2', session_id: 'S9' })], unbound);
+  const [a, b] = [w.named('CIO-68'), w.named('CIO-68-2')];
+  assert.deepEqual([a.session_id, a.cwd, b.session_id, b.cwd], ['S8', '/w/a', 'S9', '/w/a']);
+  assert.deepEqual(w.db.prepare("SELECT pane_id, agent_id FROM instances WHERE pane_id LIKE 'w8:%' ORDER BY pane_id").all(),
+    [{ pane_id: 'w8:p1', agent_id: a.id }, { pane_id: 'w8:p2', agent_id: b.id }]);
+  const live = w.live().length;
+  w.changes([w.reg(), w.reg({ pane_id: 'w8:p2', session_id: 'S9' })], unbound); // the node had not seen the bindings yet
+  w.changes([w.reg({ pane_id: 'w8:p2', session_id: 'S9' })], [w.inst(), w.worker({ agent_id: a.id }), second()]);
+  assert.equal(w.live().length, live);
+  // the same session in another pane of this node is the same agent: an agent moved, not a new one
+  w.changes([w.reg({ pane_id: 'w8:p3', session_id: 'S9' })], [w.inst(), w.worker({ pane_id: 'w8:p3', session_id: 'S9' })]);
+  assert.equal(w.live().length, live);
+});
+
 test('agent_changes register: name, then the first free name-2, name-3 among live agents of the space', () => {
   const w = workers();
   w.model.createAgent(w.alice(), { space: 'work', name: 'CIO-68', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/x' });
@@ -526,7 +544,7 @@ test('agent_changes register: dropped for an unaccepted space, unknown profile, 
   w.changes([w.reg()], [w.inst(), w.worker({ kind: null })]);   // a pane without an agent
   assert.equal(w.live().length, live);
   w.model.createAgent(w.alice(), { space: 'work', name: 'other', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/w/a' });
-  w.changes([w.reg()]);                                  // the worktree already has a live omp agent on this node
+  w.changes([w.reg({ session_id: null })], [w.inst(), w.worker({ session_id: null })]); // no session: a live omp agent in the worktree is it
   assert.equal(w.named('CIO-68'), undefined);
   w.changes([w.reg({ unknown: 1, op: 'frobnicate' }), 'junk', null]);
   assert.equal(w.named('CIO-68'), undefined);

@@ -2,23 +2,27 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { loadConfig } = require('./config');
-const { socketPathFor } = require('./herdr');
+const { loadConfig, configPath } = require('./config');
+const { socketPathFor, nodeSession } = require('./herdr');
 const { stateDir, statePath, writeJson, liveLoop } = require('./state');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Start the loop for this herdr server. Only for node.toml's herdr_session: the plugin is linked once for
-// every session on the computer (herdr keeps plugins and their state dir outside the session).
+// Start the loop of this herdr server's node. The plugin is linked once for every session on the computer, so
+// each session's hooks and actions run this; each session has its own node (config file and state dir, see
+// node/config.js and node/state.js), and a session without a config file has no node: nothing happens.
 // replace=true (startup hook): herdr runs the hook once per server start, and a restarted or handed-off
 // server keeps the same socket path, so a loop still alive is the previous server's: stop it, start fresh.
 // replace=false (reconcile-now): a live loop is left alone and returned.
 async function startLoop({ replace }) {
-  const cfg = loadConfig();
-  const socket = path.resolve(process.env.HERDR_SOCKET_PATH || socketPathFor(cfg.herdr_session));
-  if (socket !== path.resolve(socketPathFor(cfg.herdr_session))) {
-    return { skipped: `herdr server ${socket} is not herdr_session "${cfg.herdr_session}" in ${cfg.file}` };
+  const session = nodeSession();
+  const file = configPath(session);
+  if (!fs.existsSync(file)) return { skipped: `no rostr node for herdr session "${session}" (${file} does not exist)` };
+  const socket = path.resolve(socketPathFor(session));
+  if (process.env.HERDR_SOCKET_PATH && path.resolve(process.env.HERDR_SOCKET_PATH) !== socket) {
+    return { skipped: `herdr server ${process.env.HERDR_SOCKET_PATH} is not herdr session "${session}" (ROSTR_NODE_SESSION)` };
   }
+  loadConfig(file, session); // a broken config fails here, in herdr's view, rather than in loop.log
   const old = liveLoop();
   if (old && !replace) return { ...old, running: true };
   if (old) {

@@ -27,7 +27,7 @@ async function main() {
   if (!token) throw new Error('ROSTR_TOKEN (a person token with operator on the space) is not set');
   const paneId = process.env.HERDR_PANE_ID;
   if (!paneId) throw new Error('HERDR_PANE_ID is not set (run from a herdr pane action)');
-  const herdr = makeHerdr({ socketPath: process.env.HERDR_SOCKET_PATH || socketPathFor(cfg.herdr_session) });
+  const herdr = makeHerdr({ socketPath: socketPathFor(cfg.herdr_session) });
   const body = adoptBody(cfg, observe(herdr.cli).observed.find((p) => p.pane_id === paneId), process.env);
   const res = await fetch(`${cfg.server}/v1/agents/adopt`, {
     method: 'POST',

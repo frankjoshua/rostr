@@ -2,10 +2,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { workerChanges, retiring, pruneRemoved, KEEP_REMOVED_MS } = require('./workers');
 
-const workers = { label: /^([A-Za-z][A-Za-z_]*)-[0-9]+$/, profiles: { omp: 'omp', claude: 'cl' } };
+const workers = { label: /^([A-Za-z][A-Za-z_]*)-[0-9]+$/, repo: false, profiles: { omp: 'omp', claude: 'cl' } };
 const CTO = { id: 'a-cto', name: 'CTO', space_slug: 'tesseract', kind: 'omp', cwd: '/agents/cto', reports_to: null };
 const row = (over) => ({ ...CTO, ...over });
-const pane = (over) => ({ pane_id: 'w8:p1', workspace_id: 'w8', workspace_label: 'CTO-68', checkout_path: '/w/a', cwd: '/w/a',
+const pane = (over) => ({ pane_id: 'w8:p1', workspace_id: 'w8', workspace_label: 'CTO-68', checkout_path: '/w/a', repo_root: '/src/app', cwd: '/w/a',
   kind: 'omp', agent_name: null, agent_status: 'idle', session_id: 'S1', ...over });
 const run = (over) => {
   const all = over.all ?? over.agents ?? [CTO];
@@ -26,6 +26,32 @@ test('manager lookup: case-insensitive name; no match, several matches or a labe
   assert.deepEqual(run({ agents: [row({ name: 'CFO' })] }).changes, []);
   assert.deepEqual(run({ agents: [row(), row({ id: 'a-cto2', name: 'cto', space_slug: 'other' })] }).changes, []);
   for (const label of ['scratch', 'CTO-x', 'CTO-68b', null]) assert.deepEqual(run({ observed: [pane({ workspace_label: label })] }).changes, [], label);
+});
+
+test('repo rule: with repo on, a worktree no label rule resolves reports to the single runnable agent in its repo root', () => {
+  const APP = row({ id: 'a-app', name: 'app', space_slug: 'work', cwd: '/src/app/' }); // cwd compared path-normalised
+  const repo = { ...workers, repo: true };
+  const go = (over) => workerChanges({ workers: repo, agents: [CTO, APP], all: [CTO, APP], observed: [pane()], matches: {}, ...over }).changes;
+  const feature = pane({ workspace_label: 'feature' });
+  assert.deepEqual(go({ observed: [feature] }), [{
+    op: 'register', pane_id: 'w8:p1', name: 'feature', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
+    workspace_label: 'feature', session_id: 'S1', reports_to: 'a-app',
+  }]);
+  assert.equal(go({})[0].reports_to, 'a-cto');                                   // the label rule comes first
+  assert.equal(go({ observed: [pane({ workspace_label: 'CFO-1' })] })[0].reports_to, 'a-app'); // label names no agent: repo rule
+  assert.deepEqual(go({ workers, observed: [feature] }), []);                   // repo off
+  assert.equal(go({ workers: { ...repo, label: null } })[0].reports_to, 'a-app'); // repo only
+  assert.deepEqual(go({ observed: [pane({ workspace_label: 'feature', repo_root: '/src/other' })] }), []); // no agent in that repo
+  const twin = row({ id: 'a-app2', name: 'app2', cwd: '/src/app' });
+  assert.deepEqual(go({ agents: [CTO, APP, twin], all: [CTO, APP, twin], observed: [feature] }), []); // two candidates
+  assert.deepEqual(go({ agents: [CTO], all: [CTO, APP], observed: [feature] }), []); // the repo agent is not runnable here
+  assert.deepEqual(go({ observed: [pane({ workspace_label: null })] }), []);     // nothing to name it after
+});
+
+test('two agent panes in one worktree both produce register items (the server names them name, name-2)', () => {
+  const observed = [pane(), pane({ pane_id: 'w8:p2', kind: 'claude', session_id: 'S2' })];
+  assert.deepEqual(run({ observed }).changes.map((c) => [c.op, c.pane_id, c.name, c.profile, c.session_id, c.reports_to]),
+    [['register', 'w8:p1', 'CTO-68', 'omp', 'S1', 'a-cto'], ['register', 'w8:p2', 'CTO-68', 'cl', 'S2', 'a-cto']]);
 });
 
 test('only panes in a linked worktree; a plain shell, a missing profile or a held pane is skipped', () => {

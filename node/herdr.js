@@ -4,10 +4,36 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
+const herdrConfigDir = () => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'herdr');
+
 // herdr's rule (src/session.rs): $XDG_CONFIG_HOME/herdr/herdr.sock, or …/sessions/<name>/herdr.sock.
 function socketPathFor(session) {
-  const base = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'herdr');
+  const base = herdrConfigDir();
   return !session || session === 'default' ? path.join(base, 'herdr.sock') : path.join(base, 'sessions', session, 'herdr.sock');
+}
+
+// herdr's session names (src/session.rs validate_name): ASCII letters, digits, '.', '_', '-'; not . or ..
+const isSessionName = (name) => typeof name === 'string' && /^[A-Za-z0-9._-]+$/.test(name) && name !== '.' && name !== '..';
+function checkSession(name) {
+  if (!isSessionName(name)) throw new Error(`"${name}" is not a herdr session name (ASCII letters, digits, ".", "_", "-")`);
+  return name;
+}
+
+// The inverse of socketPathFor: which session a herdr socket belongs to.
+function sessionOfSocket(socketPath) {
+  const base = herdrConfigDir();
+  const p = path.resolve(socketPath);
+  if (p === path.join(base, 'herdr.sock')) return 'default';
+  const rel = path.relative(path.join(base, 'sessions'), p).split(path.sep);
+  if (rel.length === 2 && rel[1] === 'herdr.sock' && isSessionName(rel[0])) return rel[0];
+  throw new Error(`HERDR_SOCKET_PATH ${socketPath} is not a herdr session socket (${path.join(base, 'herdr.sock')} or ${path.join(base, 'sessions/<name>/herdr.sock')}); set ROSTR_NODE_SESSION`);
+}
+
+// The herdr session this process's node serves: ROSTR_NODE_SESSION (`rostr-node run --session`), else the session
+// of HERDR_SOCKET_PATH (herdr sets it for plugin hooks, actions and panes), else default. One node per session.
+function nodeSession(env = process.env) {
+  if (env.ROSTR_NODE_SESSION) return checkSession(env.ROSTR_NODE_SESSION);
+  return env.HERDR_SOCKET_PATH ? sessionOfSocket(env.HERDR_SOCKET_PATH) : 'default';
 }
 
 class HerdrError extends Error {
@@ -72,4 +98,4 @@ function makeHerdr({ socketPath, bin = process.env.HERDR_BIN_PATH || 'herdr', sp
   return { cli, version, subscribe, socketPath };
 }
 
-module.exports = { makeHerdr, socketPathFor, HerdrError };
+module.exports = { makeHerdr, socketPathFor, sessionOfSocket, nodeSession, checkSession, HerdrError };

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { makeHerdr, socketPathFor } = require('./herdr');
+const { makeHerdr, socketPathFor, sessionOfSocket, nodeSession } = require('./herdr');
 
 function fakeSpawn(reply) {
   const calls = [];
@@ -18,6 +18,22 @@ test('socketPathFor follows herdr: default vs named session, XDG_CONFIG_HOME', (
   assert.equal(socketPathFor('rostr-test'), path.join(os.homedir(), '.config/herdr/sessions/rostr-test/herdr.sock'));
   process.env.XDG_CONFIG_HOME = '/x';
   assert.equal(socketPathFor('rostr-test'), '/x/herdr/sessions/rostr-test/herdr.sock');
+  delete process.env.XDG_CONFIG_HOME;
+});
+
+test("nodeSession: ROSTR_NODE_SESSION, else HERDR_SOCKET_PATH's session (socketPathFor inverted), else default", () => {
+  process.env.XDG_CONFIG_HOME = '/x';
+  assert.equal(nodeSession({}), 'default');
+  assert.equal(nodeSession({ HERDR_SOCKET_PATH: '/x/herdr/herdr.sock' }), 'default');
+  assert.equal(nodeSession({ HERDR_SOCKET_PATH: '/x/herdr/sessions/work2/herdr.sock' }), 'work2');
+  assert.equal(nodeSession({ HERDR_SOCKET_PATH: '/x/herdr/./sessions/work2//herdr.sock' }), 'work2');
+  assert.equal(nodeSession({ ROSTR_NODE_SESSION: 'other', HERDR_SOCKET_PATH: '/x/herdr/herdr.sock' }), 'other');
+  for (const s of ['default', 'work2', 'a.b_c-1']) assert.equal(sessionOfSocket(socketPathFor(s)), s);
+  // a socket herdr would not use for a session (HERDR_SOCKET_PATH override, another XDG_CONFIG_HOME) is an error
+  for (const p of ['/tmp/custom.sock', '/y/herdr/herdr.sock', '/x/herdr/sessions/herdr.sock', '/x/herdr/sessions/a/b/herdr.sock', '/x/herdr/sessions/../herdr.sock2']) {
+    assert.throws(() => nodeSession({ HERDR_SOCKET_PATH: p }), (e) => e.message.includes(p) && /ROSTR_NODE_SESSION/.test(e.message), p);
+  }
+  for (const s of ['a/b', '..', 'x y']) assert.throws(() => nodeSession({ ROSTR_NODE_SESSION: s }), /not a herdr session name/);
   delete process.env.XDG_CONFIG_HOME;
 });
 
