@@ -183,6 +183,20 @@ test('principal add prints the new id and its first token', async () => {
   assert.deepEqual(requests[0].body, { type: 'service', name: 'waker', scope: 'member' });
 });
 
+test('principal tailscale links a login with PUT; none unlinks with DELETE', async () => {
+  const P = '0192f1c4-3333-7000-8000-000000000002';
+  routes[`PUT /v1/principals/${P}/tailscale`] = [200, { tailscale: { id: 'c1', principal_id: P, login: 'bob@example.net', created_at: '2026-10-06T12:00:00.000Z' } }];
+  routes[`DELETE /v1/principals/${P}/tailscale`] = [204, undefined];
+  const link = await run(['principal', 'tailscale', P, 'bob@example.net']);
+  assert.equal(link.code, 0, link.stderr);
+  assert.equal(link.stdout, `linked bob@example.net to ${P}\n`);
+  assert.deepEqual(requests[0].body, { login: 'bob@example.net' });
+  const unlink = await run(['principal', 'tailscale', P, 'none']);
+  assert.equal(unlink.code, 0, unlink.stderr);
+  assert.equal(unlink.stdout, `unlinked the Tailscale login of ${P}\n`);
+  assert.equal(requests[1].method, 'DELETE');
+});
+
 const CHAN = '0192f1c4-5555-7000-8000-000000000009';
 
 test('channel add posts the type, the config object and ord, and prints the id', async () => {

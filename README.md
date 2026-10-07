@@ -50,11 +50,12 @@ flowchart LR
   client was not running are never read as decisions: those agents come back.
 - **Access.** Spaces hold agents. Grants give a person, a service or a claim (e.g. a Tailscale
   domain) a role on a space, a tag, an agent or a node: `viewer` (see), `member` (+ contact),
-  `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or Tailscale identity
-  behind `tailscale serve`. See [Access and grants](#access-and-grants) and
+  `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or a Tailscale login on the
+  optional Tailscale listener behind `tailscale serve`. See [Access and grants](#access-and-grants) and
   [Security model](#security-model); terms are in the [Glossary](#glossary).
 - **Status page.** `GET /` serves a read-only page: every agent with its status, channels and links, the
-  computers, copyable herdr commands and the live event stream. Paste a token to use it.
+  computers, copyable herdr commands and the live event stream. Paste a token to use it, or open it through
+  `tailscale serve` to be signed in by your Tailscale login.
 
 ## Set up
 
@@ -72,6 +73,25 @@ docker exec rostr node server/index.js init --owner alice     # prints the owner
 Without Docker: `npm ci`, then `ROSTR_DB=rostr.db node server/index.js init --owner alice` and
 `ROSTR_DB=rostr.db node server/index.js`. If computers connect from elsewhere, put it behind a TLS proxy
 with WebSocket support and a read timeout above 20 s. Check: `curl -s https://rostr.example.net/health`.
+
+#### Sign in with Tailscale (optional)
+
+People can use the status page and the API with their Tailscale identity instead of a token, through
+[`tailscale serve`](https://tailscale.com/docs/features/tailscale-serve) on the server's host. rostr never
+needs it; tokens keep working everywhere.
+
+1. Set `ROSTR_TAILSCALE_PORT` (e.g. `8788`) for the server. It then opens a second listener on that port,
+   where the `Tailscale-User-Login` header identifies the caller; the main port ignores the header. The compose
+   file publishes this port on the host's `127.0.0.1` only:
+   `ROSTR_TAILSCALE_PORT=8788 docker compose -f deploy/docker-compose.yml up -d`. Without Docker, run the
+   server with `HOST=127.0.0.1` or firewall the port: nothing but `tailscale serve` may reach it.
+2. On the same host (on the tailnet): `tailscale serve --bg 8788`, which serves
+   `https://<host>.<tailnet>.ts.net/` from `http://127.0.0.1:8788` (`--https=8443` puts it on another port if
+   443 is taken; `tailscale serve status` shows it). Never use `tailscale funnel` for it.
+3. Link each person's Tailscale login, as the server owner (see [Access and grants](#access-and-grants)):
+   `rostr principal tailscale <principal id> bob@example.net`.
+
+Check: `curl -s https://<host>.<tailnet>.ts.net/v1/me` from a tailnet device shows you, with `tailscale_login`.
 
 ### 2. Add rostr to each computer's herdr
 
@@ -159,7 +179,7 @@ npx skills add ~/rostr --skill rostr -g -y
 ## CLI
 
 `bin/rostr` is a thin client of the REST API (`ROSTR_URL`, `ROSTR_TOKEN`): `contact`, `agents`, `usage`,
-`agent show|add|edit|retire`, `adopt`, `channel add|rm`, `principal add`, `token create`, `grant add|rm`.
+`agent show|add|edit|retire`, `adopt`, `channel add|rm`, `principal add|tailscale`, `token create`, `grant add|rm`.
 `rostr usage --since 7d --by agent,model` prints tokens and cost per group with a total.
 `rostr agent edit dev --reports-to CTO` records who an agent reports to (an agent, or a person's principal
 id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
@@ -178,7 +198,7 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
-| `POST /v1/principals`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, tokens, grants |
+| `POST /v1/principals`, `PUT/DELETE /v1/principals/:id/tailscale`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, Tailscale logins, tokens, grants |
 | `GET /v1/events`, `GET /v1/stream` | the event log; Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
 | `GET /v1/usage[?from=&to=&space=&agent=&node=&by=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
 | `GET /v1/node` | the nodes' WebSocket (node tokens only) |
@@ -217,7 +237,7 @@ or a node. A principal can do nothing until a **grant** gives it a **role** on a
 | `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, links, channel types and states (not their settings); read events and usage |
 | `member` | `contact` | read an agent's channels and the commands to reach it |
 | `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels |
-| `owner` | `admin` | issue and revoke grants on the object; owners of a **space** also create people, services and service tokens |
+| `owner` | `admin` | issue and revoke grants on the object; owners of a **space** also create people, services and service tokens (only the server owner links Tailscale logins) |
 
 The object is a **space** (every agent in it), one **agent**, a **tag** in a space (every agent in that
 space carrying the tag) or a **node** (every agent placed on that computer). Roles add up across
@@ -235,11 +255,19 @@ Hand the token to the service out of band (an env file it alone can read). Use t
 script that must reach agents (`--role member`) or change them (`--role operator`). Narrower objects
 work the same way: `--agent reviewer` (a name or id), `--tag work:review`, `--node <node id>`.
 
-**A person**: `rostr principal add --type person --name bob` and grant as above; with `tailscale serve`
-in front, pass `tailscale_login` (API) so bob's Tailscale login identifies him without a token. To admit
-everyone with a given Tailscale login domain instead of naming each person, the space's `join_rules`
+**A person**: `rostr principal add --type person --name bob` and grant as above. To let bob sign in with his
+Tailscale identity instead of a token (on the Tailscale listener, see
+[Sign in with Tailscale](#sign-in-with-tailscale-optional)), the **server owner** links his login:
+`rostr principal tailscale <bob's principal id> bob@example.net` (`PUT /v1/principals/:id/tailscale`;
+`none` unlinks it, `DELETE`). A login identifies one person and a person has one login; linking a login
+someone else has is a conflict (409), linking another replaces the old one. Only the server owner may link or
+unlink a login, for anyone including themselves, and only the server owner may pass `tailscale_login` when
+creating a person: a linked login acts as that person, so a space owner who could link logins could link
+their own to someone with more power. `GET /v1/me` shows a principal's `tailscale_login`. To admit
+everyone with a given Tailscale login domain instead of granting each person, the space's `join_rules`
 must allow it (e.g. `{"tailscale": {"domain": ["example.net"]}}`, set when the space is created); then
-`rostr grant add --claim tailscale:domain=example.net --role viewer --space work`.
+`rostr grant add --claim tailscale:domain=example.net --role viewer --space work`. The claim counts for
+linked logins only: a Tailscale login nobody linked gets 401.
 
 **Check and revoke.** A principal sees its own grants with `GET /v1/me`. An object's owner lists its grants
 with `GET /v1/grants?object=space:work` (also `agent:<agent id>`, `tag:<space>:<tag>`, `node:<id>`) and removes
@@ -256,9 +284,24 @@ token can only create tokens of its scope or lower.
 
 **What is protected, and how.**
 
-- Every `/v1` endpoint needs a credential: a bearer token, or the `Tailscale-User-Login` header, which is
-  trusted only from the proxy address in `ROSTR_TRUSTED_PROXY`. Tokens are random (`rostr_` + 32 bytes),
-  shown once, and stored only as SHA-256 hashes.
+- Every `/v1` endpoint needs a credential: a bearer token, or the `Tailscale-User-Login` header on the
+  Tailscale listener only. Tokens are random (`rostr_` + 32 bytes), shown once, and stored only as SHA-256
+  hashes.
+- **The Tailscale header is trusted on one port only.** With `ROSTR_TAILSCALE_PORT` set, the server opens a
+  second listener where a request without a bearer token is the person whose linked login is in
+  `Tailscale-User-Login`; the main port ignores that header completely, so a public reverse proxy in front
+  of it can never pass one through. The compose file publishes the Tailscale port on the host's `127.0.0.1`
+  only, for `tailscale serve` on the same host, which sets the header from the tailnet identity and removes
+  copies sent by the client ([Tailscale Serve: identity
+  headers](https://tailscale.com/docs/features/tailscale-serve#identity-headers)). Whatever else can reach that
+  port can claim any login: do not publish it elsewhere, remember that containers on a Docker network the
+  rostr container shares can reach it too (the compose file's own network holds only rostr), and never put
+  `tailscale funnel` in front of it. Tagged devices get no identity from Tailscale and need a token. Only the
+  server owner links logins to people.
+- A Tailscale identity rides on every request the browser sends through `tailscale serve`, so a page on
+  another site could try to post as that person: their `POST`s must be `content-type: application/json`
+  (other methods and JSON need a CORS preflight that only `ROSTR_CORS_ORIGINS` pass), and the status page
+  cannot be framed.
 - One function decides every request (`shared/access.js`, unit-tested): a live grant whose subject is the
   caller, whose object covers the agent, space or node, and whose role includes the verb, capped by the
   token's scope. Lists and the event stream return only what the caller may `see`; addresses only to
@@ -317,9 +360,11 @@ are unauthenticated: expose them only where your monitoring needs them.
 ## Configuration
 
 **Server** (environment): `ROSTR_DB` (SQLite file), `PORT` (8787), `HOST`, `ROSTR_SPACES`
-(`slug:Name,…`, read by `init`), `ROSTR_CORS_ORIGINS`, `ROSTR_TRUSTED_PROXY` (address of a `tailscale
-serve` proxy whose `Tailscale-User-Login` header is trusted), `ROSTR_HEALTH_DETAIL` (`0` hides agent
-names and attach errors in `/health`), `ROSTR_EVENT_RETENTION_DAYS` (90), `ROSTR_USAGE_RETENTION_DAYS` (400).
+(`slug:Name,…`, read by `init`), `ROSTR_CORS_ORIGINS`, `ROSTR_TAILSCALE_PORT` (unset: off; a port for the
+Tailscale listener, on the same `HOST`, where `Tailscale-User-Login` identifies callers; reachable only by
+`tailscale serve` on the host, see [Sign in with Tailscale](#sign-in-with-tailscale-optional)),
+`ROSTR_HEALTH_DETAIL` (`0` hides agent names and attach errors in `/health`), `ROSTR_EVENT_RETENTION_DAYS` (90),
+`ROSTR_USAGE_RETENTION_DAYS` (400).
 
 **Node** (`~/.config/rostr/node.toml`, or `node.<session>.toml` for a named herdr session, written by `rostr-node
 enroll`; launch profiles and channel settings never leave the computer):
@@ -428,7 +473,8 @@ page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
 | **herdr session** | One herdr server on a computer (`default`, or a named one like `work2`). Each has its own rostr node. |
 | **space** | A group of agents with its own access, e.g. `personal`, `work`. Every agent is in exactly one. |
 | **principal** | Anyone or anything that calls the API: a person, a service, an agent or a node. |
-| **credential**, **token** | How a principal proves who it is: a bearer token, or a Tailscale login behind `tailscale serve`. |
+| **credential**, **token** | How a principal proves who it is: a bearer token, or a linked Tailscale login on the Tailscale listener. |
+| **Tailscale listener**, **Tailscale login** | The optional second port (`ROSTR_TAILSCALE_PORT`) behind `tailscale serve` on the server's host, where the `Tailscale-User-Login` header identifies a person; a login is a Tailscale user name (e.g. `bob@example.net`) that the server owner linked to one person. |
 | **grant** | One permission: a principal (or a claim) gets a role on a space, agent, tag or node. |
 | **role** | `viewer` < `member` < `operator` < `owner`; each adds a verb (see, contact, manage, admin). |
 | **scope** | A cap on one token, below what its principal's grants allow. |

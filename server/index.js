@@ -37,21 +37,30 @@ function serve() {
   const model = createModel(db);
   model.resetConnections();
   const opts = {
-    trustedProxy: process.env.ROSTR_TRUSTED_PROXY || null,
     corsOrigins: (process.env.ROSTR_CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     healthDetail: process.env.ROSTR_HEALTH_DETAIL !== '0',
   };
   const server = createApp({ db, model, opts });
-  const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db, opts) });
+  const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db) });
   const eventDays = Number(process.env.ROSTR_EVENT_RETENTION_DAYS || 90);
   const usageDays = Number(process.env.ROSTR_USAGE_RETENTION_DAYS || 400);
   const prune = () => { model.pruneEvents(eventDays); model.pruneUsage(usageDays); };
   prune();
   setInterval(prune, DAY_MS).unref();               // ponytail: "nightly" = every 24 h from start
   setInterval(() => model.sweepNodes(), SWEEP_MS).unref();
+  const host = process.env.HOST || '0.0.0.0';
   const port = Number(process.env.PORT || 8787);
-  server.listen(port, process.env.HOST || '0.0.0.0', () => console.log(`rostr listening on :${server.address().port}`));
-  const stop = () => { hub.close(); server.closeAllConnections(); server.close(() => process.exit(0)); };
+  server.listen(port, host, () => console.log(`rostr listening on :${server.address().port}`));
+  // The same API on a second port where the Tailscale-User-Login header identifies callers; only
+  // `tailscale serve` on this host may reach it (compose publishes it on 127.0.0.1 only).
+  const tailscalePort = process.env.ROSTR_TAILSCALE_PORT;
+  const tailnet = tailscalePort ? createApp({ db, model, opts: { ...opts, tailscale: true } }) : null;
+  tailnet?.listen(Number(tailscalePort), host, () => console.log(`rostr listening for tailscale serve on :${tailnet.address().port}`));
+  const stop = () => {
+    hub.close();
+    tailnet?.closeAllConnections(); tailnet?.close();
+    server.closeAllConnections(); server.close(() => process.exit(0));
+  };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
 }

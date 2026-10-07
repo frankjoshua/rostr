@@ -77,10 +77,16 @@ test('responses conform to openapi.yaml', async (t) => {
   const boot = model.init({ owner: 'alice', spaces: [{ slug: 'personal', name: 'Personal' }, { slug: 'work', name: 'Work' }] });
   const server = createApp({ db, model });
   const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db) });
+  const tailnet = createApp({ db, model, opts: { tailscale: true } });            // the ROSTR_TAILSCALE_PORT listener
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await new Promise((r) => tailnet.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
+  const tailnetBase = `http://127.0.0.1:${tailnet.address().port}`;
   const sockets = [];
-  t.after(() => { sockets.forEach((ws) => ws.terminate()); hub.close(); server.closeAllConnections(); server.close(); });
+  t.after(() => {
+    sockets.forEach((ws) => ws.terminate()); hub.close();
+    for (const s of [server, tailnet]) { s.closeAllConnections(); s.close(); }
+  });
 
   const succeeded = new Set();
   const errors = new Set();
@@ -108,11 +114,11 @@ test('responses conform to openapi.yaml', async (t) => {
     }
   }
 
-  async function call(method, specPath, { params = {}, query = '', body, token = boot.token } = {}) {
+  async function call(method, specPath, { params = {}, query = '', body, token = boot.token, headers = {}, on = base } = {}) {
     const url = specPath.replace(/\{(\w+)\}/g, (_, k) => encodeURIComponent(params[k])) + query;
-    const res = await fetch(base + url, {
+    const res = await fetch(on + url, {
       method, body: body === undefined ? undefined : JSON.stringify(body),
-      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
     });
     const text = await res.text();
     const contentType = res.headers.get('content-type');
@@ -176,6 +182,35 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(201, 'POST', '/v1/principals', { body: { type: 'service', name: 'ci', scope: 'viewer' } });
   await expect(409, 'POST', '/v1/principals', { body: { type: 'person', name: 'bob2', tailscale_login: 'bob@example.net' } });
   await expect(400, 'POST', '/v1/principals', { body: { type: 'robot', name: 'r2' } });
+
+  // -- Tailscale logins: only the server owner links them; the header counts only on the Tailscale listener
+  const carol = await expect(201, 'POST', '/v1/principals', { body: { type: 'person', name: 'carol' } });
+  await expect(201, 'POST', '/v1/spaces', { body: { slug: 'garden', name: 'Garden' } });
+  await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'principal', subject: { principal: carol.principal.id }, role: 'owner',
+    object_type: 'space', object: { space: 'garden' } } });
+  const asCarol = { token: carol.token.token };
+  await expect(201, 'POST', '/v1/principals', { body: { type: 'person', name: 'dave' }, ...asCarol });          // a space owner adds people
+  await expect(403, 'POST', '/v1/principals', { body: { type: 'person', name: 'erin', tailscale_login: 'erin@example.net' }, ...asCarol });
+  const tsPath = '/v1/principals/{id}/tailscale';
+  const carolTs = { params: { id: carol.principal.id } };
+  await expect(403, 'PUT', tsPath, { ...carolTs, body: { login: 'carol@example.net' }, ...asCarol });            // not even for herself
+  await expect(404, 'PUT', tsPath, { params: { id: 'nope' }, body: { login: 'carol@example.net' } });
+  await expect(409, 'PUT', tsPath, { ...carolTs, body: { login: 'bob@example.net' } });
+  const ci = (await expect(201, 'POST', '/v1/principals', { body: { type: 'service', name: 'ci2' } })).principal;
+  await expect(422, 'PUT', tsPath, { params: { id: ci.id }, body: { login: 'ci@example.net' } });
+  assert.equal((await expect(200, 'PUT', tsPath, { ...carolTs, body: { login: 'carol@example.net' } })).tailscale.login, 'carol@example.net');
+  const asCarolTs = { token: null, headers: { 'tailscale-user-login': 'carol@example.net' } };
+  const carolMe = await expect(200, 'GET', '/v1/me', { ...asCarolTs, on: tailnetBase });
+  assert.deepEqual([carolMe.principal.id, carolMe.tailscale_login], [carol.principal.id, 'carol@example.net']);
+  await expect(401, 'GET', '/v1/me', asCarolTs);                                                           // the main port ignores it
+  assert.equal((await expect(200, 'GET', '/v1/me', { on: tailnetBase })).principal.id, boot.principal_id); // a token still wins there
+  const formPost = await fetch(`${tailnetBase}/v1/tokens`, { method: 'POST', body: '{}', headers: { 'content-type': 'text/plain', ...asCarolTs.headers } });
+  assert.equal(formPost.status, 400, 'a Tailscale caller posts JSON only');
+  await expect(201, 'POST', '/v1/tokens', { body: {}, ...asCarolTs, on: tailnetBase });
+  await expect(403, 'DELETE', tsPath, { ...carolTs, ...asCarol });
+  await expect(204, 'DELETE', tsPath, carolTs);
+  await expect(404, 'DELETE', tsPath, carolTs);
+  await expect(401, 'GET', '/v1/me', { ...asCarolTs, on: tailnetBase });
 
   // -- agents
   const agentBody = (o = {}) => ({ space: 'work', name: 'reviewer', kind: 'claude', node: office.id, profile: 'claude', cwd: '/home/alice/src/app', ...o });

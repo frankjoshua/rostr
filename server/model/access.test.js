@@ -89,21 +89,56 @@ test('tokens: only for yourself, your nodes, or service principals as a space ow
   assert.equal(codeOf(() => model.revokeToken(laura.caller(), own.id)), 'not_found');
 });
 
-test('principals: only space owners create them; tailscale login is linked once', () => {
-  const { model, alice, person } = setup();
+test('principals: only space owners create them; only the server owner gives one a tailscale login, once', () => {
+  const { model, alice, person, space } = setup();
   const { principal, token } = model.createPrincipal(alice(), { type: 'person', name: 'laura', tailscale_login: 'laura@example.com' });
   assert.equal(principal.type, 'person');
   assert.match(token.token, /^rostr_/);
   assert.equal(codeOf(() => model.createPrincipal(alice(), { type: 'person', name: 'x', tailscale_login: 'laura@example.com' })), 'conflict');
+  assert.equal(codeOf(() => model.createPrincipal(alice(), { type: 'service', name: 'x', tailscale_login: 'ci@example.com' })), 'invalid');
   assert.equal(codeOf(() => model.createPrincipal(alice(), { type: 'node', name: 'x' })), 'bad_request');
   const bob = person('bob');
   assert.equal(codeOf(() => model.createPrincipal(bob.caller(), { type: 'service', name: 'x' })), 'forbidden');
+  const carol = person('carol', [{ role: 'owner', object_type: 'space', object: { space: space.work } }]);
+  assert.equal(model.createPrincipal(carol.caller(), { type: 'person', name: 'dave' }).principal.name, 'dave');
+  assert.equal(codeOf(() => model.createPrincipal(carol.caller(), { type: 'person', name: 'erin', tailscale_login: 'erin@example.com' })), 'forbidden');
 });
 
-test('me: principal, live credentials, principal grants', () => {
+test('tailscale link: server owner only, persons only, one login each, 409 when linked elsewhere, unlink frees it', () => {
+  const { db, model, alice, person, space, boot } = setup();
+  const bob = person('bob');
+  const carol = person('carol', [{ role: 'owner', object_type: 'space', object: { space: space.work } }]);
+  const link = (caller, id, login) => model.linkTailscale(caller, id, { login });
+  assert.equal(codeOf(() => link(carol.caller(), bob.id, 'bob@example.com')), 'forbidden');        // a space owner, not the server owner
+  assert.equal(codeOf(() => link(carol.caller(), carol.id, 'carol@example.com')), 'forbidden');    // not even for herself
+  assert.equal(codeOf(() => link(bob.caller(), bob.id, 'bob@example.com')), 'forbidden');
+  assert.equal(codeOf(() => link(alice(), 'nope', 'bob@example.com')), 'not_found');
+  assert.equal(codeOf(() => link(alice(), bob.id, '')), 'bad_request');
+  const svc = model.createPrincipal(alice(), { type: 'service', name: 'ci' }).principal;
+  assert.equal(codeOf(() => link(alice(), svc.id, 'ci@example.com')), 'invalid');
+  const linked = link(alice(), bob.id, 'bob@example.com').tailscale;
+  assert.deepEqual([linked.principal_id, linked.login], [bob.id, 'bob@example.com']);
+  assert.deepEqual(link(alice(), bob.id, 'bob@example.com').tailscale, linked);                     // same login again: no change
+  assert.equal(model.me(bob.caller()).tailscale_login, 'bob@example.com');
+  assert.equal(model.me(alice()).tailscale_login, null);
+  assert.equal(codeOf(() => link(alice(), boot.principal_id, 'bob@example.com')), 'conflict');
+  assert.equal(link(alice(), bob.id, 'robert@example.com').tailscale.login, 'robert@example.com'); // replaces bob's login
+  assert.equal(link(alice(), boot.principal_id, 'bob@example.com').tailscale.principal_id, boot.principal_id);
+  assert.equal(codeOf(() => model.unlinkTailscale(carol.caller(), bob.id)), 'forbidden');
+  model.unlinkTailscale(alice(), bob.id);
+  assert.equal(model.me(bob.caller()).tailscale_login, null);
+  assert.equal(codeOf(() => model.unlinkTailscale(alice(), bob.id)), 'not_found');
+  assert.equal(link(alice(), bob.id, 'robert@example.com').tailscale.principal_id, bob.id);         // a freed login links again
+  const types = db.prepare("SELECT type, json_extract(data, '$.provider') provider FROM events WHERE type LIKE 'credential_%' ORDER BY seq").all()
+    .filter((e) => e.provider === 'tailscale').map((e) => e.type);
+  assert.deepEqual(types, ['credential_added', 'credential_revoked', 'credential_added', 'credential_added', 'credential_revoked', 'credential_added']);
+});
+
+test('me: principal, its Tailscale login, live credentials, principal grants', () => {
   const { model, alice } = setup();
   const out = model.me(alice());
   assert.equal(out.principal.name, 'alice');
+  assert.equal(out.tailscale_login, null);
   assert.deepEqual(out.credentials.map((c) => c.provider), ['token']);
   assert.equal(out.grants.length, 2);
 });

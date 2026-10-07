@@ -139,21 +139,38 @@ function accessModel(ctx) {
     });
   }
 
+  const tailscaleRow = (principalId) => db.prepare("SELECT * FROM credentials WHERE principal_id = ? AND provider = 'tailscale' AND revoked_at IS NULL").get(principalId) || null;
+  const linkView = (c) => ({ id: c.id, principal_id: c.principal_id, login: c.subject, created_at: c.created_at });
+
   function me(caller) {
     const principal = principalRow(callerId(caller));
     const credentials = db.prepare('SELECT id, provider, scope, created_at, last_used_at FROM credentials WHERE principal_id = ? AND revoked_at IS NULL ORDER BY id')
       .all(callerId(caller));
     // ponytail: claim grants are matched inside can(); /me lists the grants naming this principal.
     const grants = caller.subject.grants.filter((g) => g.subject_type === 'principal');
-    return { principal: { id: principal.id, type: principal.type, name: principal.name, created_at: principal.created_at }, credentials, grants };
+    return { principal: { id: principal.id, type: principal.type, name: principal.name, created_at: principal.created_at },
+      tailscale_login: tailscaleRow(principal.id)?.subject ?? null, credentials, grants };
+  }
+
+  // A linked login acts as its person, so only the server owner links one: a space owner could otherwise link
+  // their own login to a more powerful person.
+  function requireLoginLinker(caller) {
+    if (!isServerOwner(caller)) fail('forbidden', 'only the server owner links Tailscale logins');
+  }
+  function requireLogin(login, what) {
+    if (typeof login !== 'string' || !login.trim() || login.length > 320) fail('bad_request', `${what} must be 1..320 characters`);
+    return login.trim();
   }
 
   function createPrincipal(caller, body) {
     if (!isAnySpaceOwner(caller)) fail('forbidden', 'owner of a space required');
     if (!['person', 'service'].includes(body.type)) fail('bad_request', 'type must be person or service');
     const name = requireName(body.name);
-    const login = body.tailscale_login;
-    if (login != null && (typeof login !== 'string' || !login)) fail('bad_request', 'tailscale_login must be a string');
+    const login = body.tailscale_login == null ? null : requireLogin(body.tailscale_login, 'tailscale_login');
+    if (login) {
+      requireLoginLinker(caller);
+      if (body.type !== 'person') fail('invalid', 'only a person has a Tailscale login');
+    }
     const scope = body.scope ?? null;
     if (scope !== null && !ROLES.includes(scope)) fail('bad_request', 'scope must be viewer, member, operator or owner');
     return m.tx(() => {
@@ -164,6 +181,37 @@ function accessModel(ctx) {
       const { id, token } = insertToken(p.id, scope, callerId(caller));
       return { principal: { id: p.id, type: p.type, name: p.name, created_at: p.created_at }, token: { id, token, scope } };
     });
+  }
+
+  // One login per person; linking another replaces it. Idempotent for the login the person already has.
+  function linkTailscale(caller, principalId, body) {
+    requireLoginLinker(caller);
+    const login = requireLogin(body.login, 'login');
+    const p = principalRow(principalId);
+    if (!p) fail('not_found', 'unknown principal');
+    if (p.type !== 'person') fail('invalid', 'only a person has a Tailscale login');
+    return m.tx(() => {
+      const taken = findCredential(db, 'tailscale', login);
+      if (taken && taken.principal_id !== p.id) fail('conflict', 'tailscale login already linked to another principal');
+      if (!taken) {
+        if (tailscaleRow(p.id)) removeTailscale(caller, p.id);
+        insertCredential(p.id, 'tailscale', login, {}, callerId(caller));
+      }
+      return { tailscale: linkView(tailscaleRow(p.id)) };
+    });
+  }
+
+  // Deleted, not revoked: (provider, subject) is unique, and the login may be linked again later.
+  function unlinkTailscale(caller, principalId) {
+    requireLoginLinker(caller);
+    if (!principalRow(principalId)) fail('not_found', 'unknown principal');
+    if (!tailscaleRow(principalId)) fail('not_found', 'no Tailscale login linked');
+    m.tx(() => removeTailscale(caller, principalId));
+  }
+  function removeTailscale(caller, principalId) {
+    const cred = tailscaleRow(principalId);
+    db.prepare('DELETE FROM credentials WHERE id = ?').run(cred.id);
+    m.append({ type: 'credential_revoked', actor_id: callerId(caller), data: { credential_id: cred.id, principal_id: principalId, provider: 'tailscale' } });
   }
 
   const rank = (role) => ROLES.indexOf(role);
@@ -310,7 +358,7 @@ function accessModel(ctx) {
 
   return {
     canDo, agentTarget, spaceRow, principalRow, nodeRow, isNodeOwner, roleAllows,
-    insertPrincipal, insertToken, init, me, createPrincipal, createToken, revokeToken, credentialValid,
+    insertPrincipal, insertToken, init, me, createPrincipal, linkTailscale, unlinkTailscale, createToken, revokeToken, credentialValid,
     listSpaces, createSpace, issueGrant, listGrants, revokeGrant,
   };
 }

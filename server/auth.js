@@ -1,11 +1,9 @@
 'use strict';
 const { hashToken, findCredential, touchCredential, subjectFor, tailscaleClaims } = require('./model/access');
 
-const remoteAddress = (req) => String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-
-// Bearer token first; the Tailscale-User-Login header only when the request comes from
-// the configured `tailscale serve` proxy address.
-function resolvePrincipal(req, db, { trustedProxy = null, clock = Date.now } = {}) {
+// Bearer token first; the Tailscale-User-Login header only on the Tailscale listener (`tailscale`), which
+// only `tailscale serve` on the server's host can reach: it sets the header and drops client-sent copies.
+function resolvePrincipal(req, db, { tailscale = false, clock = Date.now } = {}) {
   const nowMs = clock();
   const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '');
   const login = req.headers['tailscale-user-login'];
@@ -13,7 +11,7 @@ function resolvePrincipal(req, db, { trustedProxy = null, clock = Date.now } = {
   let claims;
   if (bearer) {
     cred = findCredential(db, 'token', hashToken(bearer[1]));
-  } else if (trustedProxy && login && remoteAddress(req) === trustedProxy) {
+  } else if (tailscale && login) {
     cred = findCredential(db, 'tailscale', String(login));
     claims = tailscaleClaims(String(login), nowMs);
   }

@@ -67,6 +67,7 @@ rostr principal add --type service --name dashboard --scope viewer   # prints "<
 rostr grant add --principal <principal id> --role viewer --space work [--expires 2027-01-01T00:00:00Z]
 curl -s -H "authorization: Bearer $ROSTR_TOKEN" "$ROSTR_URL/v1/grants?object=space:work"   # who has access
 rostr grant rm <grant id>                                             # takes effect at once
+rostr principal tailscale <principal id> alice@example.net            # server owner only: that Tailscale login signs in as this person (none unlinks)
 ```
 
 Never print a token; hand it over through a file only its user can read. Give the lowest role that

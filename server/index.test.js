@@ -5,6 +5,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseSpaces } = require('./index');
+const { openDb } = require('./db');
+const { createModel } = require('./model');
+const { resolvePrincipal } = require('./auth');
 
 const INDEX = path.join(__dirname, 'index.js');
 const tmpDb = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-index-')), 'rostr.db');
@@ -29,16 +32,46 @@ test('init prints one JSON line; a second init exits 1 with already initialised'
   assert.equal(spawnSync(process.execPath, [INDEX, 'init'], { env, encoding: 'utf8' }).status, 2);
 });
 
-test('serve logs rostr listening on :<port> and answers /health', async () => {
-  const child = spawn(process.execPath, [INDEX], { env: { ...process.env, ROSTR_DB: tmpDb(), PORT: '0', HOST: '127.0.0.1' } });
-  try {
-    const port = await new Promise((resolve, reject) => {
-      let out = '';
-      child.stdout.on('data', (d) => { out += d; const m = /rostr listening on :(\d+)/.exec(out); if (m) resolve(Number(m[1])); });
-      child.on('exit', (code) => reject(new Error(`exited ${code}`)));
+// Starts `serve`; resolves the ports from its log lines (`main`, and `tailscale` when that listener is on).
+async function serve(env) {
+  const child = spawn(process.execPath, [INDEX], { env: { ...process.env, PORT: '0', HOST: '127.0.0.1', ...env } });
+  const ports = await new Promise((resolve, reject) => {
+    let out = '';
+    child.stdout.on('data', (d) => {
+      out += d;
+      const main = /rostr listening on :(\d+)/.exec(out);
+      const tailscale = /rostr listening for tailscale serve on :(\d+)/.exec(out);
+      if (main && (tailscale || !env.ROSTR_TAILSCALE_PORT)) resolve({ main: Number(main[1]), tailscale: tailscale && Number(tailscale[1]) });
     });
-    const res = await fetch(`http://127.0.0.1:${port}/health`);
+    child.on('exit', (code) => reject(new Error(`exited ${code}`)));
+  });
+  return { child, ports };
+}
+
+test('serve logs rostr listening on :<port> and answers /health', async () => {
+  const { child, ports } = await serve({ ROSTR_DB: tmpDb() });
+  try {
+    const res = await fetch(`http://127.0.0.1:${ports.main}/health`);
     assert.deepEqual(await res.json(), { status: 'ok', issues: [] });
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('ROSTR_TAILSCALE_PORT: a second listener where Tailscale-User-Login identifies; the main port ignores it', async () => {
+  const dbPath = tmpDb();
+  const db = openDb(dbPath);
+  const model = createModel(db);
+  const boot = model.init({ owner: 'alice', spaces: [{ slug: 'personal', name: 'Personal' }] });
+  model.linkTailscale(resolvePrincipal({ headers: { authorization: `Bearer ${boot.token}` } }, db), boot.principal_id, { login: 'alice@example.net' });
+  db.close();
+  const { child, ports } = await serve({ ROSTR_DB: dbPath, ROSTR_TAILSCALE_PORT: '0' });
+  try {
+    const me = (port) => fetch(`http://127.0.0.1:${port}/v1/me`, { headers: { 'tailscale-user-login': 'alice@example.net' } });
+    const viaTailscale = await me(ports.tailscale);
+    assert.equal(viaTailscale.status, 200);
+    assert.equal((await viaTailscale.json()).principal.id, boot.principal_id);
+    assert.equal((await me(ports.main)).status, 401);
   } finally {
     child.kill('SIGTERM');
   }

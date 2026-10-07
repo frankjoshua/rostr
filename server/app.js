@@ -32,6 +32,8 @@ function routes(model) {
     ['POST', '/v1/tokens', ({ caller, body }) => model.createToken(caller, body), 201],
     ['DELETE', '/v1/tokens/:id', ({ caller, params }) => model.revokeToken(caller, params.id), 204],
     ['POST', '/v1/principals', ({ caller, body }) => model.createPrincipal(caller, body), 201],
+    ['PUT', '/v1/principals/:id/tailscale', ({ caller, params, body }) => model.linkTailscale(caller, params.id, body)],
+    ['DELETE', '/v1/principals/:id/tailscale', ({ caller, params }) => model.unlinkTailscale(caller, params.id), 204],
     ['GET', '/v1/grants', ({ caller, query }) => model.listGrants(caller, query.object)],
     ['POST', '/v1/grants', ({ caller, body }) => model.issueGrant(caller, body), 201],
     ['DELETE', '/v1/grants/:id', ({ caller, params }) => model.revokeGrant(caller, params.id), 204],
@@ -78,8 +80,9 @@ function prometheus({ agents, nodes, channels, usage }) {
   ].join('\n')}\n`;
 }
 
+// `tailscale`: this server is the Tailscale listener (ROSTR_TAILSCALE_PORT), where Tailscale-User-Login identifies callers.
 function createApp({ db, model, opts = {} }) {
-  const { trustedProxy = null, corsOrigins = [], healthDetail = true, clock = Date.now } = opts;
+  const { tailscale = false, corsOrigins = [], healthDetail = true, clock = Date.now } = opts;
   const table = routes(model);
 
   const corsHeaders = (req) => (corsOrigins.includes(req.headers.origin) ? {
@@ -121,7 +124,7 @@ function createApp({ db, model, opts = {} }) {
   }
 
   // Static files read per request, so an edit shows without a restart; not_found when the image ships without them.
-  // The status page (web/index.html) is a static page that calls the API with the user's token.
+  // The status page (web/index.html) is a static page that calls the API as the Tailscale caller or with the user's token.
   function statusPage(res) {
     let html;
     try { html = fs.readFileSync(path.join(__dirname, '../web/index.html')); } catch { fail('not_found', 'no status page in this install'); }
@@ -152,9 +155,14 @@ function createApp({ db, model, opts = {} }) {
     if (req.method === 'GET' && url.pathname === '/') return statusPage(res);
     if (req.method === 'GET' && url.pathname === '/openapi.yaml') return openApi(req, res);
     if (!url.pathname.startsWith('/v1/')) fail('not_found', 'no such route');
-    const caller = resolvePrincipal(req, db, { trustedProxy, clock });
+    const caller = resolvePrincipal(req, db, { tailscale, clock });
     if (!caller) fail('unauthorized', 'missing or invalid credential');
     if (caller.principal.type === 'node') fail('forbidden', 'node tokens only open /v1/node');
+    // A Tailscale identity rides on every request the browser makes, so a page on another site must not post as the
+    // person: POST bodies must be JSON, which another origin cannot send without CORS approval (PUT/PATCH/DELETE likewise).
+    if (caller.credential.provider === 'tailscale' && req.method === 'POST' && !/^application\/json\s*(;|$)/i.test(req.headers['content-type'] || '')) {
+      fail('bad_request', 'send POST bodies as application/json');
+    }
     if (req.method === 'GET' && url.pathname === '/v1/stream') return stream(req, res, caller, query);
     for (const r of table) {
       const match = r.method === req.method && r.re.exec(url.pathname);

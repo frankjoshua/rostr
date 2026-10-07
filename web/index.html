@@ -6,7 +6,8 @@
 <title>rostr status</title>
 <link rel="icon" href="data:,">
 <!-- rostr's status page (served by the server at /). Plain HTML and JS, no build, read-only: it only calls
-     /v1/* and /health with a token pasted by the user, and follows /v1/stream for live updates. -->
+     /v1/* and /health, as the Tailscale login behind `tailscale serve` (nothing stored) or with a token pasted
+     by the user, and follows /v1/stream for live updates. -->
 <style>
 :root{
   --bg:#f3f5f2;--surface:#fbfcfa;--sunk:#eaeee8;--ink:#17201b;--muted:#5b6960;--line:#d9dfd8;
@@ -151,7 +152,8 @@ pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/
 'use strict';
 const $ = (id) => document.getElementById(id);
 const KEY = 'rostr.token';
-const state = { token: null, agents: [], nodes: [], selected: null, lastSeq: null, stream: null };
+// token null + tailscale true: the server knows the caller by its Tailscale login; requests carry no credential.
+const state = { token: null, tailscale: false, agents: [], nodes: [], selected: null, lastSeq: null, stream: null };
 
 // Build DOM without innerHTML: every value from the API is text.
 function h(tag, attrs, ...kids) {
@@ -172,8 +174,9 @@ const ago = (iso) => {
 const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
 class AuthError extends Error {}
+const authHeaders = () => (state.token ? { authorization: `Bearer ${state.token}` } : {});
 async function api(path) {
-  const r = await fetch(path, { headers: { authorization: `Bearer ${state.token}` } });
+  const r = await fetch(path, { headers: authHeaders() });
   if (r.status === 401 || r.status === 403) throw new AuthError(`HTTP ${r.status}`);
   if (!r.ok) throw Object.assign(new Error(`${path}: HTTP ${r.status}`), { status: r.status });
   return r.json();
@@ -187,6 +190,7 @@ function showSignin(message) {
 $('signin-form').addEventListener('submit', (e) => {
   e.preventDefault();
   state.token = $('token').value.trim();
+  state.tailscale = false;
   localStorage.setItem(KEY, state.token);
   start();
 });
@@ -235,8 +239,8 @@ async function follow() {
     const ctl = new AbortController(); state.stream = ctl;
     try {
       const since = state.lastSeq ?? '';
-      const r = await fetch(`/v1/stream${since !== '' ? `?since=${since}` : ''}`, { headers: { authorization: `Bearer ${state.token}` }, signal: ctl.signal });
-      if (r.status === 401 || r.status === 403) return showSignin('The server no longer accepts this token.');
+      const r = await fetch(`/v1/stream${since !== '' ? `?since=${since}` : ''}`, { headers: authHeaders(), signal: ctl.signal });
+      if (r.status === 401 || r.status === 403) return showSignin(state.tailscale ? 'The server no longer accepts your Tailscale login.' : 'The server no longer accepts this token.');
       if (!r.ok || !r.body) throw new Error(`stream HTTP ${r.status}`);
       setLive('live', 'ok');
       delay = 1000;
@@ -404,15 +408,15 @@ function addEvent(e, fresh) {
 }
 
 function fatal(e) {
-  if (e instanceof AuthError) return showSignin('This token was refused. Paste a current one.');
+  if (e instanceof AuthError) return showSignin(state.tailscale ? 'Your Tailscale login was refused. Paste a token instead.' : 'This token was refused. Paste a current one.');
   console.error(e);
 }
 
-async function start() {
+async function start(me) {
   try {
-    const me = await api('/v1/me');
-    $('me').textContent = `signed in as ${me.principal.name}`;
-    $('signin').hidden = true; $('app').hidden = false; $('signout').hidden = false;
+    me = me || await api('/v1/me');
+    $('me').textContent = `signed in as ${me.principal.name}${state.tailscale ? ` (Tailscale ${me.tailscale_login})` : ''}`;
+    $('signin').hidden = true; $('app').hidden = false; $('signout').hidden = state.tailscale;
     await refresh();
     refreshHealth();
     follow();
@@ -420,12 +424,24 @@ async function start() {
   } catch (e) { fatal(e); }
 }
 
+// Through `tailscale serve`, the server knows who this is without a token: no prompt, nothing stored.
+async function tailscaleMe() {
+  try {
+    const r = await fetch('/v1/me');
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+
 $('origin').textContent = location.host;
 $('filter').addEventListener('input', renderAgents);
 const fromHash = new URLSearchParams(location.hash.slice(1)).get('token');
 if (fromHash) { localStorage.setItem(KEY, fromHash); history.replaceState(null, '', location.pathname); }
-state.token = localStorage.getItem(KEY);
-if (state.token) start(); else showSignin();
+(async () => {
+  const me = fromHash ? null : await tailscaleMe();
+  if (me) { state.tailscale = true; return start(me); }
+  state.token = localStorage.getItem(KEY);
+  if (state.token) start(); else showSignin();
+})();
 </script>
 </body>
 </html>

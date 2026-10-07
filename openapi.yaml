@@ -12,6 +12,7 @@ servers:
   - url: https://rostr.example.net
 security:
   - bearerAuth: []
+  - tailscaleLogin: []
 tags:
   - name: access
   - name: agents
@@ -407,6 +408,7 @@ paths:
       tags: [access]
       operationId: createPrincipal
       summary: Add a person or service (owner of any space) with a first token
+      description: Only the server owner may send `tailscale_login` (403 otherwise; 422 unless `type` is person).
       requestBody:
         required: true
         content:
@@ -422,6 +424,46 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /v1/principals/{id}/tailscale:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: Principal id (a person). }
+    put:
+      tags: [access]
+      operationId: linkTailscale
+      summary: Link a Tailscale login to a person (server owner only)
+      description: |
+        One login per person: linking another replaces the old one; the login the person already has is a no-op.
+        The login then identifies the person on the Tailscale listener (`ROSTR_TAILSCALE_PORT`). Only the
+        server owner may link, for anyone including themselves. Events `credential_added` (and
+        `credential_revoked` for a replaced login).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TailscaleLinkRequest' }
+      responses:
+        '200':
+          description: The link.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TailscaleLinkEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      tags: [access]
+      operationId: unlinkTailscale
+      summary: Unlink a person's Tailscale login (server owner only)
+      description: The login is free to link again. Event `credential_revoked`.
+      responses:
+        '204': { description: Unlinked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/grants:
     get:
       tags: [access]
@@ -597,7 +639,7 @@ paths:
     get:
       tags: [ops]
       operationId: getStatusPage
-      summary: The read-only status page (calls this API with a pasted token)
+      summary: The read-only status page (calls this API as the Tailscale caller, or with a pasted token)
       security: []
       responses:
         '200':
@@ -627,9 +669,17 @@ components:
       bearerFormat: rostr_<52 base32 characters>
       description: |
         `Authorization: Bearer rostr_…`. Tokens belong to a principal and may carry a scope (a role cap).
-        Node tokens open only `/v1/node`; on REST they get 403. Behind `tailscale serve`, a request from
-        the trusted proxy address (`ROSTR_TRUSTED_PROXY`) without a bearer token authenticates by its
-        `Tailscale-User-Login` header, as the principal linked to that login.
+        Node tokens open only `/v1/node`; on REST they get 403. A bearer token wins over `tailscaleLogin`.
+    tailscaleLogin:
+      type: apiKey
+      in: header
+      name: Tailscale-User-Login
+      description: |
+        Only on the Tailscale listener (`ROSTR_TAILSCALE_PORT`, which only `tailscale serve` on the server's
+        host reaches; it sets this header and removes client-sent copies): a request without a bearer token
+        is the person linked to this login (`PUT /v1/principals/{id}/tailscale`). The main port ignores the
+        header. Such a caller's POSTs must be `content-type: application/json` (400 otherwise), so a page on
+        another site cannot post as them.
   parameters:
     AgentRef:
       name: ref
@@ -664,7 +714,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Invalid:
-      description: '`invalid`: well-formed but not acceptable (unknown kind, join rules, pane without absolute cwd).'
+      description: '`invalid`: well-formed but not acceptable (unknown kind, join rules, pane without absolute cwd, a Tailscale login for a non-person).'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -728,9 +778,10 @@ components:
     Me:
       type: object
       additionalProperties: false
-      required: [principal, credentials, grants]
+      required: [principal, tailscale_login, credentials, grants]
       properties:
         principal: { $ref: '#/components/schemas/Principal' }
+        tailscale_login: { type: [string, 'null'], description: The Tailscale login linked to this principal. }
         credentials: { type: array, items: { $ref: '#/components/schemas/Credential' } }
         grants:
           description: Live grants naming this principal (claim grants are matched at check time and not listed).
@@ -826,6 +877,21 @@ components:
         token: { type: string, pattern: '^rostr_[a-z2-7]{52}$' }
         principal_id: { type: string }
         scope: { $ref: '#/components/schemas/Scope' }
+    TailscaleLink:
+      type: object
+      additionalProperties: false
+      required: [id, principal_id, login, created_at]
+      properties:
+        id: { type: string, description: Credential id. }
+        principal_id: { type: string }
+        login: { type: string, description: 'The Tailscale login name, e.g. alice@example.net.' }
+        created_at: { type: string }
+    TailscaleLinkEnvelope:
+      type: object
+      additionalProperties: false
+      required: [tailscale]
+      properties:
+        tailscale: { $ref: '#/components/schemas/TailscaleLink' }
     PrincipalCreated:
       type: object
       additionalProperties: false
@@ -1301,8 +1367,13 @@ components:
       properties:
         type: { type: string, enum: [person, service] }
         name: { type: string, minLength: 1, maxLength: 64 }
-        tailscale_login: { type: [string, 'null'], minLength: 1, description: Links a Tailscale identity (409 if already linked). }
+        tailscale_login: { type: [string, 'null'], minLength: 1, maxLength: 320, description: 'Links a Tailscale login (person only; server owner only; 409 if already linked).' }
         scope: { $ref: '#/components/schemas/Scope' }
+    TailscaleLinkRequest:
+      type: object
+      required: [login]
+      properties:
+        login: { type: string, minLength: 1, maxLength: 320, description: 'The person''s Tailscale login name, as `tailscale serve` sends it in Tailscale-User-Login.' }
     TokenCreate:
       type: object
       properties:

@@ -19,6 +19,7 @@ const USAGE = `usage:
   rostr channel add <ref> --type t --config '<json object>' [--ord n] [--json]
   rostr channel rm <ref> <channel-id>
   rostr principal add --type service|person --name n [--scope role] [--json]
+  rostr principal tailscale <principal-id> <login|none> [--json]
   rostr token create [--principal id] [--scope role] [--json]
   rostr grant add (--principal id | --claim provider:claim=value) --role r
                   (--space s | --agent ref | --tag space:tag | --node id) [--expires iso] [--json]
@@ -274,6 +275,18 @@ const COMMANDS = {
     if (values.scope !== undefined) body.scope = values.scope;
     const r = await api('POST', '/v1/principals', body);
     return values.json ? r : `${r.principal.id} ${r.token.token}`;
+  },
+
+  // Links a person's Tailscale login (server owner only); none unlinks it.
+  async 'principal tailscale'(args) {
+    const { values, positionals: [id, login] } = parse(args, {}, 2);
+    const path = `/v1/principals/${enc(id)}/tailscale`;
+    if (login === 'none') {
+      await api('DELETE', path);
+      return `unlinked the Tailscale login of ${id}`;
+    }
+    const r = await api('PUT', path, { login });
+    return values.json ? r : `linked ${r.tailscale.login} to ${r.tailscale.principal_id}`;
   },
 
   async 'token create'(args) {
