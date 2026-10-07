@@ -200,7 +200,7 @@ or a node. A principal can do nothing until a **grant** gives it a **role** on a
 | `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, channel types and states (not their settings); read events and usage |
 | `member` | `contact` | read an agent's channels and the commands to reach it |
 | `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels |
-| `owner` | `admin` | issue and revoke grants on the object; make principals and service tokens |
+| `owner` | `admin` | issue and revoke grants on the object; owners of a **space** also create people, services and service tokens |
 
 The object is a **space** (every agent in it), one **agent**, a **tag** in a space (every agent in that
 space carrying the tag) or a **node** (every agent placed on that computer). Roles add up across
@@ -216,7 +216,7 @@ rostr grant add --principal <principal id> --role viewer --space work [--expires
 
 Hand the token to the service out of band (an env file it alone can read). Use the same pattern for a
 script that must reach agents (`--role member`) or change them (`--role operator`). Narrower objects
-work the same way: `--agent <agent id>`, `--tag work:review`, `--node <node id>`.
+work the same way: `--agent reviewer` (a name or id), `--tag work:review`, `--node <node id>`.
 
 **A person**: `rostr principal add --type person --name bob` and grant as above; with `tailscale serve`
 in front, pass `tailscale_login` (API) so bob's Tailscale login identifies him without a token. To admit
@@ -252,14 +252,15 @@ token can only create tokens of its scope or lower.
   (`--tag work:review`) covers every agent carrying that tag, so anyone with `operator` who adds the tag
   widens that grant. Use tag grants only for tags you reserve for access.
 
-**What a node can do.** A node's token is a principal of type node. It receives its own desired state
-and reports what it sees: instances, observed channels, sessions, usage numbers. It may change what should
-be only for its own agents and only from a deliberate action it saw in herdr: Buzz channels attached or
-detached by hand, worktree workers registered (only into a space where an operator already placed an
-agent on that node, with one of its own profiles), and agents retired when herdr reports their worktree
-removed. Placing an agent on a computer needs `operator` on the space and ownership of (or `operator`
-on) the node, and the computer's own `accepted_spaces` is final: the server cannot make a computer run
-agents for a space it did not accept.
+**What a node can do.** A node's token is a principal of type node, so treat it like an operator's token
+for that computer. It receives its own desired state and reports what it sees: instances, observed
+channels, sessions, usage numbers. It may change what should be only for agents on its own computer and
+only from a deliberate action it saw in herdr: add or remove a Buzz channel attached or detached by hand;
+register a worktree worker (only into a space where an operator already placed an agent on that node, with
+one of its own profiles); set an agent's reports-to when it has none (never overwrite or clear one); and
+retire its agents when herdr reports their worktree removed. Placing an agent on a computer needs
+`operator` on the space and ownership of (or `operator` on) the node, and the computer's own
+`accepted_spaces` is final: the server cannot make a computer run agents for a space it did not accept.
 
 **What rostr never holds.** No prompts, transcripts or messages: usage is numbers only. Launch profiles
 (commands, accounts, environment) and channel secrets stay in each computer's `node.toml` and channel
