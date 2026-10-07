@@ -124,6 +124,23 @@ test('buildReport: instances, observed herdr-pane channels via the plug-in, conf
   assert.notEqual(f.results, pending.results); // a copy: later passes append to pending
 });
 
+test('buildReport links: every reported pane gets each [links] template filled with its values, URL-encoded; none without [links]', () => {
+  const herdr = { session: 'work 2', socketPath: '/s' };
+  const observed = [
+    pane(),                                                                              // bound
+    pane({ pane_id: 'w2:p1', workspace_id: 'w2', kind: 'codex', agent_name: null }),      // untracked agent
+    pane({ pane_id: 'w3:p1', workspace_id: 'w3', kind: null, agent_name: null, agent_status: null }), // bound, exited
+  ];
+  const args = { observed, bindings: { [A]: { pane_id: 'w1:p1' }, [B]: { pane_id: 'w3:p1' } }, conflicts: [], pending: { sessions: {}, results: [] }, herdr, node: {} };
+  const links = { web: 'https://workstation.example.net:7317/?pane={pane_id}', all: 'http://x/{session}/{workspace_id}/{herdr_name}' };
+  assert.deepEqual(buildReport({ ...args, links }).instances.map((i) => i.links), [
+    { web: 'https://workstation.example.net:7317/?pane=w1%3Ap1', all: 'http://x/work%202/w1/cio' },
+    { web: 'https://workstation.example.net:7317/?pane=w2%3Ap1', all: 'http://x/work%202/w2/' },
+    { web: 'https://workstation.example.net:7317/?pane=w3%3Ap1', all: 'http://x/work%202/w3/' },
+  ]);
+  assert.ok(buildReport(args).instances.every((i) => !('links' in i)));
+});
+
 test('markSent drops what the frame carried, keeps what arrived since', () => {
   const pending = { seq: 2, sessions: { [A]: 'S1', [B]: 'S2' }, results: [{ seq: 1 }, { seq: 2 }] };
   const frame = { sessions: [{ agent_id: A, session_id: 'S1' }, { agent_id: B, session_id: 'S2' }], results: [{ seq: 1 }, { seq: 2 }], usage: [] };

@@ -34,7 +34,7 @@ function agentStatus(row, state, instance) {
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
 const DEFAULTS = { workspace_label: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
-  'created_at', 'retired_at', 'status', 'node_state', 'channels']);
+  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
 
 function agentsModel(ctx) {
@@ -82,10 +82,11 @@ function agentsModel(ctx) {
     const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
       ? channelEntries(row)
       : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
+    const instance = boundInstance(row);
     return {
       ...desiredRow(row), reports_to: reportsToView(caller, row.reports_to), node_id: row.node_id, node_name: node.name,
       notes: row.notes, principal_id: row.principal_id, created_at: row.created_at, retired_at: row.retired_at,
-      status: agentStatus(row, state, boundInstance(row)), node_state: state, channels,
+      status: agentStatus(row, state, instance), node_state: state, channels, links: parse(instance?.links) ?? {},
     };
   }
 

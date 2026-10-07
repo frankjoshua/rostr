@@ -203,11 +203,12 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal((await node.next('desired')).agents.length, 3);
   const address = (pane) => ({ herdr_session: 'default', socket_path: '/run/herdr.sock', workspace_id: 'w1', pane_id: pane, terminal_id: `t-${pane}` });
   const paneConfig = { herdr_session: 'default', socket_path: '/run/herdr.sock', pane_id: 'w1:p1', herdr_name: 'reviewer' };
+  const web = 'https://workstation.example.net:7317/?pane=w1%3Ap1';
   const report = (o = {}) => ({
     type: 'report',
     instances: [
       { pane_id: 'w1:p1', address: address('w1:p1'), workspace_label: 'app', cwd: '/home/alice/src/app', kind: 'claude', herdr_name: 'reviewer',
-        status: 'working', session_id: 'S1', agent_id: reviewer.id },
+        status: 'working', session_id: 'S1', agent_id: reviewer.id, links: { web } },
       { pane_id: 'w1:p2', address: address('w1:p2'), workspace_label: null, cwd: '/home/alice/src/other', kind: 'omp', herdr_name: 'other',
         status: 'idle', session_id: 'S2', agent_id: null },
     ],
@@ -231,6 +232,8 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(200, 'GET', '/v1/agents', { query: `?space=work&tag=review&name=reviewer&node=${office.id}` });
   const detail = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: 'reviewer' } })).agent;
   assert.equal(detail.channels[0].node.name, 'workstation');
+  assert.deepEqual([detail.links, listed.agents[0].links], [{ web }, { web }]);
+  assert.deepEqual((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: twin.id } })).agent.links, {}); // no bound pane
   const nodes = (await expect(200, 'GET', '/v1/nodes')).nodes;
   assert.deepEqual(nodes.map((n) => n.name), ['laptop', 'workstation']);
   const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;
@@ -284,6 +287,7 @@ test('responses conform to openapi.yaml', async (t) => {
   const asViewer = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id }, token: bob.token.token })).agent;
   assert.ok(asViewer.channels.every((c) => !('config' in c)), 'a viewer sees channel summaries');
   assert.deepEqual(asViewer.reports_to, { hidden: true });
+  assert.deepEqual(asViewer.links, { web }, 'links are shown to viewers');
   await expect(403, 'GET', '/v1/agents/{ref}/contact', { params: { ref: reviewer.id }, token: bob.token.token });
   await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { notes: 'mine now' }, token: bob.token.token });
   const claimGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'claim', subject: { provider: 'tailscale', claim: 'domain', value: 'example.net' },

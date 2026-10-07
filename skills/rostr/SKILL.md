@@ -33,7 +33,8 @@ rostr contact reviewer --type herdr-pane --json
 
 `contact` answers 404 (unknown), 403 (no contact rights) or 409 (it has no usable channel right now, with its
 status). For a herdr pane it returns runnable commands (`herdr agent prompt <name> …`), prefixed with `ssh`
-when the agent is on another computer. Use those; don't guess pane ids or names.
+when the agent is on another computer. Use those; don't guess pane ids or names. An agent's `links` (from its
+computer's `[links]` in `node.toml`, e.g. `web` → a web terminal on its pane) are URLs to open it elsewhere; viewers see them too.
 
 Statuses: `idle`, `working`, `blocked`, `done`, `exited`, `unknown` (herdr can't tell), `missing` (should run,
 no pane), `disabled`, `retired`, `node_offline`.

@@ -53,7 +53,7 @@ flowchart LR
   `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or Tailscale identity
   behind `tailscale serve`. See [Access and grants](#access-and-grants) and
   [Security model](#security-model); terms are in the [Glossary](#glossary).
-- **Status page.** `GET /` serves a read-only page: every agent with its status and channels, the
+- **Status page.** `GET /` serves a read-only page: every agent with its status, channels and links, the
   computers, copyable herdr commands and the live event stream. Paste a token to use it.
 
 ## Set up
@@ -192,12 +192,18 @@ space, retired}`, `{type: "person", principal_id, name}`, or `{hidden: true}` fo
 see. A node registering a worktree's agent links it to the agent the worktree's label names, or the one in its
 repo's main checkout, and links its agents in a worktree that have none.
 
+**Links.** Agent views carry `links`: name → URL, the `[links]` templates of the agent's node filled for its bound
+pane (e.g. `web` → a web terminal on that pane; see [Configuration](#configuration)), `{}` when it has no bound pane.
+They change with the pane: a client that refetches agents on `address_changed`, `status_changed` and `links_changed`
+(links that change while the agent keeps a pane, e.g. after the node restarted with other templates) stays current.
+
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`,
 `agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
 `session_recorded`), channels (`channel_*`, `address_changed`), what nodes saw (`status_changed`,
 `conflict`, `untracked_seen`, `launched`, `resumed`, `launch_failed`, `launch_refused`, `renamed`,
-`relabeled`, `exited`), nodes (`node_*`) and access (`principal_created`, `credential_*`, `grant_*`). What a
-node did by itself carries `by: "node"` and a `reason`: `adopted` with `seen` (an agent it saw running) or
+`relabeled`, `exited`, `links_changed` with `{old, new, pane_id}`), nodes (`node_*`) and access
+(`principal_created`, `credential_*`, `grant_*`). What a node did by itself carries `by: "node"` and a `reason`:
+`adopted` with `seen` (an agent it saw running) or
 `worktree` (a worktree's agent, with its manager); `agent_retired` with `pane_closed` (its pane closed by hand,
 with `pane_id`) or `worktree_removed` (with `checkout_path`).
 
@@ -208,7 +214,7 @@ or a node. A principal can do nothing until a **grant** gives it a **role** on a
 
 | role | adds | lets you |
 |---|---|---|
-| `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, channel types and states (not their settings); read events and usage |
+| `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, links, channel types and states (not their settings); read events and usage |
 | `member` | `contact` | read an agent's channels and the commands to reach it |
 | `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels |
 | `owner` | `admin` | issue and revoke grants on the object; owners of a **space** also create people, services and service tokens |
@@ -262,6 +268,8 @@ token can only create tokens of its scope or lower.
 - **Reports-to and tags describe; they never grant** — with one exception you control: a tag grant
   (`--tag work:review`) covers every agent carrying that tag, so anyone with `operator` who adds the tag
   widens that grant. Use tag grants only for tags you reserve for access.
+- **Links grant nothing**: an agent's `links` are shown to everyone who may see it, viewers included; whatever a
+  link opens (a web terminal on the pane) must decide access itself.
 
 **What a node can do.** A node's token is a principal of type node, so treat it like an operator's token
 for that computer. It receives its own desired state and reports what it sees: instances, observed
@@ -344,6 +352,9 @@ space = "personal"                   # space for an agent with no manager (one o
 profiles = { omp = "omp", claude = "claude" }  # profile a registered agent is relaunched with, per kind
 label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'   # optional: a worktree label whose group 1 names the agent it reports to
 repo = true                          # optional: a worktree of a registered agent's repo reports to that agent
+
+[links]                              # optional: links shown on each agent, filled for its pane
+web = "https://workstation.example.net:7317/?pane={pane_id}"
 ```
 
 Token usage: every 30 s pass the node reads the new lines of each bound agent's own session files
@@ -353,6 +364,12 @@ numbers: tokens and cost per session, role, model and hour. omp records its own 
 Codex are priced from `[usage.prices]`, and a model without a price has an unknown cost. Read
 positions live in `usage.json` in the node's state directory; deleting it rereads the files to the
 same totals.
+
+Links: `[links]` holds up to 8 `name = "template"` entries (names match `^[a-z][a-z0-9_-]{0,31}$`, templates start
+`https://` or `http://`). For every pane with an agent the node fills `{pane_id}`, `{herdr_name}` (empty when the
+agent exited), `{session}` (the herdr session) and `{workspace_id}`, each URL-encoded, and reports the links with the
+pane; the agent's view shows those of its bound pane. Each `node.<session>.toml` has its own `[links]`. The node reads
+it at start, so restart the loop after editing it.
 
 Registering: with `[register]`, every coding agent the node sees running in herdr (`omp`, `claude`, … started
 by hand in any pane) that no agent of this node is bound to is registered as an agent on this computer and

@@ -5,6 +5,7 @@
 const { assignHerdrNames } = require('../shared/names');
 const { CHANNEL_TYPES, getChannelType } = require('./channels');
 const { keyOf } = require('./usage');
+const { fillLink } = require('../shared/links');
 
 const REFUSAL_REPEAT_MS = 30 * 60_000;             // keeps /health's "launch_refused in the last hour" true while it lasts
 const MAX_PENDING_RESULTS = 500;                   // bound the unsent buffer while the server is unreachable
@@ -83,17 +84,23 @@ function dueRefusals(refused, seen, now) {
 // states and channelChanges: channels added or removed by hand in herdr, both from attachStep(); agentChanges:
 // register, link and retire items from node/register.js, recomputed every pass, so each repeats until desired
 // shows its result.
-// Instances: every pane with an agent, plus bound panes whose agent exited (kind null, status `exited`).
+// Instances: every pane with an agent, plus bound panes whose agent exited (kind null, status `exited`); each with
+// `links` filled from links (cfg.links: name → template) when the node has [links].
 // Channels: one observed herdr-pane per bound pane that has a herdr name (an exited agent has none), built by
 // the herdr-pane plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
-function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, channelItems = [], channelChanges = [], agentChanges = [] }) {
+function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, links = null, channelItems = [], channelChanges = [], agentChanges = [] }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, id]));
+  const linksFor = (p) => {
+    const values = { pane_id: p.pane_id, herdr_name: p.agent_name, session: herdr.session, workspace_id: p.workspace_id };
+    return Object.fromEntries(Object.entries(links).map(([name, template]) => [name, fillLink(template, values)]));
+  };
   const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map((p) => ({
     ...p,
     address: { herdr_session: herdr.session, socket_path: herdr.socketPath, workspace_id: p.workspace_id, pane_id: p.pane_id, terminal_id: p.terminal_id },
     herdr_name: p.agent_name,
     status: p.kind ? p.agent_status || 'unknown' : 'exited',
     agent_id: agentOn.get(p.pane_id) ?? null,
+    ...(links && { links: linksFor(p) }),
   }));
   const pane = getChannelType('herdr-pane');
   const observedChannels = instances.filter((i) => i.agent_id && i.herdr_name).map((i) => {

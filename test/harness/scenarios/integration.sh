@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Node integration (spec §13): launch, rename, relabel, relaunch, Buzz attach/re-attach/detach, refusal,
-# push-to-launch time, a pane closed by hand retires its agent, one loop per computer, loop exit when herdr stops.
+# push-to-launch time, a pane closed by hand retires its agent, one loop per computer, loop exit when herdr stops,
+# an agent's [links] follow its pane.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
@@ -9,6 +10,8 @@ setup personal
 identity it
 A=$(agent "IT Alpha" claude cl "$TMP/a")
 B=$(agent it-beta omp omp "$TMP/b" personal '"workspace_label":"IT beta label"')
+printf '\n[links]\nweb = "https://workstation.example.net:7317/?pane={pane_id}"\n' >>"$HOME/.config/rostr/node.toml"
+web_for() { echo "https://workstation.example.net:7317/?pane=$(jq -rn --arg p "$1" '$p|@uri')"; } # <pane>: the filled template
 herdr_start
 wait_for "herdr's startup hook started rostr-node" 15 loop_running
 LOOP=$(loop_pid)
@@ -23,12 +26,13 @@ say "2. labels: default = herdr name; an explicit label is used"
 herdr workspace list | jq -e 'any(.result.workspaces[]; .label=="it-alpha")' >/dev/null || fail "no workspace labelled it-alpha"
 herdr workspace list | jq -e 'any(.result.workspaces[]; .label=="IT beta label")' >/dev/null || fail "no workspace labelled 'IT beta label'"
 
-say "3. the server has each agent's observed address and session"
+say "3. the server has each agent's observed address, session and links"
 P=$(pane_of it-alpha)
 wait_eq "contact for it-alpha" 40 "$P" contact_pane "$A"
 wait_eq "contact for it-beta" 40 "$(pane_of it-beta)" contact_pane "$B"
 wait_for "it-alpha's session recorded" 40 session_recorded "$A"
 wait_for "it-beta's session recorded" 40 session_recorded "$B"
+wait_eq "it-alpha's web link opens its pane" 40 "$(web_for "$P")" agent_field "$A" links.web
 
 say "4. buzz channel: the node starts the bridge on the agent's pane with the pinned identity"
 CH=$(api POST "/v1/agents/$A/channels" '{"type":"buzz","config":{"identity":"it"}}' | jq -r .channel.id)
@@ -61,6 +65,7 @@ wait_for "it-alpha back" 30 herdr agent get it-alpha
 P2=$(pane_of it-alpha)
 [ "$P2" != "$P" ] || fail "it-alpha still reported in closed pane $P"
 wait_eq "contact moved to the new pane" 40 "$P2" contact_pane "$A"
+wait_eq "it-alpha's web link moved to the new pane" 40 "$(web_for "$P2")" agent_field "$A" links.web
 [ "$(launch_line "$P2")" = "claude --chrome --dangerously-skip-permissions --effort high --resume $S" ] \
   || fail "relaunch did not resume $S through cl: $(launch_line "$P2")"
 wait_for "resumed event" 20 has_event "$A" resumed

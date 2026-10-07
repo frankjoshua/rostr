@@ -126,6 +126,20 @@ test('[usage.prices."<model>"]: USD per million tokens; cache prices default to 
   assert.throws(() => loadConfig(write(`${head}[usage]\nprice = 1\n`)), /usage: unknown key "price"/);
 });
 
+test('[links]: absent is null; name = http(s) template with known placeholders; each problem names its key', () => {
+  const head = 'server = "http://x"\nnode_id = "n"\naccepted_spaces = []\n';
+  assert.equal(loadConfig(write(head)).links, null);
+  const c = loadConfig(write(`${head}[links]\nweb = "https://workstation.example.net:7317/?pane={pane_id}"\nlog_view = "http://x/{session}/{workspace_id}/{herdr_name}"\n`));
+  assert.deepEqual(c.links, { web: 'https://workstation.example.net:7317/?pane={pane_id}', log_view: 'http://x/{session}/{workspace_id}/{herdr_name}' });
+  const bad = (body, re) => assert.throws(() => loadConfig(write(`${head}[links]\n${body}\n`)), re);
+  bad('Web = "https://x"', /links: name "Web" must match/);
+  bad('web = "javascript:alert(1)"', /links\.web must be a string starting https:\/\/ or http:\/\//);
+  bad('web = 1', /links\.web must be a string/);
+  bad('web = "https://x/?pane={pane}"', /links\.web: unknown placeholder \{pane\}/);
+  bad(Array.from({ length: 9 }, (_, i) => `l${i} = "https://x"`).join('\n'), /links: at most 8 links/);
+  assert.throws(() => loadConfig(write(`${head}links = "https://x"\n`)), /links must be a table/);
+});
+
 test("configPath: node.toml for the default session, node.<session>.toml otherwise (the session from herdr's socket); ROSTR_NODE_CONFIG wins", () => {
   assert.equal(configPath(), path.join(home, '.config/rostr/node.toml'));
   assert.equal(configPath('default'), path.join(home, '.config/rostr/node.toml'));

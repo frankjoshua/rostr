@@ -907,7 +907,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
         - type: object
-          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels]
+          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links]
           properties:
             reports_to: { $ref: '#/components/schemas/ReportsTo' }
             node_id: { type: string }
@@ -918,6 +918,19 @@ components:
             retired_at: { type: [string, 'null'] }
             status: { $ref: '#/components/schemas/AgentStatus' }
             node_state: { $ref: '#/components/schemas/NodeState' }
+            links:
+              $ref: '#/components/schemas/Links'
+              description: |
+                The links of the agent's bound pane, filled by its node from the `[links]` templates in its `node.toml`
+                (e.g. `web` → a web terminal on the pane); `{}` when it has no bound pane or its node has no
+                `[links]`. They change with the pane (`links_changed`). Shown to everyone who may see the agent: a
+                link grants nothing; whatever it opens decides access.
+    Links:
+      description: Named http(s) URLs. Names match `^[a-z][a-z0-9_-]{0,31}$`; at most 8; each URL at most 2048 characters.
+      type: object
+      maxProperties: 8
+      propertyNames: { pattern: '^[a-z][a-z0-9_-]{0,31}$' }
+      additionalProperties: { type: string, pattern: '^https?://', maxLength: 2048 }
     Agent:
       description: An agent in a list; channels are summaries.
       type: object
@@ -1158,7 +1171,7 @@ components:
           enum: [principal_created, credential_added, credential_revoked, grant_issued, grant_revoked,
             agent_created, adopted, agent_changed, agent_retired, session_recorded, reports_to_changed,
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
-            channel_gone, address_changed, status_changed, conflict, untracked_seen,
+            channel_gone, address_changed, links_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
             node_enrolled, node_connected, node_disconnected, node_stale, node_offline]
         data: { type: object, description: Type-specific. }
@@ -1344,6 +1357,9 @@ components:
               status: { $ref: '#/components/schemas/InstanceStatus' }
               session_id: { type: [string, 'null'] }
               agent_id: { type: [string, 'null'], description: The agent bound to this pane. }
+              links:
+                $ref: '#/components/schemas/Links'
+                description: The node's `[links]` templates filled for this pane; left out without `[links]`. An entry that breaks the rules is dropped (more than 8 drops all); the report still applies.
         conflicts: { type: array, items: { $ref: '#/components/schemas/Conflict' } }
         channels:
           type: array

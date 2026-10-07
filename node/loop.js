@@ -189,7 +189,7 @@ function main() {
         // detached. State only; sessions and results go in the pass's final report.
         const matched = Object.fromEntries(Object.entries(plan.matches).map(([id, pane_id]) => [id, { pane_id }]));
         const step = attachStep(snapshot.observed, matched, refused);
-        link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, revision, ...step }));
+        link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, revision, links: cfg.links, ...step }));
       }
       const applied = await applyActions(plan.actions, {
         cli: herdr.cli, observed: snapshot.observed, workspaces: snapshot.workspaces,
@@ -229,7 +229,7 @@ function main() {
       }
       seen = watching;
       const step = attachStep(after, bindings, refused);
-      const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, ...step, agentChanges: work.changes });
+      const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, links: cfg.links, ...step, agentChanges: work.changes });
       link.send(frame, () => { markSent(pending, frame); writeJson('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
     } catch (e) {

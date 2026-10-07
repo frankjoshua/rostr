@@ -4,9 +4,10 @@ const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
 const { isKind } = require('../shared/kinds');
+const { LINK_NAME_RE, MAX_LINKS, PLACEHOLDERS, startsHttp, placeholdersIn } = require('../shared/links');
 const { nodeSession } = require('./herdr');
 
-const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage', 'register']);
+const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage', 'register', 'links']);
 const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
@@ -111,6 +112,24 @@ function loadConfig(file, session = nodeSession()) {
       register = { space: r.space, profiles: rp, label, repo: r.repo === true };
     }
   }
+  // [links]: name = URL template, filled per pane with an agent and reported with it (node/pass.js buildReport).
+  let links = null;
+  if (raw.links !== undefined) {
+    if (!isTable(raw.links)) bad('links must be a table [links] of name = "https://…" templates');
+    else {
+      const entries = Object.entries(raw.links);
+      if (entries.length > MAX_LINKS) bad(`links: at most ${MAX_LINKS} links`);
+      for (const [name, template] of entries) {
+        if (!LINK_NAME_RE.test(name)) bad(`links: name "${name}" must match ${LINK_NAME_RE.source}`);
+        else if (!startsHttp(template)) bad(`links.${name} must be a string starting https:// or http://`);
+        else {
+          const unknown = placeholdersIn(template).filter((p) => !PLACEHOLDERS.includes(p));
+          if (unknown.length) bad(`links.${name}: unknown placeholder {${unknown[0]}} (known: ${PLACEHOLDERS.map((p) => `{${p}}`).join(', ')})`);
+        }
+      }
+      links = Object.fromEntries(entries);
+    }
+  }
   if (problems.length) throw new Error(`${file}: ${problems.join('; ')}`);
 
   const base = server.href.replace(/\/+$/, '');
@@ -127,6 +146,7 @@ function loadConfig(file, session = nodeSession()) {
     channels,
     usage: { prices },
     register,
+    links,
   };
 }
 

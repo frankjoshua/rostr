@@ -122,6 +122,30 @@ test('report: untracked_seen once per new untracked pane', () => {
     [{ pane_id: 'w9:p1', kind: 'claude', herdr_name: null, cwd: '/x', workspace_label: 'cio', status: 'working' }]);
 });
 
+test('report links: the bound pane\'s links on every agent view, to viewers too; bad ones dropped; links_changed while bound', () => {
+  const w = world();
+  w.hello();
+  const web = (pane) => `https://workstation.example.net:7317/?pane=${encodeURIComponent(pane)}`;
+  const viewer = w.person('vic', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, {});                     // no bound pane yet
+  w.report({ instances: [w.inst({ links: { web: web('w1:p1'), Bad: 'https://x', js: 'javascript:alert(1)', num: 3, long: `https://x/${'a'.repeat(2048)}` } }),
+    w.inst({ pane_id: 'w2:p1', agent_id: null, herdr_name: null, kind: 'claude', links: { web: web('w2:p1') } })] });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, { web: web('w1:p1') });
+  assert.deepEqual(w.model.listAgents(viewer.caller()).agents.map((a) => a.links), [{ web: web('w1:p1') }]);
+  const other = w.model.adoptAgent(w.alice(), { node: w.office.id, pane_id: 'w2:p1', space: 'work', name: 'other', profile: 'omp' }).agent;
+  assert.deepEqual(other.links, { web: web('w2:p1') });                                     // unbound panes carry links too
+  let s = w.seq();
+  w.report({ instances: [w.inst({ links: { web: web('w1:p1') } })] });
+  assert.equal(w.after(s).filter((e) => e.type === 'links_changed').length, 0);
+  w.report({ instances: [w.inst({ links: { web: web('w1:p1'), log: 'http://x/log' } })] });  // new templates, same pane
+  assert.deepEqual(w.after(s).filter((e) => e.type === 'links_changed').map((e) => e.data),
+    [{ old: { web: web('w1:p1') }, new: { web: web('w1:p1'), log: 'http://x/log' }, pane_id: 'w1:p1' }]);
+  w.report({ instances: [w.inst({ links: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`l${i}`, 'https://x'])) })] });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, {});                     // more than 8: none
+  w.report({ instances: [], channels: [] });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, {});
+});
+
 test('report: observed channel added, re-verified, moved (address_changed), gone (channel_gone) but still listed', () => {
   const w = world();
   w.hello();

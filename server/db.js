@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS instances (
   session_id TEXT,
   agent_id TEXT REFERENCES agents(id),
   observed_at TEXT NOT NULL,
+  links TEXT,
   PRIMARY KEY (node_id, pane_id)
 );
 CREATE INDEX IF NOT EXISTS instances_agent ON instances(agent_id);
@@ -157,7 +158,7 @@ CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
 
 // Columns added after a release: CREATE TABLE IF NOT EXISTS leaves an older table as it was, so each is
 // added on open when missing. Nullable, no default: SQLite allows that ALTER with foreign keys on.
-const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)']];
+const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'], ['instances', 'links', 'TEXT']];
 
 function openDb(path = ':memory:') {
   const db = new Database(path);
