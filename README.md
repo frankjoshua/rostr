@@ -348,10 +348,13 @@ computer within those spaces, but never elsewhere. Placing an agent on a compute
 `operator` on the space and ownership of (or `operator` on) the node, and the computer's own
 `accepted_spaces` is final: the server cannot make a computer run agents for a space it did not accept.
 
-**What rostr never holds.** No prompts, transcripts or messages: usage is numbers only. Launch profiles
-(commands, accounts, environment) and channel secrets stay in each computer's `node.toml` and channel
-files. `contact` tells a caller *how* to reach an agent; actually running `herdr …` or `ssh …` still
-needs that caller's own access to the computer. rostr never sends prompts, and never starts or stops herdr.
+**What rostr doesn't hold, and why.** rostr isn't a transcript store: it keeps no conversations, outputs or
+messages, because that isn't its job, not as a privacy rule. Short display text that plugins put in herdr
+(tokens such as a prompt's first line or a terminal title) is relayed as-is, visible to whoever can see the
+agent. Launch profiles (commands, accounts, environment) and channel secrets stay in each computer's
+`node.toml` and channel files. `contact` tells a caller *how* to reach an agent; actually running `herdr …`
+or `ssh …` still needs that caller's own access to the computer. rostr never sends prompts, and never starts
+or stops herdr.
 
 **What is open.** `GET /health` (issues name nodes and agents unless `ROSTR_HEALTH_DETAIL=0`),
 `GET /metrics` (agent and space names, token and cost totals), `GET /openapi.yaml` and the status page
