@@ -84,6 +84,10 @@ dd{margin:0;font:12.5px var(--mono);overflow-wrap:anywhere}
 pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/1.4 var(--mono);overflow-x:auto;white-space:pre}
 .cmd{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:center}
 .cmd button{font-size:12px;padding:3px 8px}
+.json{display:grid;gap:6px;margin-top:12px}
+.json .head{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.json .head h2{margin:0}
+.json pre{max-height:50vh;overflow:auto;color:var(--ink)}
 .events{list-style:none;margin:0;padding:0;max-height:60vh;overflow-y:auto}
 .events li{display:grid;grid-template-columns:62px minmax(0,1fr);gap:8px;padding:7px 12px;border-top:1px solid var(--line);font-size:12.5px}
 .events li:first-child{border-top:0}
@@ -326,12 +330,17 @@ function select(id) {
 async function renderDetail() {
   const a = state.agents.find((x) => x.id === state.selected);
   if (!a) return $('detail').replaceChildren(h('div', { class: 'empty' }, 'That agent is gone (retired?).'));
-  const [contact, ev] = await Promise.all([
+  const [contact, ev, full] = await Promise.all([
     // 409 no_channel: not running and no configured channel, shown as such below
     api(`/v1/agents/${a.id}/contact`).catch((e) => (e.status === 409 ? { channels: [] } : { channels: [], error: e.message })),
     agentEvents(a.id).catch(() => ({ events: [] })),
+    api(`/v1/agents/${a.id}`).catch((e) => ({ error: e.message })),
   ]);
   if (state.selected !== a.id) return;
+  // keep the JSON block's scroll position across refreshes of the same agent
+  const old = $('detail').querySelector('.json pre');
+  const keep = old && old.dataset.id === a.id ? [old.scrollTop, old.scrollLeft] : null;
+  const json = full.error ? null : JSON.stringify(full.agent, null, 2);
   $('detail').replaceChildren(h('div', { class: 'detail' },
     h('h3', {}, a.name, pill(a.status.replace('_', ' '), a.status)),
     h('div', { class: 'meta' }, `${a.space_slug} · ${a.kind} on ${a.node_name}`),
@@ -350,7 +359,28 @@ async function renderDetail() {
     !contact.error && !(contact.channels || []).length ? h('div', { class: 'meta' }, 'No channel: the agent is not running and has no configured channel.') : null,
     h('h2', { style: 'margin-top:12px' }, 'Recent events'),
     h('ul', { class: 'events panel' }, ev.events.slice(-12).reverse().map((e) => eventRow(e))),
+    h('div', { class: 'json' },
+      h('div', { class: 'head' }, h('h2', { id: 'json-h' }, 'Full record (GET /v1/agents/:id → agent)'),
+        json == null ? null : h('button', { type: 'button', onclick: (e) => copyText(json, e.target, 'Copy') }, 'Copy')),
+      full.error ? h('div', { class: 'error' }, full.error) : h('pre', { tabindex: '0', 'aria-labelledby': 'json-h', 'data-id': a.id }, json)),
   ));
+  const pre = $('detail').querySelector('.json pre');
+  if (pre && keep) [pre.scrollTop, pre.scrollLeft] = keep;
+}
+
+// clipboard API needs a secure context; plain-http pages (Tailscale hostnames) fall back to execCommand
+async function copyText(text, btn, label) {
+  try { await navigator.clipboard.writeText(text); } catch {
+    const ta = h('textarea', { readonly: '', style: 'position:fixed;top:0;left:0;opacity:0' });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    btn.focus();
+  }
+  btn.textContent = 'Copied';
+  setTimeout(() => { btn.textContent = label; }, 1200);
 }
 
 // Who an agent reports to, read-only: an agent you cannot see shows as hidden; detail adds space or "person".

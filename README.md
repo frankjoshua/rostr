@@ -56,7 +56,7 @@ flowchart LR
   optional Tailscale listener behind `tailscale serve`. See [Access and grants](#access-and-grants) and
   [Security model](#security-model); terms are in the [Glossary](#glossary).
 - **Status page.** `GET /` serves a read-only page: every agent with its status, channels, links and tokens, the
-  computers, copyable herdr commands and the live event stream. Paste a token to use it, or open it through
+  computers, copyable herdr commands, each agent's full `GET /v1/agents/:id` record as copyable JSON and the live event stream. Paste a token to use it, or open it through
   `tailscale serve` to be signed in by your Tailscale login.
 
 ## Set up
