@@ -1,5 +1,5 @@
 'use strict';
-const { workspaceTokens } = require('../shared/tokens');
+const { cleanTokens, workspaceTokens, paneTokens } = require('../shared/tokens');
 
 // herdr lists → reconcile's observed panes. Pure; the fixtures in observe.test.js are herdr 0.8.2 output.
 // `name` exists only on `agent list`; `agent`/`agent_session` on both lists. A pane without `agent` is a
@@ -12,7 +12,7 @@ const { workspaceTokens } = require('../shared/tokens');
 const sessionFor = (ref, kind) => (ref?.value && kind && (!ref.agent || ref.agent === kind) ? ref.value : null);
 
 // workspaces: observe()'s {workspace_id, label, checkout_path, repo_root, tokens}; each pane gets its workspace's
-// tokens (shared/tokens.js), [] without one.
+// tokens and its own (`tokens` on pane/agent list, herdr-pane), shared/tokens.js rules.
 function toObserved(panes, agents, workspaces) {
   const ws = new Map(workspaces.map((w) => [w.workspace_id, w]));
   const agentIn = new Map(agents.map((a) => [a.pane_id, a]));
@@ -25,7 +25,7 @@ function toObserved(panes, agents, workspaces) {
       workspace_label: ws.get(p.workspace_id)?.label ?? null,
       checkout_path: ws.get(p.workspace_id)?.checkout_path ?? null,
       repo_root: ws.get(p.workspace_id)?.repo_root ?? null,
-      tokens: ws.get(p.workspace_id)?.tokens ?? [],
+      tokens: cleanTokens([...(ws.get(p.workspace_id)?.tokens ?? []), ...paneTokens(p.tokens ?? a?.tokens)]),
       tab_id: p.tab_id ?? null,
       terminal_id: p.terminal_id ?? null,
       cwd: p.cwd ?? a?.cwd ?? null,

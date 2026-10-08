@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Node integration (spec §13): launch, rename, relabel, relaunch, Buzz attach/re-attach/detach, refusal,
 # push-to-launch time, a pane closed by hand retires its agent, one loop per computer, loop exit when herdr stops,
-# an agent's [links] follow its pane, its herdr workspace tokens show on it.
+# an agent's [links] follow its pane, its herdr workspace and pane tokens show on it.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
@@ -34,7 +34,7 @@ wait_for "it-alpha's session recorded" 40 session_recorded "$A"
 wait_for "it-beta's session recorded" 40 session_recorded "$B"
 wait_eq "it-alpha's web link opens its pane" 40 "$(web_for "$P")" agent_field "$A" links.web
 
-say "3b. tokens: the bound pane's herdr workspace tokens show on the agent, byte-exact; a change is tokens_changed; cleared, gone"
+say "3b. tokens: the bound pane's herdr workspace and pane tokens show on the agent, byte-exact; a change is tokens_changed; cleared, gone"
 WS=$(herdr agent get it-alpha | jq -r .result.agent.workspace_id)
 GLYPH=$'\U000F04C2'
 tokens_of() { api GET "/v1/agents/$1" | jq -c .agent.tokens; } # <agent>
@@ -45,6 +45,11 @@ herdr workspace report-metadata "$WS" --source test --token "mr_opened=$GLYPH 4"
 wait_eq "it-alpha's token changed" 40 "$(token_json "$GLYPH 4")" tokens_of "$A"
 [ "$(events "$A" | jq -c '[.events[] | select(.type=="tokens_changed") | .data.new] | last')" = "$(token_json "$GLYPH 4")" ] \
   || fail "no tokens_changed to '$GLYPH 4': $(events "$A" | jq -c '[.events[] | select(.type=="tokens_changed")]')"
+PANE_TOKEN='{"source":"herdr-pane","name":"prompt","text":"hello"}'
+herdr pane report-metadata "$P" --source test --token prompt=hello >/dev/null
+wait_eq "it-alpha shows its pane token next to the workspace token" 40 "[$PANE_TOKEN,$(token_json "$GLYPH 4" | jq -c '.[0]')]" tokens_of "$A"
+herdr pane report-metadata "$P" --source test --clear-token prompt >/dev/null
+wait_eq "it-alpha's pane token cleared" 40 "$(token_json "$GLYPH 4")" tokens_of "$A"
 herdr workspace report-metadata "$WS" --source test --clear-token mr_opened >/dev/null
 wait_eq "it-alpha's token cleared" 40 "[]" tokens_of "$A"
 

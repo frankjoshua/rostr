@@ -994,17 +994,18 @@ components:
             tokens:
               $ref: '#/components/schemas/Tokens'
               description: |
-                herdr's display-only metadata tokens of the bound pane's workspace (plugins write them with
-                `herdr workspace report-metadata`), relayed uninterpreted for clients to show; `[]` when there are none
-                or no bound pane. They change with the workspace (`tokens_changed`). Shown to everyone who may see
+                herdr's display-only metadata tokens of the bound pane's workspace and of the pane itself (plugins write
+                them with `herdr workspace|pane report-metadata`), relayed uninterpreted for clients to show; `[]` when
+                there are none or no bound pane. They change with the workspace or pane (`tokens_changed`). Shown to everyone who may see
                 the agent; a token grants nothing.
     Tokens:
       description: |
-        Display-only tokens, sorted by (source, name); at most 16. `source` is where rostr read them: herdr does
-        not say which plugin wrote a workspace token, so the node sets `herdr-workspace`. `text` is kept byte-exact
+        Display-only tokens, sorted by (source, name); at most 16 per source (the first 16 by name), 32 in all.
+        `source` is where rostr read them: herdr does not say which plugin wrote a token, so the node sets
+        `herdr-workspace` or `herdr-pane`; the same name may appear under both. `text` is kept byte-exact
         (icon-font glyphs included); lengths count Unicode code points.
       type: array
-      maxItems: 16
+      maxItems: 32
       items:
         type: object
         required: [source, name, text]
@@ -1464,7 +1465,7 @@ components:
                 description: The node's `[links]` templates filled for this pane; left out without `[links]`. An entry that breaks the rules is dropped (more than 8 drops all); the report still applies.
               tokens:
                 $ref: '#/components/schemas/Tokens'
-                description: The herdr tokens of this pane's workspace. An entry that breaks the rules is dropped and more than 16 keep the first 16 by (source, name); the report still applies.
+                description: The herdr tokens of this pane's workspace and of the pane. An entry that breaks the rules is dropped and more than 16 of a source keep its first 16 by name; the report still applies.
         conflicts: { type: array, items: { $ref: '#/components/schemas/Conflict' } }
         channels:
           type: array

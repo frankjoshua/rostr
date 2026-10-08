@@ -228,10 +228,11 @@ They change with the pane: a client that refetches agents on `address_changed`, 
 (links that change while the agent keeps a pane, e.g. after the node restarted with other templates) stays current.
 
 **Tokens.** Agent views carry `tokens`: `[{source, name, text}]`, the display-only metadata tokens of its bound
-pane's herdr workspace (plugins write them with `herdr workspace report-metadata --source <plugin> --token
-name=text`), relayed uninterpreted for clients to show, e.g. as badges; `[]` when there are none or no bound pane.
-herdr merges a workspace's tokens across plugins and does not say which plugin wrote one, so `source` is where rostr
-read them: `herdr-workspace`. Sorted by (source, name), at most 16; names match `^[a-z][a-z0-9_-]{0,31}$`, `text` is
+pane's herdr workspace and of the pane itself (plugins write them with `herdr workspace|pane report-metadata --source
+<plugin> --token name=text`), relayed uninterpreted for clients to show, e.g. as badges; `[]` when there are none or no
+bound pane. herdr merges tokens across plugins and does not say which plugin wrote one, so `source` is where rostr
+read them: `herdr-workspace` or `herdr-pane` (a name set at both levels shows twice). Sorted by (source, name), at
+most 16 per source (the first 16 by name), so 32 in all; names match `^[a-z][a-z0-9_-]{0,31}$`, `text` is
 at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
 keeps its pane is `tokens_changed`.
 

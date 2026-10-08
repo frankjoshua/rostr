@@ -240,7 +240,9 @@ test('responses conform to openapi.yaml', async (t) => {
   const paneConfig = { herdr_session: 'default', socket_path: '/run/herdr.sock', pane_id: 'w1:p1', herdr_name: 'reviewer' };
   const web = 'https://workstation.example.net:7317/?pane=w1%3Ap1';
   // 120 supplementary-plane glyphs: 240 UTF-16 units, 120 code points, within the schema's maxLength
-  const tokens = [{ source: 'herdr-workspace', name: 'glyphs', text: '\u{F04C2}'.repeat(120) }, { source: 'herdr-workspace', name: 'mr_opened', text: '\u{F04C2} 3' }];
+  // and the most an agent carries: 16 per source, herdr-pane before herdr-workspace
+  const fill = (source, n) => Array.from({ length: n }, (_, i) => ({ source, name: `t${String(i).padStart(2, '0')}`, text: source }));
+  const tokens = [...fill('herdr-pane', 16), { source: 'herdr-workspace', name: 'glyphs', text: '\u{F04C2}'.repeat(120) }, { source: 'herdr-workspace', name: 'mr_opened', text: '\u{F04C2} 3' }, ...fill('herdr-workspace', 14)];
   const report = (o = {}) => ({
     type: 'report',
     instances: [
