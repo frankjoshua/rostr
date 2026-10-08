@@ -284,7 +284,8 @@ function renderSummary() {
     h('div', { class: 'group' }, h('span', { class: 'count' }, String(state.agents.length)), h('span', { class: 'label' }, 'agents')),
     h('div', { class: 'group' }, statuses.map((s) => pill(`${by[s]} ${s.replace('_', ' ')}`, s))),
     h('div', { class: 'nodes' }, state.nodes.map((n) => h('span', { class: 'node' },
-      pill(n.state, n.state), h('b', {}, n.name), h('span', { class: 'meta' }, `${n.agent_count} agents · seen ${ago(n.last_seen_at)}`),
+      pill(n.state, n.state), h('b', {}, n.name),
+      h('span', { class: 'meta' }, `${n.may_sleep && n.state !== 'online' ? 'sleeping · ' : ''}${n.agent_count} agents · seen ${ago(n.last_seen_at)}`),
       n.conflicts?.length ? pill(`${n.conflicts.length} conflict`, 'failed') : null))),
   );
 }

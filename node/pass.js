@@ -155,7 +155,7 @@ function queueResults(pending, results, now = Date.now()) {
 function helloFrame(cfg, versions, lastRevision) {
   return {
     type: 'hello', versions, plugins: ['herdr', ...Object.keys(CHANNEL_TYPES)], profiles: Object.keys(cfg.profiles),
-    accepted_spaces: cfg.accepted_spaces, ssh_target: cfg.ssh_target, last_revision: lastRevision,
+    accepted_spaces: cfg.accepted_spaces, may_sleep: cfg.may_sleep, ssh_target: cfg.ssh_target, last_revision: lastRevision,
   };
 }
 

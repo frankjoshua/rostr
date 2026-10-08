@@ -7,7 +7,7 @@ const { isKind } = require('../shared/kinds');
 const { LINK_NAME_RE, MAX_LINKS, PLACEHOLDERS, startsHttp, placeholdersIn } = require('../shared/links');
 const { nodeSession } = require('./herdr');
 
-const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'profiles', 'channels', 'usage', 'register', 'links']);
+const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'may_sleep', 'profiles', 'channels', 'usage', 'register', 'links']);
 const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
@@ -42,6 +42,8 @@ function loadConfig(file, session = nodeSession()) {
     bad(`herdr_session = "${raw.herdr_session}" but this is the config of herdr session "${session}" (each session's node has its own file: node.toml for default, node.<session>.toml otherwise)`);
   }
   if (!Array.isArray(raw.accepted_spaces) || !raw.accepted_spaces.every(str)) bad('accepted_spaces must be a list of space slugs');
+  // may_sleep = true: this computer sleeps (a laptop); /health does not count it, or its agents, while it is away.
+  if (raw.may_sleep !== undefined && typeof raw.may_sleep !== 'boolean') bad('may_sleep must be true or false');
   const profiles = {};
   if (raw.profiles !== undefined && (typeof raw.profiles !== 'object' || Array.isArray(raw.profiles))) bad('profiles must be tables [profiles.<name>]');
   for (const [name, p] of Object.entries(raw.profiles || {})) {
@@ -142,6 +144,7 @@ function loadConfig(file, session = nodeSession()) {
     ssh_target: raw.ssh_target || null,
     herdr_session: session,
     accepted_spaces: raw.accepted_spaces,
+    may_sleep: raw.may_sleep === true,
     profiles,
     channels,
     usage: { prices },

@@ -158,5 +158,6 @@ computer entry, `bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --ses
   ~/.local/state/herdr/plugins/rostr/loop.pid)` (and each `sessions/<session>/loop.pid`), then the reconcile
   action above in each session. Never restart herdr.
 - `/health` `degraded`: read `issues` — `missing` (should run, no pane: see `launch_failed` events),
-  `conflict`, `stale` node, `launch_refused` (space not in `accepted_spaces`), a channel not attached.
+  `conflict`, `stale` node, `launch_refused` (space not in `accepted_spaces`), a channel not attached. A node
+  with `may_sleep = true` in its `node.toml` (a laptop) is not `stale`/`offline`, nor its agents missing, while it is not online.
 - `launch_failed` repeats with backoff up to 10 min; fix the profile or folder, then force a pass.

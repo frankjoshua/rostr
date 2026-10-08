@@ -1176,7 +1176,7 @@ components:
       description: A computer. `conflicts` and `untracked` only for its owner and holders of a grant on it.
       type: object
       additionalProperties: false
-      required: [id, name, owner_id, ssh_target, versions, plugins, profiles, accepted_spaces, connected, last_seen_at, state, agent_count]
+      required: [id, name, owner_id, ssh_target, versions, plugins, profiles, accepted_spaces, may_sleep, connected, last_seen_at, state, agent_count]
       properties:
         id: { type: string }
         name: { type: string }
@@ -1186,6 +1186,7 @@ components:
         plugins: { type: array, items: { type: string } }
         profiles: { type: array, items: { type: string } }
         accepted_spaces: { type: array, items: { type: string }, description: Space slugs. }
+        may_sleep: { type: boolean, description: 'From the node''s hello (node.toml `may_sleep`): while it is not online, /health does not count it stale or offline, nor its agents missing or node_offline.' }
         connected: { type: boolean }
         last_seen_at: { type: [string, 'null'] }
         state: { $ref: '#/components/schemas/NodeState' }
@@ -1408,6 +1409,7 @@ components:
         plugins: { type: array, items: { type: string }, description: Channel types the node has plug-ins for. }
         profiles: { type: array, items: { type: string } }
         accepted_spaces: { type: array, items: { type: string }, description: Space slugs. }
+        may_sleep: { type: boolean, description: 'node.toml `may_sleep`; anything but true counts as false. Stored again on every hello.' }
         ssh_target: { type: [string, 'null'] }
         last_revision: { type: [integer, 'null'] }
     NodeReport:

@@ -364,6 +364,11 @@ rostr sends no alerts. Point your monitoring at `GET /health`, which answers HTT
 | `degraded` | an enabled agent missing for > 5 min, a conflict, a node disconnected or silent for 90 s (`stale`), a launch refused in the last hour, a configured channel of a running agent not attached for > 5 min |
 | `critical` | a node silent for 10 min (`offline`) with enabled agents |
 
+A computer that sleeps (a laptop) can say so with `may_sleep = true` in its `node.toml`: while it is not
+online, it is not counted `stale` or `offline` and its agents are not counted missing or `node_offline`. It
+still shows `offline` (the status page adds "sleeping") and its agents `node_offline`; once it is back
+online every rule applies to it as usual.
+
 `GET /metrics` serves `rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds`,
 `rostr_conflicts`, `rostr_untracked`, `rostr_channels`, `rostr_usage_tokens_total{space,agent,role,type}` and
 `rostr_usage_cost_usd_total{space,agent,role}` (over the retained usage buckets) in Prometheus text format. Both endpoints
@@ -388,6 +393,7 @@ token_file = "~/.config/rostr/node.token"
 ssh_target = "alice@workstation"     # optional: contact commands for other computers start with ssh
 herdr_session = "default"            # the file's session (node.work2.toml: "work2", the default there)
 accepted_spaces = ["personal", "work"]
+may_sleep = false                    # optional: true for a computer that sleeps (a laptop), see Monitoring
 
 [profiles.claude]
 argv = ["claude"]

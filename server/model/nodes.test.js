@@ -51,6 +51,11 @@ test('hello: connected, versions, accepted space slugs stored as ids; disconnect
   assert.deepEqual(n.accepted_spaces, ['work']);
   assert.deepEqual(JSON.parse(w.model.nodeRow(w.office.id).accepted_spaces), [w.space.work]);
   assert.deepEqual(n.versions, { node: '0.2.0' });
+  assert.equal(n.may_sleep, false);
+  w.hello(w.office.id, { may_sleep: true });                                 // every hello sets it again
+  assert.equal(w.model.getNode(w.alice(), w.office.id).node.may_sleep, true);
+  w.hello();
+  assert.equal(w.model.listNodes(w.alice()).nodes.find((x) => x.id === w.office.id).may_sleep, false);
   w.model.nodeDisconnected(w.office.id);
   n = w.model.getNode(w.alice(), w.office.id).node;
   assert.equal(n.connected, false);
@@ -365,6 +370,33 @@ test('healthRules: the spec §9 table', () => {
   assert.deepEqual(run([node()], [missing], [], 301_000).issues, [{ reason: 'missing', node: 'office', agent: 'cio', agent_id: 'a' }]);
   assert.deepEqual(run([node()], [agent()], [{ agent_id: 'a', node_id: 'n' }, { agent_id: 'a', node_id: 'n' }]).issues,
     [{ reason: 'launch_refused', node: 'office', agent: 'cio', agent_id: 'a' }]);
+});
+
+test('healthRules: a node that may sleep is not an issue while it is not online; once online it counts as usual', () => {
+  const node = (o) => ({ id: 'n', name: 'laptop', state: 'offline', may_sleep: true, conflicts: [], ...o });
+  const agent = (o) => ({ id: 'a', name: 'cio', node_id: 'n', status: 'node_offline', missing_since: null, ...o });
+  const run = (nodes, agents, now = 0) => healthRules({ nodes, agents, refused: [] }, now);
+  assert.deepEqual(run([node()], [agent()]), { status: 'ok', issues: [] });                        // offline, enabled agents
+  assert.equal(run([node({ may_sleep: false })], [agent()]).status, 'critical');                    // a normal node: unchanged
+  const missing = agent({ status: 'missing', missing_since: new Date(0).toISOString() });
+  assert.deepEqual(run([node({ state: 'stale' })], [missing], 301_000), { status: 'ok', issues: [] }); // stale: asleep too
+  assert.deepEqual(run([node({ state: 'online' })], [missing], 301_000),
+    { status: 'degraded', issues: [{ reason: 'missing', node: 'laptop', agent: 'cio', agent_id: 'a' }] });
+  assert.equal(run([node({ state: 'online', conflicts: [{ agent_id: 'a' }] })], [agent({ status: 'idle' })]).status, 'degraded');
+});
+
+test('health: an offline node that may sleep with enabled agents is ok; without may_sleep it is critical', () => {
+  const w = world();
+  w.hello(w.office.id, { may_sleep: true });
+  w.model.nodeDisconnected(w.office.id);
+  w.clock.ms += 601_000;
+  assert.equal(w.model.getAgent(w.alice(), w.cio.id).agent.status, 'node_offline');
+  assert.equal(w.model.getNode(w.alice(), w.office.id).node.state, 'offline');
+  assert.deepEqual(w.model.health(), { status: 'ok', issues: [] });
+  w.hello();
+  w.model.nodeDisconnected(w.office.id);
+  w.clock.ms += 601_000;
+  assert.equal(w.model.health().status, 'critical');
 });
 
 test('healthRules: channel_not_attached', () => {

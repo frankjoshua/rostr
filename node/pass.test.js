@@ -175,11 +175,12 @@ test('queueResults numbers results in order from a time-based seed, so numbers g
   assert.ok(lost.results[0].seq > pending.results[2].seq);
 });
 
-test('hello carries profile names only, never argv or env; plugins = launcher + channel types', () => {
-  const h = helloFrame(cfg, { node: '0.2.0', herdr: '0.8.2', plugin: '0.2.0' }, 7);
+test('hello carries profile names only, never argv or env; plugins = launcher + channel types; may_sleep', () => {
+  const h = helloFrame({ ...cfg, may_sleep: false }, { node: '0.2.0', herdr: '0.8.2', plugin: '0.2.0' }, 7);
   assert.deepEqual(h, {
     type: 'hello', versions: { node: '0.2.0', herdr: '0.8.2', plugin: '0.2.0' }, plugins: ['herdr', ...Object.keys(CHANNEL_TYPES)],
-    profiles: ['cl', 'pl'], accepted_spaces: ['personal'], ssh_target: 'alice@workstation', last_revision: 7,
+    profiles: ['cl', 'pl'], accepted_spaces: ['personal'], may_sleep: false, ssh_target: 'alice@workstation', last_revision: 7,
   });
+  assert.equal(helloFrame({ ...cfg, may_sleep: true }, {}, 0).may_sleep, true);
   assert.ok(h.plugins.includes('herdr-pane') && h.plugins.includes('buzz'));
 });

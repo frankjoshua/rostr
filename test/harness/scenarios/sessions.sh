@@ -3,7 +3,7 @@
 # node (node.toml / node.work2.toml, one state dir each), both started by herdr's startup hook; a third session
 # (bare) has no node and rostr leaves it alone. Each loop runs only its own session's agents, the reconcile action
 # of one session touches only that session's loop, and a kill of work2's herdr brings its agent back while the
-# default session's agent and loop are untouched.
+# default session's agent and loop are untouched. node.work2.toml's may_sleep reaches only node 2.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
@@ -33,7 +33,7 @@ grep -qx "herdr_session = \"$S2\"" "$CFG2" || fail "enroll --session wrote no he
 [ "$(cat "$HOME/.config/rostr/node.$S2.token")" = "$(jq -r .token <<<"$N2")" ] || fail "node 2 token not in node.$S2.token"
 [ "$(cat "$HOME/.config/rostr/node.token")" = "$TOKEN1" ] && [ "$(cat "$HOME/.config/rostr/node.toml")" = "$CONFIG1" ] \
   || fail "enroll --session changed the default node's files"
-sed -i 's/^accepted_spaces = .*/accepted_spaces = ["other"]/' "$CFG2"
+sed -i 's/^accepted_spaces = .*/accepted_spaces = ["other"]\nmay_sleep = true/' "$CFG2"   # node 2 is a laptop
 printf '\n[profiles.omp]\nargv = ["omp"]\n' >>"$CFG2"
 A1=$(agent main omp omp "$TMP/agents/main")
 mkdir -p "$TMP/agents/w2"
@@ -51,6 +51,8 @@ h2 agent get main >/dev/null 2>&1 && fail "main launched in session $S2"
 [ "$(herdr --session bare agent list | jq '.result.agents | length')" = 0 ] || fail "agents launched in session bare"
 wait_eq "node 1 online" 30 online node_state "$NODE_ID"
 wait_eq "node 2 online" 30 online node_state "$NODE2"
+[ "$(api GET "/v1/nodes/$NODE2" | jq .node.may_sleep)/$(api GET "/v1/nodes/$NODE_ID" | jq .node.may_sleep)" = true/false ] \
+  || fail "may_sleep: node 2 $(api GET "/v1/nodes/$NODE2" | jq .node.may_sleep), node 1 $(api GET "/v1/nodes/$NODE_ID" | jq .node.may_sleep)"
 wait_eq "w2's pane on node 2" 30 "$(h2 agent get w2 | jq -r .result.agent.pane_id)" contact_pane "$A2"
 wait_eq "main's pane on node 1" 30 "$(pane_of main)" contact_pane "$A1"
 pane_display "$A2" | jq -e --arg s "$S2" '(.text | endswith("(session \($s))")) and .prompt[0:3] == ["herdr", "--session", $s]' >/dev/null \

@@ -25,22 +25,26 @@ function storedLinks(v) {
 }
 
 // Spec §9 rule table. Pure: plain objects in, {status, issues} out.
-// nodes: [{id, name, state, conflicts: [{agent_id}]}];
+// nodes: [{id, name, state, may_sleep, conflicts: [{agent_id}]}];
 // agents: enabled, live [{id, name, node_id, status, missing_since, running_since}];
 // refused: [{agent_id, node_id}] from the last hour;
 // channels: configured [{agent_id, type, state, reason, changed_at}].
+// A node that may sleep (node.toml may_sleep) and is not online is asleep: it is not stale or offline
+// as an issue, and its agents are not missing or node_offline as one.
 function healthRules({ nodes, agents, refused, channels = [] }, nowMs) {
   const issues = [];
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const agentById = new Map(agents.map((a) => [a.id, a]));
+  const asleep = (n) => !!n.may_sleep && n.state !== 'online';
   const add = (level, reason, node, agent, extra = {}) => issues.push({ level, reason, node: node?.name ?? null, agent: agent?.name ?? null, agent_id: agent?.id ?? null, ...extra });
   for (const a of agents) {
     const node = nodeById.get(a.node_id);
+    if (asleep(node)) continue;
     if (node.state === 'offline') add('critical', 'node_offline', node, a);
     else if (a.status === 'missing' && a.missing_since && nowMs - Date.parse(a.missing_since) > MISSING_MS) add('degraded', 'missing', node, a);
   }
   for (const n of nodes) {
-    if (n.state === 'stale') add('degraded', 'node_stale', n, null);
+    if (n.state === 'stale' && !asleep(n)) add('degraded', 'node_stale', n, null);
     for (const c of n.conflicts) add('degraded', 'conflict', n, agentById.get(c.agent_id) || { id: c.agent_id, name: null });
   }
   const seen = new Set();
@@ -85,9 +89,9 @@ function nodesModel(ctx) {
     const spaceIds = list(hello.accepted_spaces).map((slug) => m.spaceRow(String(slug))?.id).filter(Boolean);
     const versions = hello.versions && typeof hello.versions === 'object' ? hello.versions : {};
     m.tx(() => {
-      db.prepare(`UPDATE nodes SET connected = 1, last_seen_at = ?, versions = ?, plugins = ?, profiles = ?, accepted_spaces = ?,
+      db.prepare(`UPDATE nodes SET connected = 1, last_seen_at = ?, versions = ?, plugins = ?, profiles = ?, accepted_spaces = ?, may_sleep = ?,
         ssh_target = COALESCE(?, ssh_target) WHERE id = ?`).run(now(), JSON.stringify(versions), JSON.stringify(list(hello.plugins).map(String)),
-        JSON.stringify(list(hello.profiles).map(String)), JSON.stringify(spaceIds), str(hello.ssh_target), nodeId);
+        JSON.stringify(list(hello.profiles).map(String)), JSON.stringify(spaceIds), hello.may_sleep === true ? 1 : 0, str(hello.ssh_target), nodeId);
       m.append({ type: 'node_connected', actor_id: nodeId, node_id: nodeId, data: { versions, last_revision: hello.last_revision ?? null } });
     });
   }
@@ -352,7 +356,7 @@ function nodesModel(ctx) {
     const out = {
       id: node.id, name: node.name, owner_id: node.owner_id, ssh_target: node.ssh_target, versions: parse(node.versions),
       plugins: parse(node.plugins), profiles: parse(node.profiles),
-      accepted_spaces: parse(node.accepted_spaces).map((id) => m.spaceRow(id)?.slug).filter(Boolean),
+      accepted_spaces: parse(node.accepted_spaces).map((id) => m.spaceRow(id)?.slug).filter(Boolean), may_sleep: !!node.may_sleep,
       connected: !!node.connected, last_seen_at: node.last_seen_at, state: nodeState(node, clock()),
       agent_count: liveAgentsOn(node.id).filter((a) => m.canDo(caller, 'see', m.agentTarget(a))).length,
     };
@@ -399,7 +403,7 @@ function nodesModel(ctx) {
 
   function health({ detail = true } = {}) {
     const nowMs = clock();
-    const nodes = db.prepare('SELECT * FROM nodes').all().map((n) => ({ id: n.id, name: n.name, state: nodeState(n, nowMs), conflicts: parse(n.conflicts) }));
+    const nodes = db.prepare('SELECT * FROM nodes').all().map((n) => ({ id: n.id, name: n.name, state: nodeState(n, nowMs), may_sleep: !!n.may_sleep, conflicts: parse(n.conflicts) }));
     const stateOf = new Map(nodes.map((n) => [n.id, n.state]));
     const missingSince = db.prepare(`SELECT MAX(at) at FROM events WHERE agent_id = ?
       AND type IN ('agent_created', 'adopted', 'agent_changed', 'status_changed')`);

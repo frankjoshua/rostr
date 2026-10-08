@@ -234,7 +234,7 @@ test('responses conform to openapi.yaml', async (t) => {
   const node = connect(office.token);
   await node.opened;
   node.send('NodeHello', { type: 'hello', versions: { node: '0.2.0', herdr: '0.8.2' }, plugins: ['herdr', 'herdr-pane', 'buzz'], profiles: ['claude', 'omp'],
-    accepted_spaces: ['work', 'personal'], ssh_target: 'alice@workstation', last_revision: 0 });
+    accepted_spaces: ['work', 'personal'], may_sleep: true, ssh_target: 'alice@workstation', last_revision: 0 });
   assert.equal((await node.next('desired')).agents.length, 3);
   const address = (pane) => ({ herdr_session: 'default', socket_path: '/run/herdr.sock', workspace_id: 'w1', pane_id: pane, terminal_id: `t-${pane}` });
   const paneConfig = { herdr_session: 'default', socket_path: '/run/herdr.sock', pane_id: 'w1:p1', herdr_name: 'reviewer' };
@@ -270,7 +270,7 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual([detail.links, listed.agents[0].links], [{ web }, { web }]);
   assert.deepEqual((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: twin.id } })).agent.links, {}); // no bound pane
   const nodes = (await expect(200, 'GET', '/v1/nodes')).nodes;
-  assert.deepEqual(nodes.map((n) => n.name), ['laptop', 'workstation']);
+  assert.deepEqual(nodes.map((n) => [n.name, n.may_sleep]), [['laptop', false], ['workstation', true]]);
   const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;
   assert.deepEqual(officeNode.untracked.map((u) => u.pane_id), ['w1:p2']);
   assert.equal(officeNode.conflicts.length, 1);

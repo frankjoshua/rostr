@@ -37,6 +37,7 @@ test('loads spec §6.2 config, applies defaults, expands ~', () => {
   assert.equal(c.ssh_target, 'alice@workstation');
   assert.equal(c.herdr_session, 'default');
   assert.deepEqual(c.accepted_spaces, ['personal', 'work']);
+  assert.equal(c.may_sleep, false);
   assert.deepEqual(c.profiles, {
     cl: { argv: ['cl'], env: {} },
     pl: { argv: ['pl', '--flag'], env: { CLAUDE_CONFIG_DIR: path.join(home, '.claude-work') } },
@@ -64,6 +65,15 @@ test('[register]: absent is off; space is an accepted space; label is a regex wi
   bad("space = 'work'\nprofiles = { gemini = \"cl\" }", /register\.profiles: unknown kind "gemini"/);
   bad("space = 'work'\nprofiles = {}\nmanager = 1", /register: unknown key "manager"/);
   assert.throws(() => loadConfig(write(`${GOOD}[workers]\nrepo = true\nprofiles = {}\n`)), /unknown key "workers"/);
+});
+
+test("may_sleep: a boolean, false when absent; each session's file has its own", () => {
+  const head = 'server = "http://x"\nnode_id = "n"\naccepted_spaces = []\n';
+  assert.equal(loadConfig(write(`${head}may_sleep = true\n`)).may_sleep, true);
+  assert.equal(loadConfig(write(`${head}may_sleep = true\n`), 'work2').may_sleep, true);
+  assert.equal(loadConfig(write(head), 'work2').may_sleep, false);
+  assert.equal(loadConfig(write(`${head}may_sleep = false\n`)).may_sleep, false);
+  assert.throws(() => loadConfig(write(`${head}may_sleep = "yes"\n`)), /may_sleep must be true or false/);
 });
 
 test('http server maps to ws://, explicit token_file and herdr_session kept', () => {
