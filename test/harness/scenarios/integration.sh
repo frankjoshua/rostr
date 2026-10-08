@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Node integration (spec §13): launch, rename, relabel, relaunch, Buzz attach/re-attach/detach, refusal,
 # push-to-launch time, a pane closed by hand retires its agent, one loop per computer, loop exit when herdr stops,
-# an agent's [links] follow its pane.
+# an agent's [links] follow its pane, its herdr workspace tokens show on it.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
 
@@ -33,6 +33,20 @@ wait_eq "contact for it-beta" 40 "$(pane_of it-beta)" contact_pane "$B"
 wait_for "it-alpha's session recorded" 40 session_recorded "$A"
 wait_for "it-beta's session recorded" 40 session_recorded "$B"
 wait_eq "it-alpha's web link opens its pane" 40 "$(web_for "$P")" agent_field "$A" links.web
+
+say "3b. tokens: the bound pane's herdr workspace tokens show on the agent, byte-exact; a change is tokens_changed; cleared, gone"
+WS=$(herdr agent get it-alpha | jq -r .result.agent.workspace_id)
+GLYPH=$'\U000F04C2'
+tokens_of() { api GET "/v1/agents/$1" | jq -c .agent.tokens; } # <agent>
+token_json() { jq -cn --arg t "$1" '[{source:"herdr-workspace",name:"mr_opened",text:$t}]'; } # <text>
+herdr workspace report-metadata "$WS" --source test --token "mr_opened=$GLYPH 3" >/dev/null
+wait_eq "it-alpha shows its workspace token" 40 "$(token_json "$GLYPH 3")" tokens_of "$A"
+herdr workspace report-metadata "$WS" --source test --token "mr_opened=$GLYPH 4" >/dev/null
+wait_eq "it-alpha's token changed" 40 "$(token_json "$GLYPH 4")" tokens_of "$A"
+[ "$(events "$A" | jq -c '[.events[] | select(.type=="tokens_changed") | .data.new] | last')" = "$(token_json "$GLYPH 4")" ] \
+  || fail "no tokens_changed to '$GLYPH 4': $(events "$A" | jq -c '[.events[] | select(.type=="tokens_changed")]')"
+herdr workspace report-metadata "$WS" --source test --clear-token mr_opened >/dev/null
+wait_eq "it-alpha's token cleared" 40 "[]" tokens_of "$A"
 
 say "4. buzz channel: the node starts the bridge on the agent's pane with the pinned identity"
 CH=$(api POST "/v1/agents/$A/channels" '{"type":"buzz","config":{"identity":"it"}}' | jq -r .channel.id)

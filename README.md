@@ -55,7 +55,7 @@ flowchart LR
   `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or a Tailscale login on the
   optional Tailscale listener behind `tailscale serve`. See [Access and grants](#access-and-grants) and
   [Security model](#security-model); terms are in the [Glossary](#glossary).
-- **Status page.** `GET /` serves a read-only page: every agent with its status, channels and links, the
+- **Status page.** `GET /` serves a read-only page: every agent with its status, channels, links and tokens, the
   computers, copyable herdr commands and the live event stream. Paste a token to use it, or open it through
   `tailscale serve` to be signed in by your Tailscale login.
 
@@ -227,11 +227,19 @@ pane (e.g. `web` → a web terminal on that pane; see [Configuration](#configura
 They change with the pane: a client that refetches agents on `address_changed`, `status_changed` and `links_changed`
 (links that change while the agent keeps a pane, e.g. after the node restarted with other templates) stays current.
 
+**Tokens.** Agent views carry `tokens`: `[{source, name, text}]`, the display-only metadata tokens of its bound
+pane's herdr workspace (plugins write them with `herdr workspace report-metadata --source <plugin> --token
+name=text`), relayed uninterpreted for clients to show, e.g. as badges; `[]` when there are none or no bound pane.
+herdr merges a workspace's tokens across plugins and does not say which plugin wrote one, so `source` is where rostr
+read them: `herdr-workspace`. Sorted by (source, name), at most 16; names match `^[a-z][a-z0-9_-]{0,31}$`, `text` is
+at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
+keeps its pane is `tokens_changed`.
+
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`,
 `agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
 `session_recorded`), channels (`channel_*`, `address_changed`), what nodes saw (`status_changed`,
 `conflict`, `untracked_seen`, `launched`, `resumed`, `launch_failed`, `launch_refused`, `renamed`,
-`relabeled`, `exited`, `links_changed` with `{old, new, pane_id}`), nodes (`node_*`) and access
+`relabeled`, `exited`, `links_changed` and `tokens_changed` with `{old, new, pane_id}`), nodes (`node_*`) and access
 (`principal_created`, `credential_*`, `grant_*`). What a node did by itself carries `by: "node"` and a `reason`:
 `adopted` with `seen` (an agent it saw running) or
 `worktree` (a worktree's agent, with its manager); `agent_retired` with `pane_closed` (its pane closed by hand,
@@ -324,6 +332,7 @@ token can only create tokens of its scope or lower.
   widens that grant. Use tag grants only for tags you reserve for access.
 - **Links grant nothing**: an agent's `links` are shown to everyone who may see it, viewers included; whatever a
   link opens (a web terminal on the pane) must decide access itself.
+- **Tokens are display-only and grant nothing**: an agent's `tokens` are shown to everyone who may see it.
 
 **What a node can do.** A node's token is a principal of type node, so treat it like an operator's token
 for that computer. It receives its own desired state and reports what it sees: instances, observed

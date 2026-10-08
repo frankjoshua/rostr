@@ -151,6 +151,35 @@ test('report links: the bound pane\'s links on every agent view, to viewers too;
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, {});
 });
 
+test('report tokens: the bound pane\'s on every agent view, to viewers too; bad ones dropped, never failing; tokens_changed only on change while bound', () => {
+  const w = world();
+  w.hello();
+  const t = (name, text) => ({ source: 'herdr-workspace', name, text });
+  const mr = t('mr_opened', '\u{F04C2} 3');
+  const viewer = w.person('vic', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.tokens, []);                    // no bound pane yet
+  let s = w.seq();
+  w.report({ instances: [w.inst({ tokens: [t('zz', 'ok'), mr, t('Bad', 'x'), t('n', 3), t('long', 'x'.repeat(121)), 'junk'] })] });
+  assert.equal(w.after(s).filter((e) => e.type === 'tokens_changed').length, 0);            // gaining a pane is status_changed
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.tokens, [mr, t('zz', 'ok')]);
+  assert.deepEqual(w.model.listAgents(viewer.caller()).agents.map((a) => a.tokens), [[mr, t('zz', 'ok')]]);
+  s = w.seq();
+  w.report({ instances: [w.inst({ tokens: [t('zz', 'ok'), mr] })] });
+  assert.equal(w.after(s).filter((e) => e.type === 'tokens_changed').length, 0);
+  w.report({ instances: [w.inst({ tokens: [t('mr_opened', '\u{F04C2} 4')] })] });
+  assert.deepEqual(w.after(s).filter((e) => e.type === 'tokens_changed').map((e) => e.data),
+    [{ old: [mr, t('zz', 'ok')], new: [t('mr_opened', '\u{F04C2} 4')], pane_id: 'w1:p1' }]);
+  w.report({ instances: [w.inst({ tokens: Array.from({ length: 20 }, (_, i) => t(`n${String(i).padStart(2, '0')}`, 'v')) })] });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.tokens.map((x) => x.name), Array.from({ length: 16 }, (_, i) => `n${String(i).padStart(2, '0')}`));
+  w.report({ instances: [w.inst({ tokens: 'nope' })] });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.tokens, []);
+  s = w.seq();
+  w.report({ instances: [w.inst({ tokens: [mr] })] });
+  w.report({ instances: [], channels: [] });                                                // unbound: [] and no tokens_changed
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.tokens, []);
+  assert.deepEqual(w.after(s).filter((e) => e.type === 'tokens_changed').map((e) => e.data.new), [[mr]]);
+});
+
 test('report: observed channel added, re-verified, moved (address_changed), gone (channel_gone) but still listed', () => {
   const w = world();
   w.hello();

@@ -86,7 +86,8 @@ function dueRefusals(refused, seen, now) {
 // register, link and retire items from node/register.js, recomputed every pass, so each repeats until desired
 // shows its result.
 // Instances: every pane with an agent, plus bound panes whose agent exited (kind null, status `exited`); each with
-// `links` filled from links (cfg.links: name → template) when the node has [links].
+// `links` filled from links (cfg.links: name → template) when the node has [links], and `tokens`: its workspace's
+// herdr tokens from observe().
 // Channels: one observed herdr-pane per bound pane that has a herdr name (an exited agent has none), built by
 // the herdr-pane plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
 function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, links = null, channelItems = [], channelChanges = [], agentChanges = [] }) {

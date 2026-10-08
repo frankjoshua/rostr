@@ -239,11 +239,13 @@ test('responses conform to openapi.yaml', async (t) => {
   const address = (pane) => ({ herdr_session: 'default', socket_path: '/run/herdr.sock', workspace_id: 'w1', pane_id: pane, terminal_id: `t-${pane}` });
   const paneConfig = { herdr_session: 'default', socket_path: '/run/herdr.sock', pane_id: 'w1:p1', herdr_name: 'reviewer' };
   const web = 'https://workstation.example.net:7317/?pane=w1%3Ap1';
+  // 120 supplementary-plane glyphs: 240 UTF-16 units, 120 code points, within the schema's maxLength
+  const tokens = [{ source: 'herdr-workspace', name: 'glyphs', text: '\u{F04C2}'.repeat(120) }, { source: 'herdr-workspace', name: 'mr_opened', text: '\u{F04C2} 3' }];
   const report = (o = {}) => ({
     type: 'report',
     instances: [
       { pane_id: 'w1:p1', address: address('w1:p1'), workspace_label: 'app', cwd: '/home/alice/src/app', kind: 'claude', herdr_name: 'reviewer',
-        status: 'working', session_id: 'S1', agent_id: reviewer.id, links: { web } },
+        status: 'working', session_id: 'S1', agent_id: reviewer.id, links: { web }, tokens },
       { pane_id: 'w1:p2', address: address('w1:p2'), workspace_label: null, cwd: '/home/alice/src/other', kind: 'omp', herdr_name: 'other',
         status: 'idle', session_id: 'S2', agent_id: null },
     ],
@@ -268,7 +270,9 @@ test('responses conform to openapi.yaml', async (t) => {
   const detail = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: 'reviewer' } })).agent;
   assert.equal(detail.channels[0].node.name, 'workstation');
   assert.deepEqual([detail.links, listed.agents[0].links], [{ web }, { web }]);
-  assert.deepEqual((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: twin.id } })).agent.links, {}); // no bound pane
+  assert.deepEqual([detail.tokens, listed.agents[0].tokens], [tokens, tokens]);
+  const twinView = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: twin.id } })).agent;
+  assert.deepEqual([twinView.links, twinView.tokens], [{}, []]); // no bound pane
   const nodes = (await expect(200, 'GET', '/v1/nodes')).nodes;
   assert.deepEqual(nodes.map((n) => [n.name, n.may_sleep]), [['laptop', false], ['workstation', true]]);
   const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;

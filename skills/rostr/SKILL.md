@@ -35,6 +35,7 @@ rostr contact reviewer --type herdr-pane --json
 status). For a herdr pane it returns runnable commands (`herdr agent prompt <name> …`), prefixed with `ssh`
 when the agent is on another computer. Use those; don't guess pane ids or names. An agent's `links` (from its
 computer's `[links]` in `node.toml`, e.g. `web` → a web terminal on its pane) are URLs to open it elsewhere; viewers see them too.
+Its `tokens` (`[{source, name, text}]`, from its herdr workspace's `report-metadata`) are display-only badges; they grant nothing.
 
 Statuses: `idle`, `working`, `blocked`, `done`, `exited`, `unknown` (herdr can't tell), `missing` (should run,
 no pane), `disabled`, `retired`, `node_offline`.

@@ -142,6 +142,13 @@ test('buildReport links: every reported pane gets each [links] template filled w
   assert.ok(buildReport(args).instances.every((i) => !('links' in i)));
 });
 
+test('buildReport tokens: each instance carries its pane\'s workspace tokens as observed', () => {
+  const tokens = [{ source: 'herdr-workspace', name: 'mr_opened', text: '\u{F04C2} 3' }];
+  const observed = [pane({ tokens }), pane({ pane_id: 'w2:p1', workspace_id: 'w2', kind: 'codex', agent_name: null, tokens: [] })];
+  const f = buildReport({ observed, bindings: { [A]: { pane_id: 'w1:p1' } }, conflicts: [], pending: { sessions: {}, results: [] }, herdr: { session: 's', socketPath: '/s' }, node: {} });
+  assert.deepEqual(f.instances.map((i) => i.tokens), [tokens, []]);
+});
+
 test('markSent drops what the frame carried, keeps what arrived since', () => {
   const pending = { seq: 2, sessions: { [A]: 'S1', [B]: 'S2' }, results: [{ seq: 1 }, { seq: 2 }] };
   const frame = { sessions: [{ agent_id: A, session_id: 'S1' }, { agent_id: B, session_id: 'S2' }], results: [{ seq: 1 }, { seq: 2 }], usage: [] };

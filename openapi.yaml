@@ -973,7 +973,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
         - type: object
-          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links]
+          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens]
           properties:
             reports_to: { $ref: '#/components/schemas/ReportsTo' }
             node_id: { type: string }
@@ -991,6 +991,28 @@ components:
                 (e.g. `web` → a web terminal on the pane); `{}` when it has no bound pane or its node has no
                 `[links]`. They change with the pane (`links_changed`). Shown to everyone who may see the agent: a
                 link grants nothing; whatever it opens decides access.
+            tokens:
+              $ref: '#/components/schemas/Tokens'
+              description: |
+                herdr's display-only metadata tokens of the bound pane's workspace (plugins write them with
+                `herdr workspace report-metadata`), relayed uninterpreted for clients to show; `[]` when there are none
+                or no bound pane. They change with the workspace (`tokens_changed`). Shown to everyone who may see
+                the agent; a token grants nothing.
+    Tokens:
+      description: |
+        Display-only tokens, sorted by (source, name); at most 16. `source` is where rostr read them: herdr does
+        not say which plugin wrote a workspace token, so the node sets `herdr-workspace`. `text` is kept byte-exact
+        (icon-font glyphs included); lengths count Unicode code points.
+      type: array
+      maxItems: 16
+      items:
+        type: object
+        required: [source, name, text]
+        additionalProperties: false
+        properties:
+          source: { type: string, maxLength: 64 }
+          name: { type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$' }
+          text: { type: string, maxLength: 120 }
     Links:
       description: Named http(s) URLs. Names match `^[a-z][a-z0-9_-]{0,31}$`; at most 8; each URL at most 2048 characters.
       type: object
@@ -1245,7 +1267,7 @@ components:
           enum: [principal_created, credential_added, credential_revoked, grant_issued, grant_revoked,
             agent_created, adopted, agent_changed, agent_retired, session_recorded, reports_to_changed,
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
-            channel_gone, address_changed, links_changed, status_changed, conflict, untracked_seen,
+            channel_gone, address_changed, links_changed, tokens_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
             node_enrolled, node_connected, node_disconnected, node_stale, node_offline]
         data: { type: object, description: Type-specific. }
@@ -1440,6 +1462,9 @@ components:
               links:
                 $ref: '#/components/schemas/Links'
                 description: The node's `[links]` templates filled for this pane; left out without `[links]`. An entry that breaks the rules is dropped (more than 8 drops all); the report still applies.
+              tokens:
+                $ref: '#/components/schemas/Tokens'
+                description: The herdr tokens of this pane's workspace. An entry that breaks the rules is dropped and more than 16 keep the first 16 by (source, name); the report still applies.
         conflicts: { type: array, items: { $ref: '#/components/schemas/Conflict' } }
         channels:
           type: array
