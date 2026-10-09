@@ -7,7 +7,7 @@ set -euo pipefail
 
 # What herdr-buzz's popup runs: `bridge attach|detach <pane>` (the popup names the identity itself).
 hand() { HERDR_PLUGIN_STATE_DIR=$MARKS BUZZ_AGENT_NAME=${3:-} "$ROOT/test/harness/bin/bridge" "$1" "$2" >/dev/null; }
-nudge() { herdr plugin action invoke reconcile --plugin rostr >/dev/null; }  # instead of waiting for the 30 s pass
+nudge() { herdr plugin action invoke reconcile --plugin rostr >/dev/null; }  # instead of waiting for the idle pass
 buzz() { api GET "/v1/agents/$A/contact" | jq -r '[.channels[] | select(.type=="buzz") | "\(.id) \(.state)"] | join(",")'; }
 buzz_by_hand() { events "$A" | jq -r --arg t "$1" '[.events[] | select(.type==$t and .data.by=="hand")] | length'; }
 
@@ -53,12 +53,12 @@ wait_for "bridge on the new pane $P" 60 bridge_on "$P"
 wait_eq "channel kept" 30 "$CH attached" buzz
 
 say "5. detached by hand while the agent is in its pane → removed from rostr and stays off"
-sleep 3   # let a pass see it attached on this pane
+wait_for "a pass saw it attached on $P" 30 jq -e --arg p "$P" --arg ch "$CH" '.[$ch].pane_id == $p' "$STATE/attachments.json"
 hand detach "$P"
 nudge
 wait_eq "channel removed" 30 "" buzz
 [ "$(buzz_by_hand channel_removed)" = 1 ] || fail "no channel_removed by hand"
-nudge; sleep 5
+nudge; settle
 ! bridge_on "$P" || fail "rostr reattached a bridge that was detached by hand"
 [ "$(buzz_by_hand channel_removed)" = 1 ] || fail "removed twice"
 

@@ -3,7 +3,7 @@
 # client watches, such an agent that quits in its pane (the pane stays) or whose pane dies (pane.exited) is retired
 # (reason exited) and never relaunched, no hold; its pane is not registered again until a program is started there
 # again, which registers a new agent. An exit seen while the server is down survives a client restart. An agent made by
-# a person (relaunch_on_exit true) that quits is relaunched after the 20 s hold. A herdr kill and start brings back
+# a person (relaunch_on_exit true) that quits is relaunched after the hold. A herdr kill and start brings back
 # every agent of both kinds and retires nothing.
 set -euo pipefail
 . /rostr/test/harness/lib.sh
@@ -58,7 +58,7 @@ say "2. herdr killed, then started: every agent of both kinds back, nothing reti
 herdr_kill
 herdr_start
 all_back keeper "$KEEP" solo "$SOLO" crash "$CRASH"
-sleep 5
+settle
 [ "$(retired_count)" = 0 ] || fail "retired after the kill: $(api GET '/v1/events?since=0&limit=1000' | jq -c '[.events[] | select(.type=="agent_retired") | .data]')"
 
 say "3. solo quits in its pane: retired, not relaunched (no hold), its pane not registered again"
@@ -68,12 +68,12 @@ T0=$(date +%s)
 quit_agent "$PS"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
 exited "$SOLO" "$PS"
-while (( $(date +%s) - T0 < 30 )); do
+while (( $(date +%s) - T0 < HOLD_S + 2 * PASS_S )); do   # well past the hold an agent of a person would get
   [ -z "$(live_in "$TMP/plain/solo")" ] || fail "solo's pane registered again while its program is gone: $(live_in "$TMP/plain/solo")"
   sleep 2
 done
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 4
+settle
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after solo quit: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 herdr agent get solo >/dev/null 2>&1 && fail "solo relaunched"
 herdr pane list | jq -e --arg p "$PS" 'any(.result.panes[]; .pane_id==$p and .agent==null)' >/dev/null || fail "solo's pane is gone or runs an agent"
@@ -99,7 +99,7 @@ wait_for "the exit recorded" 20 jq -e --arg id "$CRASH" 'has($id)' "$STATE/exite
 old=$(loop_pid); kill "$old"; wait_for "loop $old stopped" 10 bash -c "! kill -0 $old 2>/dev/null"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
 wait_for "a new loop" 15 loop_running
-sleep 8
+settle
 herdr agent get crash >/dev/null 2>&1 && fail "crash relaunched"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched while the exit was pending: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 server_start
@@ -108,14 +108,14 @@ wait_eq "the exit forgotten once retired" 30 0 jq length "$STATE/exited-agents.j
 herdr agent get crash >/dev/null 2>&1 && fail "crash relaunched after its retire"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after crash's retire: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 
-say "6. keeper (made by a person) quits: relaunched after the 20 s hold in its own pane, not retired"
+say "6. keeper (made by a person) quits: relaunched after the ${HOLD_S} s hold in its own pane, not retired"
 all_back keeper "$KEEP"
 PK=$(pane_of keeper)
 N=$(starts "$KEEP")
 quit_agent "$PK"
 T0=$(date +%s)
-wait_eq "keeper relaunched" 70 $((N + 1)) starts "$KEEP"
-(( $(date +%s) - T0 >= 20 )) || fail "keeper relaunched before the hold ended"
+wait_eq "keeper relaunched" $((HOLD_S + 30)) $((N + 1)) starts "$KEEP"
+(( $(date +%s) - T0 >= HOLD_S )) || fail "keeper relaunched before the hold ended"
 wait_eq "keeper back in $PK" 20 "$PK" pane_of keeper
 [ "$(agent_field "$KEEP" status)" != retired ] || fail "keeper retired"
 [ "$(retired_count)" = 2 ] || fail "expected 2 retired agents (solo, crash), got $(retired_count)"

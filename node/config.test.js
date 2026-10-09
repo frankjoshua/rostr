@@ -7,7 +7,7 @@ const path = require('node:path');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
 process.env.HOME = home; // os.homedir() follows HOME, so ~ expands into the temp dir
 for (const v of ['HERDR_SOCKET_PATH', 'ROSTR_NODE_SESSION', 'ROSTR_NODE_CONFIG', 'XDG_CONFIG_HOME']) delete process.env[v]; // a herdr pane sets the first
-const { loadConfig, readToken, configPath } = require('./config');
+const { loadConfig, readToken, configPath, timings } = require('./config');
 
 function write(text) {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-cfg-')), 'node.toml');
@@ -167,4 +167,12 @@ test('readToken trims the token file and explains a missing one', () => {
   assert.throws(() => readToken({ token_file: tokenFile }), /node\.token missing \(run `rostr-node enroll`\)/);
   fs.writeFileSync(tokenFile, 'rostr_abc\n');
   assert.equal(readToken({ token_file: tokenFile }), 'rostr_abc');
+});
+
+test('timings: the harness knobs ROSTR_IDLE_PASS_MS, ROSTR_HOLD_MS, ROSTR_DETECT_POLL_MS; unset leaves the default; a non-positive or non-integer value is an error', () => {
+  assert.deepEqual(timings({}), { idlePassMs: undefined, holdMs: undefined, detectPollMs: undefined });
+  assert.deepEqual(timings({ ROSTR_IDLE_PASS_MS: '5000', ROSTR_HOLD_MS: '5000', ROSTR_DETECT_POLL_MS: '500' }), { idlePassMs: 5000, holdMs: 5000, detectPollMs: 500 });
+  assert.deepEqual(timings({ ROSTR_HOLD_MS: '' }), { idlePassMs: undefined, holdMs: undefined, detectPollMs: undefined });
+  assert.throws(() => timings({ ROSTR_IDLE_PASS_MS: '0', ROSTR_HOLD_MS: '5s', ROSTR_DETECT_POLL_MS: '1.5' }),
+    /ROSTR_IDLE_PASS_MS must be a positive whole number of milliseconds, ROSTR_HOLD_MS must be .*, ROSTR_DETECT_POLL_MS must be/);
 });

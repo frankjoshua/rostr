@@ -20,7 +20,7 @@ jobs:
 
   harness:
     # End-to-end scenarios in throwaway containers (test/harness/run): real herdr, rostr server and
-    # rostr-node, fake agents and Buzz bridge.
+    # rostr-node, fake agents and Buzz bridge. All scenarios run at once; a failed one prints its whole log.
     runs-on: ubuntu-latest
     env:
       HERDR_VERSION: v0.8.2 # the harness bind-mounts whatever `herdr` is on PATH

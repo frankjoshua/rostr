@@ -57,13 +57,13 @@ SIDE=$(agent side omp omp "$D8" personal "\"workspace_label\":\"CTO-8\",\"report
 wait_for "side running" 30 herdr agent get side
 wait_eq "side in the CTO-8 worktree" 30 "$D8" bash -c "herdr agent get side | jq -r .result.agent.cwd"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 4
+settle
 [ "$(reports_to "$SIDE")" = "$OPS" ] || fail "manual link overwritten: side reports to $(agent_field "$SIDE" reports_to)"
 api PATCH "/v1/agents/$SIDE" '{"reports_to":null}' >/dev/null
 wait_eq "the node links side to CTO" 30 "$MGR" reports_to "$SIDE"
 api PATCH "/v1/agents/$SIDE" "{\"reports_to\":\"$OPS\"}" >/dev/null
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 4
+settle
 [ "$(reports_to "$SIDE")" = "$OPS" ] || fail "manual link overwritten after a pass: $(agent_field "$SIDE" reports_to)"
 [ "$(node_links "$SIDE")" = 1 ] || fail "side: expected exactly one link by the node"
 [ "$(names_like cto-8)" = 0 ] || fail "side's pane was registered as a worker"
@@ -79,7 +79,7 @@ P=$(pane_of cto-7)
 [ "$S7" = null ] || [ "$(launch_line "$P")" = "omp --resume=$S7" ] || fail "cto-7 relaunch: $(launch_line "$P")"
 wait_eq "CTO-7 bound to its new pane" 60 "$P" contact_pane "$W7"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 4
+settle
 [ "$(names_like cto-7)" = 1 ] || fail "the relaunched worker was registered again: $(api GET /v1/agents | jq -c '[.agents[].name]')"
 [ "$(reports_to "$W7")" = "$MGR" ] || fail "CTO-7 lost its manager"
 [ "$(reports_to "$SIDE")" = "$OPS" ] || fail "side lost its manual link"
@@ -92,7 +92,7 @@ events "$W7" | jq -e --arg d "$D7" 'any(.events[]; .type=="agent_retired" and .d
   || fail "no agent_retired event with reason worktree_removed"
 N=$(wc -l <"$FAKE/launches.log")
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 5
+settle
 herdr agent get cto-7 >/dev/null 2>&1 && fail "the retired worker was relaunched"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the removal: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 wait_eq "the removed path is forgotten once no agent is in it" 30 0 jq length "$STATE/removed-worktrees.json"
@@ -113,7 +113,7 @@ test "$(agent_field feature session_id)" != "$(agent_field feature-2 session_id)
 bound_panes() { for n in feature feature-2; do contact_pane "$n"; done | sort | paste -sd' '; }
 wait_eq "each bound to its own pane" 30 "$(printf '%s\n' "$PF" "$PF2" | sort | paste -sd' ')" bound_panes
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 4
+settle
 test "$(names_like feature)" = 2 || fail "registered again: $(api GET /v1/agents | jq -c '[.agents[].name]')"
 
 say "6. an agent started by hand in a plain folder is registered in personal as its workspace label, reporting to no one"

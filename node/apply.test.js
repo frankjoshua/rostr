@@ -55,6 +55,8 @@ test('hold → no launch for 20 s, a longer backoff and its failure count kept; 
   assert.deepEqual(r.backoff[ID], { until: 300_000, fails: 4, held: true });
   r = await applyActions([{ type: 'release', id: ID }], { ...ctx, backoff: r.backoff });
   assert.deepEqual(r.backoff, {});
+  r = await applyActions([{ type: 'hold', id: ID }], { ...ctx, holdMs: 5_000 }); // ROSTR_HOLD_MS
+  assert.deepEqual(r.backoff[ID], { until: 6_000, fails: 0, held: true });
 });
 
 test('rename: agent_name_taken → id-suffixed name, reported', async () => {
@@ -85,7 +87,9 @@ test('launch in a new workspace: create → root pane → run → detect → ren
     if (c === 'workspace create') return { type: 'workspace_created', workspace: { workspace_id: 'w7' }, tab: { tab_id: 'w7:t1' }, root_pane: { pane_id: 'w7:p1' } };
     if (c === 'agent list') return { agents: detected ? [{ pane_id: 'w7:p1', agent: 'claude', agent_status: 'idle', agent_session: { value: 'NEW' } }] : [] };
   });
-  const r = await applyActions([launchCio], { ...base, cli, sleep: async () => { detected = true; } });
+  const slept = [];
+  const r = await applyActions([launchCio], { ...base, cli, sleep: async (ms) => { slept.push(ms); detected = true; } });
+  assert.deepEqual(slept, [3_000]);
   assert.deepEqual(calls, [
     'workspace create --cwd /a --label cio --no-focus',
     "pane run w7:p1 'cl'",
@@ -95,6 +99,18 @@ test('launch in a new workspace: create → root pane → run → detect → ren
   assert.deepEqual(r.bindings, { [ID]: { pane_id: 'w7:p1' } });
   assert.deepEqual(r.sessions, [{ agent_id: ID, session_id: 'NEW' }]);
   assert.deepEqual(r.results, [{ agent_id: ID, type: 'launched', detail: { pane_id: 'w7:p1', workspace_id: 'w7', herdr_name: 'cio' } }]);
+});
+
+test('detection polls every pollMs (ROSTR_DETECT_POLL_MS) when given', async () => {
+  let detected = false;
+  const { cli } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { type: 'workspace_created', workspace: { workspace_id: 'w7' }, tab: { tab_id: 'w7:t1' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'agent list') return { agents: detected ? [{ pane_id: 'w7:p1', agent: 'claude', agent_status: 'idle' }] : [] };
+  });
+  const slept = [];
+  await applyActions([launchCio], { ...base, cli, pollMs: 500, sleep: async (ms) => { slept.push(ms); detected = true; } });
+  assert.deepEqual(slept, [500]);
 });
 
 test('launch reuses a free shell pane with the same cwd; busy or other-cwd panes are skipped', async () => {

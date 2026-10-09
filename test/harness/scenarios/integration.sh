@@ -73,7 +73,7 @@ wait_eq "label repaired" 15 "IT beta label" label_of "$WB"
 
 say "7. no duplicate after another pass"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 5
+settle
 n=$(herdr agent list | jq '.result.agents | length')
 [ "$n" = 2 ] || fail "expected 2 agents, got $n"
 
@@ -106,18 +106,18 @@ say "10. the agent quits but its pane stays open; restarted there by hand within
 PB=$(pane_of it-beta)
 N=$(starts "$B")
 quit_agent "$PB"
-sleep 4
+wait_for "the node holds it-beta" 20 jq -e --arg id "$B" '.[$id].held' "$STATE/backoff.json"
 herdr pane run "$PB" "omp --continue" >/dev/null
-sleep 30
+sleep $((HOLD_S + PASS_S + 5))   # past the hold, plus a pass: the hand restart is what keeps it from a second launch
 [ "$(starts "$B")" = "$N" ] || fail "it-beta launched again while restarted by hand in $PB"
 [ "$(pane_of it-beta)" = "$PB" ] || fail "it-beta not back in $PB: $(pane_of it-beta)"
 [ "$(herdr agent list | jq '.result.agents | length')" = 2 ] || fail "expected 2 agents after the hand restart"
 
-say "11. the agent quits and nobody restarts it → relaunched after the 20 s hold, in its own pane"
+say "11. the agent quits and nobody restarts it → relaunched after the ${HOLD_S} s hold, in its own pane"
 quit_agent "$PB"
 T0=$(date +%s)
-wait_eq "it-beta relaunched" 70 $((N + 1)) starts "$B"
-(( $(date +%s) - T0 >= 20 )) || fail "it-beta relaunched before the hold ended"
+wait_eq "it-beta relaunched" $((HOLD_S + 30)) $((N + 1)) starts "$B"
+(( $(date +%s) - T0 >= HOLD_S )) || fail "it-beta relaunched before the hold ended"
 wait_eq "it-beta back in $PB" 20 "$PB" pane_of it-beta
 
 say "12. launch_refused for a space this node does not accept"
@@ -139,7 +139,7 @@ wait_eq "it-delta retired" 30 retired agent_field "$D" status
 events "$D" | jq -e --arg p "$PD" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.reason=="pane_closed" and .data.pane_id==$p)' >/dev/null \
   || fail "no agent_retired event with reason pane_closed for $PD"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 5
+settle
 herdr agent get it-delta >/dev/null 2>&1 && fail "the retired it-delta was relaunched"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the hand close: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 wait_eq "the closed pane is forgotten once retired" 30 0 jq length "$STATE/closed-panes.json"

@@ -15,8 +15,15 @@ STATE=$HOME/.local/state/herdr/plugins/rostr   # herdr's state dir for the rostr
 MARKS=$TMP/marks                               # the fake bridge's marks and calls.log
 FAKE=$HOME/.fake-agent                         # fake agents' session files and launches.log
 OWNER='' NODE_ID='' SRV='' HERDR_PID=''
+# Harness knobs (README Development): herdr inherits these and passes them to the rostr-node it starts. A pass at
+# least every 5 s instead of 30 s, a 5 s hold instead of 20 s, detection polled every 0.5 s instead of 3 s.
+# Scenario waits are written in PASS_S and HOLD_S, so they keep their meaning at any value.
+export ROSTR_IDLE_PASS_MS=5000 ROSTR_HOLD_MS=5000 ROSTR_DETECT_POLL_MS=500
+PASS_S=$((ROSTR_IDLE_PASS_MS / 1000)) HOLD_S=$((ROSTR_HOLD_MS / 1000))
+settle() { sleep "$PASS_S"; } # before checking that something did NOT happen: as long as the idle pass's interval
 
-say() { echo "== $*"; }
+# Each step line carries the seconds the previous step took, so slow steps stand out in the output.
+say() { local now=$SECONDS; echo "== [+$((now - ${_SAY_AT:-0}))s] $*"; _SAY_AT=$now; }
 logs() {
   echo "--- loop.log"; tail -n 60 "$STATE/loop.log" 2>/dev/null || true
   for f in "$STATE"/sessions/*/loop.log; do if [ -e "$f" ]; then echo "--- $f"; tail -n 60 "$f"; fi; done

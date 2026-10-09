@@ -101,7 +101,7 @@ say "8. retired: rostr leaves the pane alone"
 api POST "/v1/agents/$NEW/retire" >/dev/null
 PN=$(pane_of newcomer)
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 3
+settle
 herdr agent list | jq -e --arg p "$PN" 'any(.result.agents[]; .pane_id==$p)' >/dev/null || fail "retired agent's pane was touched"
 wait_eq "/health ok" 40 ok bash -c "curl -sf $URL/health | jq -r .status"
 

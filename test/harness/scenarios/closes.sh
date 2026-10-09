@@ -38,14 +38,14 @@ say "1. herdr server stop, then start: nothing retired, every agent back"
 herdr_stop
 herdr_start
 all_back
-sleep 5
+settle
 none_retired "the stop and start"
 
 say "2. herdr killed, then started: nothing retired, every agent back"
 herdr_kill
 herdr_start
 all_back
-sleep 5
+settle
 none_retired "the kill and start"
 
 say "3. a pane closed while the client was not running: not a hand close; the agent comes back"
@@ -56,7 +56,7 @@ herdr plugin action invoke reconcile --plugin rostr >/dev/null
 wait_for "a new loop" 15 loop_running
 wait_for "fig back in a new pane" 30 bash -c "p=\$(herdr agent get fig 2>/dev/null | jq -r '.result.agent.pane_id // empty') && [ -n \"\$p\" ] && [ \"\$p\" != '$P' ]"
 all_back fig
-sleep 5
+settle
 none_retired "a close the client did not see"
 
 say "4. herdr pane close: retired"
@@ -82,7 +82,7 @@ closed_by_hand cherry "$P"
 say "7. none of them relaunched; the others untouched"
 N=$(wc -l <"$FAKE/launches.log")
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
-sleep 6
+settle
 for n in apple berry cherry; do herdr agent get "$n" >/dev/null 2>&1 && fail "the retired $n was relaunched"; done
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the hand closes: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 for n in damson elder fig; do herdr agent get "$n" >/dev/null || fail "$n went away"; done
@@ -96,7 +96,7 @@ herdr pane close "$P" >/dev/null
 wait_for "the close recorded" 20 jq -e --arg id "${ID[damson]}" 'has($id)' "$STATE/closed-panes.json"
 restart_loop
 N=$(wc -l <"$FAKE/launches.log")
-sleep 8
+settle
 herdr agent get damson >/dev/null 2>&1 && fail "damson relaunched after the client restart"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched while the close was pending: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 server_start

@@ -163,4 +163,19 @@ function readToken(cfg) {
   return token;
 }
 
-module.exports = { loadConfig, readToken, configPath, tokenFileFor, expandHome, DEFAULT_TOKEN_FILE };
+// Harness knobs: the loop's timings from the environment, read once at loop start; an unset one keeps its default
+// (undefined here). Production sets none of them.
+const TIMING_VARS = { idlePassMs: 'ROSTR_IDLE_PASS_MS', holdMs: 'ROSTR_HOLD_MS', detectPollMs: 'ROSTR_DETECT_POLL_MS' };
+function timings(env = process.env) {
+  const out = {}, problems = [];
+  for (const [key, name] of Object.entries(TIMING_VARS)) {
+    const v = env[name];
+    if (v === undefined || v === '') { out[key] = undefined; continue; }
+    if (/^[1-9][0-9]*$/.test(v)) out[key] = Number(v);
+    else problems.push(`${name} must be a positive whole number of milliseconds`);
+  }
+  if (problems.length) throw new Error(problems.join(', '));
+  return out;
+}
+
+module.exports = { loadConfig, readToken, configPath, tokenFileFor, expandHome, timings, DEFAULT_TOKEN_FILE };

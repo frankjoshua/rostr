@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
 const { reconcile } = require('../shared/reconcile');
-const { loadConfig, readToken } = require('./config');
+const { loadConfig, readToken, timings } = require('./config');
 const { readJson, writeJson, statePath, stateDir } = require('./state');
 const { makeHerdr, socketPathFor } = require('./herdr');
 const { observe } = require('./observe');
@@ -16,11 +16,13 @@ const { collectUsage, usageAgents, emptyState } = require('./usage');
 const { agentChanges, watchPanes, keepDesired, releasedPanes, retiring, pruneRemoved, CONFIRM_MS } = require('./register');
 const sys = require('./sys');
 
-// herdr 0.8.2 accepts these as session-wide subscriptions; `pane.agent_status_changed` needs a pane_id,
-// so status changes reach the server on the next 30 s pass instead. `worktree.removed` arrives as
-// {event: "worktree_removed", data: {workspace_id, workspace?, worktree: {path, …}, forced}}; `pane.exited` as
-// {event: "pane_exited", data: {pane_id, workspace_id}} (the pane's process died; herdr removes the pane next).
-const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.closed', 'workspace.renamed', 'worktree.removed'];
+// Session-wide subscriptions (herdr 0.8.2 accepts them all). `workspace.metadata_updated` fires only when a
+// workspace's tokens change, so they reach the server within the debounce. Not subscribed: `pane.updated` fires on
+// every terminal title change (spinner titles would starve the debounce), and `pane.agent_status_changed` needs a
+// pane_id (and fires on title changes too), so status changes and pane tokens reach the server on the idle pass.
+// `worktree.removed` arrives as {event: "worktree_removed", data: {workspace_id, workspace?, worktree: {path, …}, forced}};
+// `pane.exited` as {event: "pane_exited", data: {pane_id, workspace_id}} (the pane's process died; herdr removes the pane next).
+const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.closed', 'workspace.renamed', 'workspace.metadata_updated', 'worktree.removed'];
 const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 30_000;  // spec §6.3
 const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel']);
 
@@ -29,6 +31,8 @@ const describe = (a) => `${a.type}:${a.name || a.label || a.pane_id || a.id}`;
 function main() {
   const log = (...a) => console.log(new Date().toISOString(), ...a);
   const cfg = loadConfig();
+  const knobs = timings(); // harness knobs; production sets none
+  const idlePassMs = knobs.idlePassMs ?? IDLE_PASS_MS;
   const token = readToken(cfg);
   const socketPath = socketPathFor(cfg.herdr_session);
   const herdr = makeHerdr({ socketPath });
@@ -108,6 +112,7 @@ function main() {
   process.on('SIGINT', () => stop(0, 'SIGINT'));
 
   log(`rostr-node up: node=${cfg.node_id} server=${cfg.server} herdr=${socketPath} session=${cfg.herdr_session} state=${stateDir()}`);
+  if (Object.values(knobs).some((v) => v !== undefined)) log(`timings from the environment: ${JSON.stringify(knobs)}`);
   request('startup');
 
   // One pass at a time; requests during a pass coalesce into one more pass.
@@ -120,7 +125,7 @@ function main() {
       while (again) { const next = again; again = null; await pass(next); }
     } finally {
       running = false;
-      idleTimer = setTimeout(() => request('timer'), IDLE_PASS_MS);
+      idleTimer = setTimeout(() => request('timer'), idlePassMs);
     }
   }
 
@@ -202,7 +207,7 @@ function main() {
       }
       const applied = await applyActions(plan.actions, {
         cli: herdr.cli, observed: snapshot.observed, workspaces: snapshot.workspaces,
-        desired: input.desired, bindings: input.bindings, backoff, log,
+        desired: input.desired, bindings: input.bindings, backoff, log, holdMs: knobs.holdMs, pollMs: knobs.detectPollMs,
       });
       bindings = applied.bindings;
       const ids = new Set(input.desired.map((d) => d.id));

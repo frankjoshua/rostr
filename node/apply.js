@@ -22,10 +22,13 @@ const isFreeShell = (info) => info?.shell_pid != null && info.foreground_process
   && (info.foreground_processes || []).every((p) => p.pid === info.shell_pid);
 
 // Execute reconcile actions in order. ctx: { cli, observed, workspaces, desired, bindings, backoff,
-// clock, sleep, waitMs, log }. observed/workspaces are this pass's snapshot (raw, not exit-adjusted).
+// clock, sleep, waitMs, pollMs, holdMs, log }. observed/workspaces are this pass's snapshot (raw, not exit-adjusted).
 // Returns { bindings, backoff, sessions: [{agent_id, session_id}], results: [{agent_id, type, detail}] }.
 async function applyActions(actions, ctx) {
-  const { cli, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), waitMs = DETECT_WAIT_MS, log = () => {} } = ctx;
+  const {
+    cli, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {},
+    waitMs = DETECT_WAIT_MS, pollMs = DETECT_POLL_MS, holdMs = HOLD_MS,
+  } = ctx;
   const out = { bindings: { ...ctx.bindings }, backoff: { ...ctx.backoff }, sessions: [], results: [] };
   const sessionOf = new Map((ctx.desired || []).map((d) => [d.id, d.session_id ?? null]));
   const panes = ctx.observed.map((p) => ({ pane_id: p.pane_id, workspace_id: p.workspace_id, cwd: p.cwd, kind: p.kind }));
@@ -38,7 +41,7 @@ async function applyActions(actions, ctx) {
       if (a.type === 'unbind') delete out.bindings[a.id];
       else if (a.type === 'hold') {
         const b = out.backoff[a.id];
-        out.backoff[a.id] = { until: Math.max(b?.until || 0, clock() + HOLD_MS), fails: b?.fails || 0, held: true };
+        out.backoff[a.id] = { until: Math.max(b?.until || 0, clock() + holdMs), fails: b?.fails || 0, held: true };
       } else if (a.type === 'release') delete out.backoff[a.id];
       else if (a.type === 'bind') out.bindings[a.id] = { pane_id: a.pane_id };
       else if (a.type === 'record_session') out.sessions.push({ agent_id: a.id, session_id: a.session_id });
@@ -120,16 +123,16 @@ async function applyActions(actions, ctx) {
     return { workspace_id: ws.workspace_id, pane_id: r.pane.pane_id };
   }
 
-  // ponytail: polls `agent list` every 3 s instead of listening for pane.agent_detected; the loop already
+  // ponytail: polls `agent list` every pollMs (3 s) instead of listening for pane.agent_detected; the loop already
   // holds the event socket and a second subscriber per launch buys nothing at this rate.
   // Returns the agent, EXITED when the pane's shell owns the foreground again, or null on timeout.
   async function waitForAgent(paneId, herdrKind) {
-    for (let waited = 0; ; waited += DETECT_POLL_MS) {
+    for (let waited = 0; ; waited += pollMs) {
       const found = (cli(['agent', 'list']).agents || []).find((x) => x.pane_id === paneId && x.agent === herdrKind);
       if (found) return found;
       if (waited > 0 && isFreeShell(cli(['pane', 'process-info', '--pane', paneId]).process_info)) return EXITED;
       if (waited >= waitMs) return null;
-      await sleep(DETECT_POLL_MS);
+      await sleep(pollMs);
     }
   }
 

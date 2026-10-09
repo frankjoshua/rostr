@@ -27,7 +27,8 @@ flowchart LR
 - **Registry.** Agents, the computers (nodes) that run them, and spaces that group them. Each agent
   has a kind (`claude`, `codex`, `pi`, `omp`), a folder, a launch profile, an optional workspace label
   and the last session it reported.
-- **Reconciler.** `rostr-node` runs next to herdr on every computer. On every herdr event and at
+- **Reconciler.** `rostr-node` runs next to herdr on every computer. On every herdr event it watches (panes
+  detected, exited or closed, workspaces closed or renamed, workspace tokens changed, worktrees removed) and at
   least every 30 s it compares what should run with what herdr shows, then launches, renames,
   relabels or relaunches. It resumes the recorded session, or continues the newest session in the
   folder when none was recorded. An agent that quits in a pane left open is relaunched there after
@@ -235,7 +236,8 @@ bound pane. herdr merges tokens across plugins and does not say which plugin wro
 read them: `herdr-workspace` or `herdr-pane` (a name set at both levels shows twice). Sorted by (source, name), at
 most 16 per source (the first 16 by name), so 32 in all; names match `^[a-z][a-z0-9_-]{0,31}$`, `text` is
 at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
-keeps its pane is `tokens_changed`.
+keeps its pane is `tokens_changed`. Workspace tokens reach rostr within seconds (herdr announces them); pane tokens,
+like agent status, on the node's next pass (at most 30 s).
 
 **Last active.** Agent views carry `last_active_at`: now while the agent is `working`, else the time of its latest `status_changed` to or from `working`, `null` when none is left in the event log.
 
@@ -490,12 +492,18 @@ remove`), the node has its agents retired and never relaunches them (the removed
 
 ```bash
 npm ci && npm test           # unit tests
-test/harness/run             # end-to-end scenarios in throwaway Docker containers
+test/harness/run             # end-to-end scenarios in throwaway Docker containers, all at once
+test/harness/run -j 1 exits  # the named scenarios; -j N: at most N at a time
 test/harness/run --shell     # a sandbox with its own herdr, rostr server and node
 ```
 
 The harness bind-mounts this computer's `herdr` binary and runs each scenario in its own container
-with fake agents and a fake Buzz bridge; it touches nothing else on the machine.
+with fake agents and a fake Buzz bridge; it touches nothing else on the machine. Each scenario's
+output goes to its own log; the runner prints a line per scenario as it finishes and the whole log of
+each failure. The harness shortens the node's timings through three environment variables the node
+reads once at start (unset in production, which keeps the defaults): `ROSTR_IDLE_PASS_MS` (the idle
+pass, 30000), `ROSTR_HOLD_MS` (the hold before relaunching an agent that quit in a pane left open,
+20000) and `ROSTR_DETECT_POLL_MS` (how often a launch checks whether herdr detected the agent, 3000).
 `test/harness/trial up|check|down` runs real agents (your `omp` and `claude` logins) in a separate
 herdr session and checks they survive a herdr kill. GitHub Actions runs the unit tests and the
 harness on every push and pull request.

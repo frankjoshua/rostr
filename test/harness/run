@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # rostr test harness. Each scenario runs in its own throwaway container (test/harness/Dockerfile): its own
 # herdr server, rostr server and rostr-node, fake agents and a fake Buzz bridge. Nothing it does can reach
-# this computer's herdr sessions, agents, Buzz bridges, systemd units or the live rostr server.
+# this computer's herdr sessions, agents, Buzz bridges, systemd units or the live rostr server, nor another
+# scenario: ports and paths are the container's own, so scenarios run side by side.
 #
-#   test/harness/run                  every scenario in test/harness/scenarios/
+#   test/harness/run                  every scenario in test/harness/scenarios/, all at once
 #   test/harness/run restart …        the named scenarios
+#   test/harness/run -j N …           at most N at a time (-j 1: one after another)
 #   test/harness/run --shell          a shell in a fresh harness: `setup; herdr_start` brings up the
 #                                     computer (see test/harness/lib.sh), `herdr`, `rostr`, `api` work
 #
-# herdr is the host's binary (static), bind-mounted, so scenarios run the version this computer runs.
+# Each scenario's output goes to its own log; a line per scenario as it finishes, and the whole log of
+# each failure. herdr is the host's binary (static), bind-mounted, so scenarios run the version this
+# computer runs.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 HERDR=$(readlink -f "$(command -v "${HERDR_BIN:-herdr}")")
+JOBS=0 # 0: all at once
+if [ "${1:-}" = -j ]; then JOBS=${2:?-j needs a number}; shift 2; fi
+[[ $JOBS =~ ^[0-9]+$ ]] || { echo "-j needs a number, got '$JOBS'" >&2; exit 2; }
 docker build -q -f "$ROOT/test/harness/Dockerfile" -t rostr-harness "$ROOT" >/dev/null
 RUN=(docker run --rm --init -v "$HERDR:/usr/local/bin/herdr:ro")
 
@@ -20,10 +27,29 @@ if [ "${1:-}" = --shell ]; then
 fi
 
 if [ $# -eq 0 ]; then set -- $(cd "$ROOT/test/harness/scenarios" && ls *.sh | sed 's/\.sh$//'); fi
+LOGS=$(mktemp -d -t rostr-harness.XXXXXX)
+declare -A NAME=() START=() # pid → scenario, start second
+# Containers are named, so an interrupted run removes the ones still running.
+trap 'trap - INT TERM; for s in "${NAME[@]}"; do docker rm -f "rostr-harness-$$-$s" >/dev/null 2>&1 || true; done; exit 130' INT TERM
+
 failed=()
+finish() { # wait for one scenario and report it
+  local pid rc=0
+  wait -n -p pid || rc=$?
+  local s=${NAME[$pid]} took=$((SECONDS - START[$pid]))
+  unset "NAME[$pid]" "START[$pid]"
+  if [ "$rc" = 0 ]; then echo "PASS $s (${took}s)"; else
+    failed+=("$s")
+    echo "FAIL $s (${took}s, exit $rc) — $LOGS/$s.log"; sed 's/^/  | /' "$LOGS/$s.log"
+  fi
+}
 for s in "$@"; do
-  echo "### $s"
-  if "${RUN[@]}" rostr-harness bash "/rostr/test/harness/scenarios/$s.sh"; then :; else failed+=("$s"); fi
+  while [ "$JOBS" -gt 0 ] && [ ${#NAME[@]} -ge "$JOBS" ]; do finish; done
+  "${RUN[@]}" --name "rostr-harness-$$-$s" rostr-harness bash "/rostr/test/harness/scenarios/$s.sh" >"$LOGS/$s.log" 2>&1 &
+  NAME[$!]=$s START[$!]=$SECONDS
 done
+while [ ${#NAME[@]} -gt 0 ]; do finish; done
+
+echo "### ${SECONDS}s wall, logs in $LOGS"
 if [ ${#failed[@]} -gt 0 ]; then echo "### FAILED: ${failed[*]}"; exit 1; fi
 echo "### all passed: $*"
