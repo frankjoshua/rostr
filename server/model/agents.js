@@ -34,7 +34,7 @@ function agentStatus(row, state, instance) {
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
 const DEFAULTS = { workspace_label: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
-  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens']);
+  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'last_active_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
 
 function agentsModel(ctx) {
@@ -76,18 +76,27 @@ function agentsModel(ctx) {
     });
   }
 
-  function view(caller, row, { detail = false } = {}) {
+  // When each agent last started or stopped working: the time of its latest status_changed event to or from
+  // `working` (null when none is left within event retention). One statement for any number of agents; per agent
+  // it walks the events_agent index from the newest event and stops at the first match.
+  const workedAt = db.prepare(`SELECT j.value agent_id, (SELECT at FROM events WHERE agent_id = j.value AND type = 'status_changed'
+    AND 'working' IN (json_extract(data, '$.old'), json_extract(data, '$.new')) ORDER BY seq DESC LIMIT 1) at FROM json_each(?) j`);
+  const lastWorked = (ids) => new Map(workedAt.all(JSON.stringify(ids)).map((r) => [r.agent_id, r.at]));
+
+  // `worked`: lastWorked's time for this row; `at`: the response's time (one per list, so working agents tie).
+  function view(caller, row, { detail = false, worked = lastWorked([row.id]).get(row.id), at = now() } = {}) {
     const node = m.nodeRow(row.node_id);
     const state = nodeState(node, clock());
     const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
       ? channelEntries(row)
       : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
     const instance = boundInstance(row);
+    const status = agentStatus(row, state, instance);
     return {
       ...desiredRow(row), reports_to: reportsToView(caller, row.reports_to), node_id: row.node_id, node_name: node.name,
       notes: row.notes, principal_id: row.principal_id, created_at: row.created_at, retired_at: row.retired_at,
-      status: agentStatus(row, state, instance), node_state: state, channels, links: parse(instance?.links) ?? {},
-      tokens: parse(instance?.tokens) ?? [],
+      status, node_state: state, channels, links: parse(instance?.links) ?? {},
+      tokens: parse(instance?.tokens) ?? [], last_active_at: status === 'working' ? at : worked,
     };
   }
 
@@ -150,7 +159,9 @@ function agentsModel(ctx) {
       && (!q.tag || parse(row.tags).includes(q.tag))
       && (!q.name || row.name === q.name)
       && visible(caller, row));
-    const agents = rows.map((row) => view(caller, row));
+    const worked = lastWorked(rows.map((row) => row.id));
+    const at = now();
+    const agents = rows.map((row) => view(caller, row, { worked: worked.get(row.id), at }));
     return { agents: q.status ? agents.filter((a) => a.status === q.status) : agents };
   }
 

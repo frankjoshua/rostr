@@ -26,6 +26,8 @@ const opKey = (method, p) => `${method.toUpperCase()} ${p}`;
 // Strict, except `required` in allOf/if-then branches that name properties declared beside them.
 const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
 ajv.addVocabulary(['openapi', 'info', 'servers', 'paths', 'components', 'security', 'tags', 'webhooks', 'externalDocs', 'jsonSchemaDialect']);
+// The server writes every time with Date#toISOString.
+ajv.addFormat('date-time', /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
 ajv.addSchema({ ...SPEC, $id: SPEC_ID });
 
 const seg = (s) => encodeURIComponent(String(s).replace(/~/g, '~0').replace(/\//g, '~1'));
@@ -275,6 +277,10 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual([detail.tokens, listed.agents[0].tokens], [tokens, tokens]);
   const twinView = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: twin.id } })).agent;
   assert.deepEqual([twinView.links, twinView.tokens], [{}, []]); // no bound pane
+  // working: active now; never worked: null (both validated as AgentView above)
+  assert.ok(Date.parse(detail.last_active_at) > Date.now() - 60_000);
+  assert.equal(twinView.last_active_at, null);
+  assert.equal(ajv.validate(`${SPEC_ID}${schemaOf('AgentView')}`, { ...detail, last_active_at: 'yesterday' }), false);
   const nodes = (await expect(200, 'GET', '/v1/nodes')).nodes;
   assert.deepEqual(nodes.map((n) => [n.name, n.may_sleep]), [['laptop', false], ['workstation', true]]);
   const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;

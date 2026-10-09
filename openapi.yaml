@@ -973,7 +973,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
         - type: object
-          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens]
+          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens, last_active_at]
           properties:
             reports_to: { $ref: '#/components/schemas/ReportsTo' }
             node_id: { type: string }
@@ -998,6 +998,13 @@ components:
                 them with `herdr workspace|pane report-metadata`), relayed uninterpreted for clients to show; `[]` when
                 there are none or no bound pane. They change with the workspace or pane (`tokens_changed`). Shown to everyone who may see
                 the agent; a token grants nothing.
+            last_active_at:
+              type: [string, 'null']
+              format: date-time
+              description: |
+                When the agent was last active, from the event log: the server's current time while its status is
+                `working`; otherwise the time of its latest `status_changed` event to or from `working`; `null` when
+                no such event is left within event retention.
     Tokens:
       description: |
         Display-only tokens, sorted by (source, name); at most 16 per source (the first 16 by name), 32 in all.

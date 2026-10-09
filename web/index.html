@@ -173,7 +173,7 @@ const pill = (text, cls = text) => h('span', { class: `pill s-${cls}` }, text);
 const ago = (iso) => {
   if (!iso) return 'never';
   const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
-  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
+  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`;
 };
 const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
@@ -297,17 +297,22 @@ function renderSummary() {
 function renderAgents() {
   const q = $('filter').value.trim().toLowerCase();
   const shown = state.agents.filter((a) => !q || [a.name, a.cwd, a.node_name, a.space_slug, a.kind].some((v) => String(v).toLowerCase().includes(q)));
-  const spaces = [...new Set(shown.map((a) => a.space_slug))].sort();
   if (!shown.length) return $('agents').replaceChildren(h('div', { class: 'panel empty' }, q ? `No agent matches “${q}”.` : 'No agents registered yet: rostr agent add …, or adopt a running pane.'));
-  $('agents').replaceChildren(...spaces.map((sp) => {
-    const rows = shown.filter((a) => a.space_slug === sp).sort((a, b) => a.name.localeCompare(b.name));
+  // Most recently active first (last_active_at, ISO so string order is time order; never active last), ties by name;
+  // a space by its most recently active agent, ties by slug.
+  const recent = (x, y) => ((y ?? '') > (x ?? '')) - ((y ?? '') < (x ?? ''));
+  const sorted = [...shown].sort((a, b) => recent(a.last_active_at, b.last_active_at) || a.name.localeCompare(b.name));
+  const spaces = [...new Set(sorted.map((a) => a.space_slug))].map((sp) => [sp, sorted.filter((a) => a.space_slug === sp)])
+    .sort(([sa, [a]], [sb, [b]]) => recent(a.last_active_at, b.last_active_at) || sa.localeCompare(sb));
+  $('agents').replaceChildren(...spaces.map(([sp, rows]) => {
     return h('div', { class: 'space' },
       h('h2', {}, sp, h('span', { class: 'meta', style: 'text-transform:none;letter-spacing:0;font-weight:400' }, `${rows.length}`)),
       h('ul', { class: 'rows panel' }, rows.map((a) => h('li', {
         tabindex: '0', role: 'button', 'aria-selected': String(state.selected === a.id),
         onclick: () => select(a.id), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(a.id); } },
       },
-      h('div', {}, pill(a.status.replace('_', ' '), a.status)),
+      h('div', {}, pill(a.status.replace('_', ' '), a.status),
+        a.status === 'working' ? h('div', { class: 'meta' }, 'active now') : a.last_active_at ? h('div', { class: 'meta', title: a.last_active_at }, ago(a.last_active_at)) : null),
       h('div', {}, h('div', { class: 'name' }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`,
         a.reports_to ? h('br') : null, a.reports_to ? `reports to ${reportsTo(a.reports_to)}` : null)),
       h('div', { class: 'meta' }, a.node_name, h('br'), a.workspace_label ? `label ${a.workspace_label}` : ''),
@@ -453,7 +458,7 @@ async function start(me) {
     await refresh();
     refreshHealth();
     follow();
-    setInterval(() => { refresh().catch(fatal); refreshHealth(); }, 10000); // nodes' "seen … ago" needs fresh last_seen_at
+    setInterval(() => { refresh().catch(fatal); refreshHealth(); }, 10000); // fresh last_seen_at; re-renders "… ago" times
   } catch (e) { fatal(e); }
 }
 

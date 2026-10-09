@@ -167,6 +167,35 @@ test('status: node_offline, missing, disabled, the bound instance status', () =>
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.status, 'working');
 });
 
+test('last_active_at: now while working, else the latest status_changed to or from working, null with none', () => {
+  const w = world();
+  const a = w.create();
+  const b = w.create({ name: 'b', space: 'personal' });
+  const c = w.create({ name: 'c' });
+  const status = (agent, old, nu) => w.model.tx(() => w.model.append({ type: 'status_changed', actor_id: w.office, node_id: w.office, agent_id: agent.id,
+    data: { old, new: nu, pane_id: 'w1:p1' } }));
+  const at = (ms, fn) => { w.clock.ms = ms; fn(); };
+  const active = () => Object.fromEntries(w.model.listAgents(w.alice()).agents.map((x) => [x.name, x.last_active_at]));
+  assert.deepEqual(active(), { CIO: null, b: null, c: null });
+  at(T0 + 1_000, () => status(a, 'missing', 'working'));
+  at(T0 + 2_000, () => status(b, 'missing', 'working'));
+  at(T0 + 3_000, () => status(a, 'working', 'idle'));
+  at(T0 + 4_000, () => status(a, 'idle', 'blocked'));                     // not involving working: ignored
+  at(T0 + 5_000, () => status(c, 'missing', 'idle'));
+  at(T0 + 6_000, () => w.model.tx(() => w.model.append({ type: 'tokens_changed', actor_id: w.office, agent_id: b.id, data: { old: 'working', new: [] } })));
+  // one statement per list: each agent its own latest working transition
+  assert.deepEqual(active(), { CIO: iso(T0 + 3_000), b: iso(T0 + 2_000), c: null });
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.last_active_at, iso(T0 + 3_000));
+  assert.equal(w.model.getAgent(w.alice(), c.id).agent.last_active_at, null);
+  // working (node online, bound instance working): the server's now at response time
+  w.clock.ms = T0 + 60_000;
+  w.db.prepare('UPDATE nodes SET connected = 1, last_seen_at = ? WHERE id = ?').run(iso(w.clock.ms), w.office);
+  w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, kind, status, agent_id, observed_at) VALUES (?, 'w1:p1', '{}', 'omp', 'working', ?, ?)`)
+    .run(w.office, c.id, iso(w.clock.ms));
+  assert.equal(w.model.getAgent(w.alice(), c.id).agent.last_active_at, iso(T0 + 60_000));
+  assert.equal(active().c, iso(T0 + 60_000));
+});
+
 test('nodeState thresholds', () => {
   assert.equal(nodeState({ connected: 1, last_seen_at: iso(T0 - 89_000) }, T0), 'online');
   assert.equal(nodeState({ connected: 0, last_seen_at: iso(T0 - 1_000) }, T0), 'stale');

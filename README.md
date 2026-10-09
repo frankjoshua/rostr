@@ -55,7 +55,8 @@ flowchart LR
   `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or a Tailscale login on the
   optional Tailscale listener behind `tailscale serve`. See [Access and grants](#access-and-grants) and
   [Security model](#security-model); terms are in the [Glossary](#glossary).
-- **Status page.** `GET /` serves a read-only page: every agent with its status, channels, links and tokens, the
+- **Status page.** `GET /` serves a read-only page: every agent with its status, how recently it was active, channels,
+  links and tokens (spaces and the agents in each ordered by most recent activity), the
   computers, copyable herdr commands, each agent's full `GET /v1/agents/:id` record as copyable JSON and the live event stream. Paste a token to use it, or open it through
   `tailscale serve` to be signed in by your Tailscale login.
 
@@ -235,6 +236,8 @@ read them: `herdr-workspace` or `herdr-pane` (a name set at both levels shows tw
 most 16 per source (the first 16 by name), so 32 in all; names match `^[a-z][a-z0-9_-]{0,31}$`, `text` is
 at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
 keeps its pane is `tokens_changed`.
+
+**Last active.** Agent views carry `last_active_at`: now while the agent is `working`, else the time of its latest `status_changed` to or from `working`, `null` when none is left in the event log.
 
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`,
 `agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
