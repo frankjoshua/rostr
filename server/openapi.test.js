@@ -216,8 +216,11 @@ test('responses conform to openapi.yaml', async (t) => {
 
   // -- agents
   const agentBody = (o = {}) => ({ space: 'work', name: 'reviewer', kind: 'claude', node: office.id, profile: 'claude', cwd: '/home/alice/src/app', ...o });
-  const reviewer = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ tags: ['review'], workspace_label: 'app' }) })).agent;
+  const artifacts = [{ url: 'https://example.net/artifacts/report/', metadata: { title: 'Report', custom: { tags: ['review'], score: 0.9 } } }];
+  const reviewer = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ tags: ['review'], workspace_label: 'app', artifacts }) })).agent;
+  assert.deepEqual(reviewer.artifacts, artifacts);
   const twin = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'twin', kind: 'omp', profile: 'omp', cwd: '/home/alice/src/twin' }) })).agent;
+  assert.deepEqual(twin.artifacts, []);
   const twin2 = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'twin', space: 'personal', kind: 'omp', profile: 'omp' }) })).agent;
   const ambiguous = await expect(409, 'GET', '/v1/agents/{ref}', { params: { ref: 'twin' } });
   assert.equal(ambiguous.error, 'ambiguous');
@@ -317,6 +320,8 @@ test('responses conform to openapi.yaml', async (t) => {
 
   // -- edits
   await expect(200, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { notes: 'reviews pull requests', tags: ['review', 'ci'] } });
+  assert.deepEqual((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id } })).agent.artifacts, artifacts);
+  await expect(400, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { artifacts: [{ url: 'javascript:alert(1)' }] } });
   await expect(200, 'PUT', '/v1/agents/{ref}', { params: { ref: twin2.id }, body: agentBody({ name: 'twin', space: 'personal', kind: 'omp', profile: 'omp', enabled: false }) });
   await expect(400, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { colour: 'red' } });
   await expect(200, 'POST', '/v1/agents/{ref}/retire', { params: { ref: twin2.id } });
@@ -335,8 +340,9 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.ok(asViewer.channels.every((c) => !('config' in c)), 'a viewer sees channel summaries');
   assert.deepEqual(asViewer.reports_to, { hidden: true });
   assert.deepEqual(asViewer.links, { web }, 'links are shown to viewers');
+  assert.deepEqual(asViewer.artifacts, artifacts);
   await expect(403, 'GET', '/v1/agents/{ref}/contact', { params: { ref: reviewer.id }, token: bob.token.token });
-  await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { notes: 'mine now' }, token: bob.token.token });
+  await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { artifacts: [] }, token: bob.token.token });
   const claimGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'claim', subject: { provider: 'tailscale', claim: 'domain', value: 'example.net' },
     role: 'viewer', object_type: 'space', object: { space: 'lab' }, expires_at: '2099-01-01T00:00:00Z' } })).grant;
   await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'principal', subject: { principal: bob.principal.id }, role: 'member',

@@ -32,7 +32,7 @@ function agentStatus(row, state, instance) {
 
 // Fields the API accepts on create/PUT/PATCH; keys a client may echo back from GET are ignored.
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
-const DEFAULTS = { workspace_label: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', notes: '' };
+const DEFAULTS = { workspace_label: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
   'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'last_active_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
@@ -97,6 +97,7 @@ function agentsModel(ctx) {
       notes: row.notes, principal_id: row.principal_id, created_at: row.created_at, retired_at: row.retired_at,
       status, node_state: state, channels, links: parse(instance?.links) ?? {},
       tokens: parse(instance?.tokens) ?? [], last_active_at: status === 'working' ? at : worked,
+      artifacts: parse(row.artifacts),
     };
   }
 
@@ -206,6 +207,19 @@ function agentsModel(ctx) {
         case 'tags':
           if (!Array.isArray(v) || !v.every((t) => typeof t === 'string' && t && t.length <= 64)) fail('bad_request', 'tags must be an array of strings');
           out.tags = JSON.stringify([...new Set(v)]); break;
+        case 'artifacts':
+          if (!Array.isArray(v)) fail('bad_request', 'artifacts must be an array of {url, metadata} records');
+          out.artifacts = JSON.stringify(v.map((artifact) => {
+            if (!isObject(artifact) || Object.keys(artifact).some((k) => !['url', 'metadata'].includes(k))) {
+              fail('bad_request', 'each artifact must be a {url, metadata} record');
+            }
+            const { url, metadata = {} } = artifact;
+            if (typeof url !== 'string' || url.length > 2048 || !/^https?:\/\//.test(url) || !URL.canParse(url)) {
+              fail('bad_request', 'artifact url must be an absolute http(s) URL of at most 2048 characters');
+            }
+            if (!isObject(metadata)) fail('bad_request', 'artifact metadata must be a JSON object');
+            return { url, metadata };
+          })); break;
         case 'notes': if (typeof v !== 'string') fail('bad_request', 'notes must be a string'); out.notes = v; break;
         case 'reports_to': // a ref, resolved by reportsToTarget; the object GET returns is an echo and ignored
           if (v === null || typeof v === 'string') out.reports_to = v;
@@ -232,8 +246,8 @@ function agentsModel(ctx) {
     const p = m.insertPrincipal('agent', cols.name, callerId(caller));
     const row = { ...DEFAULTS, session_id: null, reports_to: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
     db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, launcher, profile, cwd, workspace_label, session_id, resume,
-      relaunch_on_exit, enabled, tags, notes, revision, principal_id, created_at, reports_to) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
-      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @notes, @revision, @principal_id, @created_at, @reports_to)`).run(row);
+      relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
+      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to)`).run(row);
     const stored = agentRow(row.id);
     m.append({ type: eventType, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { ...eventData, agent: desiredRow(stored) } });
     if (stored.reports_to) reportsToEvent(stored, null, callerId(caller), reportsToData);
@@ -263,7 +277,7 @@ function agentsModel(ctx) {
     if (next.node_id !== row.node_id) requirePlacement(caller, next.space_id, next.node_id);
     const changes = {};
     for (const k of Object.keys(cols)) {
-      if (next[k] !== row[k]) changes[k] = k === 'tags' ? { old: parse(row[k]), new: parse(next[k]) } : { old: row[k], new: next[k] };
+      if (next[k] !== row[k]) changes[k] = ['tags', 'artifacts'].includes(k) ? { old: parse(row[k]), new: parse(next[k]) } : { old: row[k], new: next[k] };
     }
     if (!Object.keys(changes).length) return { agent: view(caller, row, { detail: true }) };
     const { reports_to: reportsTo, ...fields } = changes;

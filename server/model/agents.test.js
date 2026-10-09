@@ -128,6 +128,48 @@ test('patch: moving to another node needs placement there; the event names both 
   assert.deepEqual(JSON.parse(ev.data).changes.node_id, { old: w.office, new: w.laptop });
 });
 
+test('artifacts: flexible metadata, replacement and clearing, viewer access, and agent lifetime', () => {
+  const w = world();
+  const artifacts = [
+    { url: 'https://example.net/report/?version=1#results', metadata: { title: 'Report', tags: ['experiment'], details: { score: 0.8, passed: true }, extra: null } },
+    { url: 'http://example.net/demo/', metadata: {} },
+  ];
+  const a = w.create({ artifacts: [artifacts[0], { url: artifacts[1].url }] });
+  assert.deepEqual(a.artifacts, artifacts);
+  const viewer = w.person('reader', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  assert.deepEqual(w.model.getAgent(viewer.caller(), a.id).agent.artifacts, artifacts);
+  assert.deepEqual(w.model.listAgents(viewer.caller()).agents[0].artifacts, artifacts);
+  assert.equal(codeOf(() => w.model.updateAgent(viewer.caller(), a.id, { artifacts: [] })), 'forbidden');
+  assert.deepEqual(w.model.updateAgent(w.alice(), a.id, { notes: 'kept' }).agent.artifacts, artifacts);
+  const replacement = [{ url: 'https://example.net/new/', metadata: { arbitrary: [1, { nested: 'value' }] } }];
+  const changed = w.model.updateAgent(w.alice(), a.id, { artifacts: replacement }).agent;
+  assert.deepEqual(changed.artifacts, replacement);
+  assert.deepEqual(JSON.parse(w.events('agent_changed').at(-1).data).changes.artifacts, { old: artifacts, new: replacement });
+  assert.equal(w.model.updateAgent(w.alice(), a.id, { artifacts: replacement }).agent.revision, changed.revision);
+  assert.deepEqual(w.model.updateAgent(w.alice(), a.id, { artifacts: [] }).agent.artifacts, []);
+  w.model.updateAgent(w.alice(), a.id, { artifacts: replacement });
+  assert.deepEqual(w.model.updateAgent(w.alice(), a.id, w.body(), { replace: true }).agent.artifacts, []);
+  w.model.updateAgent(w.alice(), a.id, { artifacts: replacement });
+  assert.deepEqual(w.model.retireAgent(w.alice(), a.id).agent.artifacts, replacement);
+  assert.deepEqual(w.model.getAgent(w.alice(), a.id).agent.artifacts, replacement);
+  w.db.close();
+});
+
+test('artifacts: malformed pointers or metadata reject the whole update without changing stored artifacts', () => {
+  const w = world();
+  const artifacts = [{ url: 'https://example.net/report/', metadata: { title: 'Report' } }];
+  const a = w.create({ artifacts });
+  for (const invalid of [null, {}, ['https://example.net/'], [null], [{}], [{ url: 1 }],
+    [{ url: '/relative' }], [{ url: 'https://' }], [{ url: 'javascript:alert(1)' }],
+    [{ url: 'https://example.net/', metadata: null }], [{ url: 'https://example.net/', metadata: [] }],
+    [{ url: 'https://example.net/', metadata: 'title' }], [{ url: 'https://example.net/', unknown: true }]]) {
+    assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { artifacts: invalid })), 'bad_request');
+  }
+  assert.deepEqual(w.model.getAgent(w.alice(), a.id).agent.artifacts, artifacts);
+  assert.equal(w.events('agent_changed').length, 0);
+  w.db.close();
+});
+
 test('put replaces: optional fields fall back to defaults; required fields are required', () => {
   const w = world();
   const a = w.create({ tags: ['x'], notes: 'n', workspace_label: 'cio' });

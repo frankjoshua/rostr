@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS agents (
   relaunch_on_exit INTEGER NOT NULL DEFAULT 1,
   enabled INTEGER NOT NULL DEFAULT 1,
   tags TEXT NOT NULL DEFAULT '[]',
+  artifacts TEXT NOT NULL DEFAULT '[]',
   notes TEXT NOT NULL DEFAULT '',
   revision INTEGER NOT NULL DEFAULT 1,
   principal_id TEXT NOT NULL REFERENCES principals(id),
@@ -161,6 +162,7 @@ CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
 // Columns added after a release: CREATE TABLE IF NOT EXISTS leaves an older table as it was, so each is
 // added on open when missing. Nullable or with a constant default: SQLite allows that ALTER with foreign keys on.
 const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'], ['instances', 'links', 'TEXT'], ['instances', 'tokens', 'TEXT'],
+  ['agents', 'artifacts', "TEXT NOT NULL DEFAULT '[]'"],
   ['nodes', 'may_sleep', 'INTEGER NOT NULL DEFAULT 0']];
 
 function openDb(path = ':memory:') {

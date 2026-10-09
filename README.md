@@ -192,10 +192,11 @@ environment wins per key), so scripts and agents need no exported secret. The to
 server identifies you otherwise: through `tailscale serve`, your Tailscale login does.
 `rostr me` prints who you are (principal, Tailscale login) and your grants (`--json`: `GET /v1/me`).
 `rostr get <path>` prints any JSON `GET` (`/health`, `/v1/nodes`, `'/v1/events?agent=reviewer'`) with those credentials.
-`rostr agent show` prints an agent with its status, last activity, tokens, links and channels.
+`rostr agent show` prints an agent with its status, last activity, tokens, links, artifact pointers and channels.
 `rostr usage --since 7d --by agent,model` prints tokens and cost per group with a total.
 `rostr agent edit dev --reports-to CTO` records who an agent reports to (an agent, or a person's principal
 id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
+`rostr agent add|edit … --artifacts '<json array>'` stores artifact pointers with flexible metadata; `[]` clears the list.
 `bin/rostr --help` lists the options. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden,
 64 usage (also: no `ROSTR_URL` in the environment or `cli.env`).
 
@@ -247,6 +248,22 @@ most 16 per source (the first 16 by name), so 32 in all; names match `^[a-z][a-z
 at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
 keeps its pane is `tokens_changed`. Workspace tokens reach rostr within seconds (herdr announces them); pane tokens,
 like agent status, on the node's next pass (at most 10 s).
+
+**Artifacts.** Agent views carry `artifacts`: an ordered list of `{url, metadata}` records, default `[]`.
+Each `url` is an absolute http(s) URL of at most 2048 characters. `metadata` is a free-form JSON object;
+omitted metadata becomes `{}`. Nested objects, arrays and any metadata keys are kept as supplied.
+The records belong to the agent, not its current pane: they survive node disconnects, relaunches and retirement.
+Everyone who may see the agent can read them; the target URL still decides its own access.
+Set them on create, PUT or PATCH with the usual `operator` permission. A supplied list replaces the whole
+list, `[]` clears it, an omitted field on PATCH leaves it alone, and an omitted field on PUT resets it to `[]`.
+Changes use the existing `agent_changed` event (`data.changes.artifacts` has `old` and `new` arrays).
+rostr stores only pointers and metadata; it never fetches, uploads, publishes or discovers artifact content.
+
+```bash
+rostr agent edit reviewer --artifacts '[{"url":"https://example.net/artifacts/report/","metadata":{"title":"Report","kind":"html","tags":["experiment"]}}]'
+rostr agent show reviewer --json
+rostr agent edit reviewer --artifacts '[]'
+```
 
 **Last active.** Agent views carry `last_active_at`: now while the agent is `working`, else the time of its latest `status_changed` to or from `working`, `null` when none is left in the event log.
 

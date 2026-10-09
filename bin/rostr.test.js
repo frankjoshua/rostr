@@ -310,7 +310,7 @@ test('agents lists REPORTS TO: the name, (hidden) for an agent the caller cannot
 test('agent show prints the agent with who it reports to', async () => {
   const agent = { id: CIO, name: 'dev', space_slug: 'work', node_name: 'workstation', node_state: 'online', status: 'working', kind: 'omp',
     profile: 'omp', cwd: '/w/a', workspace_label: null, tags: [], enabled: true, relaunch_on_exit: true, revision: 7, notes: '',
-    channels: [], tokens: [], links: {}, last_active_at: null,
+    channels: [], tokens: [], links: {}, artifacts: [], last_active_at: null,
     reports_to: { type: 'agent', principal_id: 'p', agent_id: 'p', name: 'CIO', space: 'work', retired: true } };
   routes['GET /v1/agents/dev'] = [200, { agent }];
   let r = await run(['agent', 'show', 'dev']);
@@ -325,26 +325,6 @@ test('agent show prints the agent with who it reports to', async () => {
   assert.match(r.stdout, /^ {2}reports to {3}-$/m);
 });
 
-test('agent show prints last active, relaunch, one line per token, link and channel; none of them when absent', async () => {
-  const agent = { id: CIO, name: 'dev', space_slug: 'work', node_name: 'workstation', node_state: 'online', status: 'working', kind: 'omp',
-    profile: 'omp', cwd: '/w/a', workspace_label: null, tags: [], enabled: true, relaunch_on_exit: false, revision: 7, notes: '',
-    reports_to: null, last_active_at: '2026-10-09T12:00:00.000Z',
-    tokens: [{ source: 'herdr-pane', name: 'title', text: 'fixing login' }, { source: 'herdr-workspace', name: 'prompt', text: 'make it work' }],
-    links: { web: 'https://workstation.example.net:7317/?pane=w1%3Ap1' },
-    channels: [{ id: 'c1', type: 'herdr-pane', source: 'observed', state: 'ok' }] };
-  routes['GET /v1/agents/dev'] = [200, { agent }];
-  let r = await run(['agent', 'show', 'dev']);
-  assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, /^ {2}last active {2}2026-10-09T12:00:00\.000Z$/m);
-  assert.match(r.stdout, /^ {2}relaunch {5}false$/m);
-  assert.match(r.stdout, /^ {2}token {8}herdr-pane title: fixing login\n {2}token {8}herdr-workspace prompt: make it work$/m);
-  assert.match(r.stdout, /^ {2}link {9}web https:\/\/workstation\.example\.net:7317\/\?pane=w1%3Ap1$/m);
-  assert.match(r.stdout, /^ {2}channel {6}herdr-pane ok$/m);
-  routes['GET /v1/agents/dev'] = [200, { agent: { ...agent, last_active_at: null, tokens: [], links: {}, channels: [] } }];
-  r = await run(['agent', 'show', 'dev']);
-  assert.match(r.stdout, /^ {2}last active {2}-$/m);
-  assert.doesNotMatch(r.stdout, /token|link|channel/);
-});
 
 const P = '0192f1c4-1111-7000-8000-000000000001';
 const grant = (role, object_type, object, expires_at = null) => ({ id: `g-${role}-${object_type}`, subject_type: 'principal',

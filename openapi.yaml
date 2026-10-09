@@ -973,12 +973,13 @@ components:
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
         - type: object
-          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens, last_active_at]
+          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens, artifacts, last_active_at]
           properties:
             reports_to: { $ref: '#/components/schemas/ReportsTo' }
             node_id: { type: string }
             node_name: { type: string }
             notes: { type: string }
+            artifacts: { $ref: '#/components/schemas/Artifacts' }
             principal_id: { type: string, description: The agent's own principal (grants may name it). }
             created_at: { type: string }
             retired_at: { type: [string, 'null'] }
@@ -1027,6 +1028,22 @@ components:
       maxProperties: 8
       propertyNames: { pattern: '^[a-z][a-z0-9_-]{0,31}$' }
       additionalProperties: { type: string, pattern: '^https?://', maxLength: 2048 }
+    Artifacts:
+      description: |
+        Stored artifact pointers, in caller-supplied order. The agent retains them independently of its pane
+        or node connection, including after retirement. Everyone who may see the agent sees these records;
+        a pointer grants no access to its target. rostr never fetches or hosts the artifact content.
+        Each URL is absolute http(s), at most 2048 characters. Metadata is an opaque JSON object with any
+        keys and nested JSON values; omitted metadata becomes `{}`. No metadata keys are reserved.
+      type: array
+      default: []
+      items:
+        type: object
+        additionalProperties: false
+        required: [url]
+        properties:
+          url: { type: string, pattern: '^https?://', maxLength: 2048 }
+          metadata: { type: object, additionalProperties: true, default: {} }
     Agent:
       description: An agent in a list; channels are summaries.
       type: object
@@ -1081,6 +1098,9 @@ components:
             node retires it (`agent_retired` reason `exited`). A herdr stop, kill or restart, or an end the node did
             not watch, brings every agent back either way. Agents a node registers by itself are created with false.
         tags: { type: array, items: { type: string, minLength: 1, maxLength: 64 }, default: [] }
+        artifacts:
+          $ref: '#/components/schemas/Artifacts'
+          description: Replaces the entire stored artifact list; `[]` clears it. Omitted on PATCH, unchanged; omitted on PUT, reset to `[]`.
         notes: { type: string, default: '' }
         reports_to:
           description: |

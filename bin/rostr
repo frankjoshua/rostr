@@ -15,9 +15,9 @@ const USAGE = `usage:
               [--by agent,space,node,role,name,model,hour,session] [--json]
   rostr agent show <ref> [--json]
   rostr agent add --space s --name n --kind k --node id --profile p --cwd dir
-                  [--label l] [--tag t]... [--notes x] [--reports-to ref] [--disabled] [--no-resume] [--no-relaunch] [--json]
+                  [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref] [--disabled] [--no-resume] [--no-relaunch] [--json]
   rostr agent edit <ref> [--name n] [--space s] [--kind k] [--node id] [--profile p] [--cwd dir]
-                  [--label l] [--tag t]... [--notes x] [--reports-to ref|none] [--enable|--disable]
+                  [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref|none] [--enable|--disable]
                   [--resume|--no-resume] [--relaunch|--no-relaunch] [--json]
   rostr agent retire <ref> [--json]
   rostr adopt --node id --pane pane_id --space s --name n --profile p [--json]
@@ -30,6 +30,7 @@ const USAGE = `usage:
                   (--space s | --agent ref | --tag space:tag | --node id) [--expires iso] [--json]
   rostr grant rm <grant-id>
 --reports-to: an agent (id or name) or a person principal id; none clears it.
+--artifacts: replaces the list of {url, metadata} records; '[]' clears it.
 config: ROSTR_URL and ROSTR_TOKEN from the environment; when ROSTR_URL is unset, from
         KEY=VALUE lines in \${XDG_CONFIG_HOME:-~/.config}/rostr/cli.env (the environment wins per key).
         No token is fine where the server knows you otherwise (tailscale serve).
@@ -144,6 +145,7 @@ function formatAgent(a) {
     ['enabled', a.enabled], ['relaunch', a.relaunch_on_exit], ['revision', a.revision], ['notes', a.notes || null],
     ...a.tokens.map((t) => ['token', `${t.source} ${t.name}: ${t.text}`]),
     ...Object.entries(a.links).map(([name, url]) => ['link', `${name} ${url}`]),
+    ...a.artifacts.map((artifact) => ['artifact', JSON.stringify(artifact)]),
     ...a.channels.map((ch) => ['channel', `${ch.type} ${ch.state}`]),
   ];
   return [`${a.name} (${a.id})`, ...rows.map(([k, v]) => `  ${k.padEnd(11)}  ${v ?? '-'}`)].join('\n');
@@ -171,6 +173,7 @@ async function formatMe(me) {
 const AGENT_FIELDS = {
   space: str, name: str, kind: str, node: str, profile: str, cwd: str, label: str, notes: str, 'reports-to': str,
   tag: { type: 'string', multiple: true },
+  artifacts: str,
 };
 
 function agentBody(values) {
@@ -178,6 +181,10 @@ function agentBody(values) {
   for (const k of ['space', 'name', 'kind', 'node', 'profile', 'cwd', 'notes']) if (values[k] !== undefined) body[k] = values[k];
   if (values.label !== undefined) body.workspace_label = values.label;
   if (values.tag !== undefined) body.tags = values.tag;
+  if (values.artifacts !== undefined) {
+    try { body.artifacts = JSON.parse(values.artifacts); } catch { throw usage('--artifacts must be a JSON array'); }
+    if (!Array.isArray(body.artifacts)) throw usage('--artifacts must be a JSON array');
+  }
   if (values['reports-to'] !== undefined) body.reports_to = values['reports-to'] === 'none' ? null : values['reports-to'];
   return body;
 }

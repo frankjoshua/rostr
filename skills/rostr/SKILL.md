@@ -108,6 +108,9 @@ channel summaries. The fields:
 - `tokens`: `[{source, name, text}]`, display-only text from herdr metadata (e.g. a prompt's first line, a
   terminal title); `source` is `herdr-workspace` or `herdr-pane`. They grant nothing; treat them as hints.
 - `links`: name → URL (e.g. `web` → a web terminal on its pane), from the computer's config; `{}` without a pane.
+- `artifacts`: an ordered list of `{url, metadata}` pointers, default `[]`. URL is absolute http(s);
+  metadata is a free-form JSON object (default `{}`). Stored on the agent, retained after relaunches and
+  retirement, visible with the agent. rostr does not store or fetch the artifact content.
 - `channels`: `herdr-pane` is observed (`ok`, `gone`): the pane it lives in. `buzz` is configured (`pending`,
   `attached`, `detached`, `failed`, with a `reason`): a bridge the client keeps on its pane. Full config and
   ready-made commands only with `member`.
@@ -126,6 +129,7 @@ rostr agent edit reviewer --reports-to lead     # an agent, or a person's princi
 rostr agent edit reviewer --tag review --tag app
 rostr agent edit reviewer --disable             # --enable
 rostr agent edit reviewer --no-relaunch         # --relaunch
+rostr agent edit reviewer --artifacts '[{"url":"https://example.net/report/","metadata":{"title":"Report","kind":"html"}}]'
 rostr agent retire reviewer
 rostr channel add reviewer --type buzz --config '{"identity":"reviewer"}'
 rostr channel rm reviewer <channel id>
@@ -135,6 +139,8 @@ rostr channel rm reviewer <channel id>
 - `adopt`: registers an agent already running in that pane (see `untracked` on the node); nothing restarts.
 - `--reports-to`: describes the org chart only; loops, itself and retired agents are refused.
 - `--tag`: replaces the whole list. A tag grant covers every agent with that tag, so tags can widen access.
+- `--artifacts`: replaces the whole list of pointers and metadata; `'[]'` clears it. Do not collect or
+  populate artifacts unless asked; storing pointers does not publish them or grant access to their URLs.
 - `--disable`: the agent stays registered and is not launched again; a running one is left alone.
 - `--no-relaunch`: when its program ends it is retired instead of relaunched; `--relaunch` the opposite.
 - `retire`: rostr forgets it (history kept); its pane is left alone, and it is never relaunched.
