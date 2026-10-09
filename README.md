@@ -29,7 +29,7 @@ flowchart LR
   and the last session it reported.
 - **Reconciler.** `rostr-node` runs next to herdr on every computer. On every herdr event it watches (panes
   detected, exited or closed, workspaces closed or renamed, workspace tokens changed, worktrees removed) and at
-  least every 30 s it compares what should run with what herdr shows, then launches, renames,
+  least every 10 s it compares what should run with what herdr shows, then launches, renames,
   relabels or relaunches. It resumes the recorded session, or continues the newest session in the
   folder when none was recorded. An agent that quits in a pane left open is relaunched there after
   20 s, so you can restart it by hand first; an agent with `relaunch_on_exit` false is retired instead.
@@ -237,7 +237,7 @@ read them: `herdr-workspace` or `herdr-pane` (a name set at both levels shows tw
 most 16 per source (the first 16 by name), so 32 in all; names match `^[a-z][a-z0-9_-]{0,31}$`, `text` is
 at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
 keeps its pane is `tokens_changed`. Workspace tokens reach rostr within seconds (herdr announces them); pane tokens,
-like agent status, on the node's next pass (at most 30 s).
+like agent status, on the node's next pass (at most 10 s).
 
 **Last active.** Agent views carry `last_active_at`: now while the agent is `working`, else the time of its latest `status_changed` to or from `working`, `null` when none is left in the event log.
 
@@ -438,7 +438,7 @@ repo = true                          # optional: a worktree of a registered agen
 web = "https://workstation.example.net:7317/?pane={pane_id}"
 ```
 
-Token usage: every 30 s pass the node reads the new lines of each bound agent's own session files
+Token usage: every 10 s pass the node reads the new lines of each bound agent's own session files
 (omp: `~/.omp/agent/sessions`, with advisors and subagents; Claude Code: `projects/` in the profile's
 `CLAUDE_CONFIG_DIR` or `~/.claude`; Codex: `sessions/` in `CODEX_HOME` or `~/.codex`) and reports only
 numbers: tokens and cost per session, role, model and hour. omp records its own cost; Claude Code and
@@ -502,7 +502,7 @@ with fake agents and a fake Buzz bridge; it touches nothing else on the machine.
 output goes to its own log; the runner prints a line per scenario as it finishes and the whole log of
 each failure. The harness shortens the node's timings through three environment variables the node
 reads once at start (unset in production, which keeps the defaults): `ROSTR_IDLE_PASS_MS` (the idle
-pass, 30000), `ROSTR_HOLD_MS` (the hold before relaunching an agent that quit in a pane left open,
+pass, 10000), `ROSTR_HOLD_MS` (the hold before relaunching an agent that quit in a pane left open,
 20000) and `ROSTR_DETECT_POLL_MS` (how often a launch checks whether herdr detected the agent, 3000).
 `test/harness/trial up|check|down` runs real agents (your `omp` and `claude` logins) in a separate
 herdr session and checks they survive a herdr kill. GitHub Actions runs the unit tests and the

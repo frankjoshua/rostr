@@ -23,7 +23,7 @@ const sys = require('./sys');
 // `worktree.removed` arrives as {event: "worktree_removed", data: {workspace_id, workspace?, worktree: {path, …}, forced}};
 // `pane.exited` as {event: "pane_exited", data: {pane_id, workspace_id}} (the pane's process died; herdr removes the pane next).
 const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.closed', 'workspace.renamed', 'workspace.metadata_updated', 'worktree.removed'];
-const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 30_000;  // spec §6.3
+const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 10_000;  // spec §6.3; herdr announces no session-wide status change, so this bounds status lag
 const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel']);
 
 const describe = (a) => `${a.type}:${a.name || a.label || a.pane_id || a.id}`;
