@@ -6,6 +6,7 @@ const TOML = require('smol-toml');
 const { isKind } = require('../shared/kinds');
 const { LINK_NAME_RE, MAX_LINKS, PLACEHOLDERS, startsHttp, placeholdersIn } = require('../shared/links');
 const { nodeSession } = require('./herdr');
+const { getChannelType } = require('./channels');
 
 const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'may_sleep', 'profiles', 'channels', 'usage', 'register', 'links']);
 const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
@@ -56,13 +57,15 @@ function loadConfig(file, session = nodeSession()) {
       env: Object.fromEntries(Object.entries(env).map(([k, v]) => [k, expandHome(v)])),
     };
   }
-  // [channels.<type>]: settings handed to that channel plug-in as they are (spec §6.2, §7).
+  // [channels.<type>]: settings handed to that channel plug-in as they are (spec §6.2, §7); a plug-in with
+  // validateSettings checks its own.
   const channels = {};
   if (raw.channels !== undefined && !isTable(raw.channels)) bad('channels must be tables [channels.<type>]');
   else {
     for (const [type, settings] of Object.entries(raw.channels || {})) {
-      if (isTable(settings)) channels[type] = { ...settings }; // smol-toml tables have a null prototype
-      else bad(`channels.${type} must be a table [channels.${type}]`);
+      if (!isTable(settings)) { bad(`channels.${type} must be a table [channels.${type}]`); continue; }
+      channels[type] = { ...settings }; // smol-toml tables have a null prototype
+      try { getChannelType(type)?.validateSettings?.(channels[type]); } catch (e) { bad(`channels.${type}: ${e.message}`); }
     }
   }
   // [usage.prices."<model>"]: what node/usage prices tokens at when the agent's own files carry no cost.

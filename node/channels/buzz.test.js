@@ -4,54 +4,66 @@ const buzz = require('./buzz');
 
 const HOME = '/home/u';
 const PANE = 'w6J:p1';
-const MARKS = `${HOME}/.local/state/herdr/plugins/herdr-buzz`;
-const MARK = `${MARKS}/w6J_p1`;
+const STATE = `${HOME}/.local/state/herdr/plugins/herdr-buzz`;
 const BRIDGE = `${HOME}/herdr-buzz/bin/bridge`;
 const ID_FILE = `${HOME}/.config/buzz-acp/agents/CTO.env`;
-const HERDR_BUZZ = `${HOME}/herdr-buzz/bin/herdr-buzz`;
 const NPUB = 'npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m';
-// /proc/<pid>/cmdline as sys.cmdline returns it: every argv word followed by a space.
-const bridgeCmd = (pane) => `${HERDR_BUZZ} CTO ${pane} chan-1 `;
-const TAIL = ['env', `HERDR_PLUGIN_STATE_DIR=${MARKS}`, 'BUZZ_AGENT_NAME=CTO', `PATH=${HOME}/.local/bin:/usr/bin`, BRIDGE, 'attach', PANE];
+const ENV = (identity = 'CTO', state = STATE) => ['env', `HERDR_PLUGIN_STATE_DIR=${state}`, ...(identity ? [`BUZZ_AGENT_NAME=${identity}`] : []), `PATH=${HOME}/.local/bin:/usr/bin`];
+const TAIL = [...ENV(), BRIDGE, 'attach', PANE];
+const STATUS = [...ENV(), BRIDGE, 'status', PANE];
 
-// Fake sys: files and processes are plain objects; every call is logged in order.
-// Defaults: the node runs in herdr.service's cgroup (the startup hook starts it from the herdr server),
-// and `bridge attach` starts pid 5151 on the pane and writes the mark.
+// `bridge status <pane>` answers as herdr-buzz's does: line 1 the state, then agent, channel and log.
+const ran = (stdout, o = {}) => ({ status: 0, stdout, stderr: '', ...o });
+const said = (state, agent = 'CTO', channel = 'chan-1') => ran(`${state}\nagent: ${agent}\nchannel: ${channel}\nlog: ${STATE}/w6J_p1.log\n`);
+
+// Fake sys: every run and sleep is logged in order. The bridge on the pane starts in `bridge` (detached);
+// `bridge attach` attaches it unless `attach` says otherwise; `status` (a list, the last answer repeats)
+// overrides what `bridge status` answers. The node runs in herdr.service's cgroup (the startup hook starts it
+// from the herdr server).
 const CGROUP = '/proc/self/cgroup';
 const IN_UNIT = (unit) => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`;
-function fakeSys({ files: given = {}, procs = {}, attach } = {}) {
+function fakeSys({ files: given = {}, bridge = 'detached', status = null, attach = null, env = {} } = {}) {
   const files = { [CGROUP]: IN_UNIT('herdr.service'), ...given };
   const log = [];
-  const startBridge = () => { files[MARK] = '5151\n'; procs[5151] = bridgeCmd(PANE); return { status: 0, stdout: '', stderr: '' }; };
   const sys = {
-    env: { HOME, PATH: '/usr/bin' },
+    env: { HOME, PATH: '/usr/bin', ...env },
     now: () => 1_700_000_000_999,
-    readFile: (p) => (p in files ? files[p] : null),
-    exists: (p) => p in files,
-    writeFile: (p, text) => { log.push(['write', p, text]); files[p] = text; },
-    pidAlive: (pid) => pid in procs,
-    cmdline: (pid) => procs[pid] ?? null,
-    listDir: (dir) => Object.keys(files).filter((f) => f.startsWith(`${dir}/`)).map((f) => f.slice(dir.length + 1)),
+    readFile: (p) => { log.push(['read', p]); return p in files ? files[p] : null; },
+    sleep: (ms) => log.push(['sleep', ms]),
     run: (argv) => {
       log.push(['run', argv]);
-      if (argv.includes('attach')) return (attach || startBridge)();
-      return { status: 0, stdout: '', stderr: '' };
+      const cmd = argv.at(-2);
+      if (cmd === 'attach') {
+        if (attach) return attach();
+        bridge = 'attached';
+      }
+      if (cmd === 'status') return status ? (status.length > 1 ? status.shift() : status[0]) : said(bridge);
+      if (cmd === 'detach') bridge = 'detached';
+      return ran('');
     },
   };
-  return { sys, log, files, procs };
+  return { sys, log, files };
 }
 const ctx = (sys, o = {}) => ({
   agent: { id: 'id-cto' }, instance: { pane_id: PANE, workspace_id: 'w6J' }, herdrName: 'cto',
   config: { identity: 'CTO' }, settings: { bridge: '~/herdr-buzz/bin/bridge' }, node: { name: 'workstation', ssh_target: null }, sys, ...o,
 });
 const runs = (log) => log.filter((e) => e[0] === 'run').map((e) => e[1]);
+const sleeps = (log) => log.filter((e) => e[0] === 'sleep').map((e) => e[1]);
 const PINNED = { [ID_FILE]: 'BUZZ_PUBLIC_KEY=abc\nBUZZ_CHANNEL=chan-1\n' };
 
-test('buzz is a configured channel type with status, attach and detach', () => {
+test('buzz is a configured channel type with status, attach, detach, observe and stoppedByHand', () => {
   assert.equal(buzz.id, 'buzz');
   assert.equal(buzz.version, 1);
   assert.equal(buzz.source, 'configured');
-  for (const f of ['status', 'attach', 'detach']) assert.equal(typeof buzz[f], 'function');
+  for (const f of ['validateSettings', 'status', 'attach', 'detach', 'observe', 'stoppedByHand']) assert.equal(typeof buzz[f], 'function');
+});
+
+test('validateSettings: bridge, identities and scope; any other key (the old marks) is named', () => {
+  assert.doesNotThrow(() => buzz.validateSettings({}));
+  assert.doesNotThrow(() => buzz.validateSettings({ bridge: '~/b', identities: '~/ids', scope: false }));
+  assert.throws(() => buzz.validateSettings({ bridge: '~/b', marks: '~/.local/state/herdr/plugins/herdr-buzz' }),
+    { message: 'unknown key "marks" (known: bridge, identities, scope)' });
 });
 
 test('validate: identity is required, 1-64 of A-Z a-z 0-9 . _ -', () => {
@@ -82,54 +94,46 @@ test('display: #identity, plus (npub) and on relay when set', () => {
     { text: `Buzz #CTO (${NPUB}) on wss://buzz.example` });
 });
 
-test('status: no mark, an empty mark or a non-pid mark → detached', () => {
-  assert.equal(buzz.status(ctx(fakeSys().sys)), 'detached');
-  for (const mark of ['', '\n', '0', 'w1:p9', '-1']) {
-    assert.equal(buzz.status(ctx(fakeSys({ files: { [MARK]: mark }, procs: { 0: bridgeCmd(PANE) } }).sys)), 'detached', mark);
+test('status: runs `bridge status <pane>` with the state dir and identity pinned; attached iff line 1 says so', () => {
+  const f = fakeSys({ bridge: 'attached' });
+  assert.equal(buzz.status(ctx(f.sys)), 'attached');
+  assert.deepEqual(runs(f.log), [STATUS]);
+  for (const state of ['died', 'detached']) assert.equal(buzz.status(ctx(fakeSys({ bridge: state }).sys)), 'detached', state);
+});
+
+test('status: extra lines, surrounding blanks and stderr noise are ignored; stdout line 1 decides', () => {
+  const noisy = ran(`attached  \nagent: CTO\nchannel: chan-1\nlog: /l\nsomething new: x\n`, { stderr: 'detached\nwarning: x\n' });
+  assert.equal(buzz.status(ctx(fakeSys({ status: [noisy] }).sys)), 'attached');
+  assert.equal(buzz.status(ctx(fakeSys({ status: [ran('attached')] }).sys)), 'attached'); // no other lines
+  assert.equal(buzz.status(ctx(fakeSys({ status: [ran('detached\n', { stderr: 'attached\n' })] }).sys)), 'detached');
+});
+
+test('status: a failed command or an unreadable answer is not attached', () => {
+  for (const r of [ran('attached\n', { status: 1 }), ran('', { status: null, stderr: 'bridge: ENOENT' }), ran(''), ran('Attached\n'),
+    ran('running\n'), ran('\nattached\n'), ran('agent: CTO\n')]) {
+    assert.equal(buzz.status(ctx(fakeSys({ status: [r] }).sys)), 'detached', JSON.stringify(r));
   }
 });
 
-test('status: mark pid dead → detached', () => {
-  assert.equal(buzz.status(ctx(fakeSys({ files: { [MARK]: '4242\n' } }).sys)), 'detached');
+test('stoppedByHand: only `detached` (never attached, or `bridge detach`); died, failures and noise are not', () => {
+  const by = (o) => buzz.stoppedByHand(ctx(fakeSys(o).sys));
+  assert.equal(by({ bridge: 'detached' }), true);
+  assert.equal(by({ status: [ran('detached', { stderr: 'noise' })] }), true);
+  assert.equal(by({ bridge: 'died' }), false);      // crash, kill, herdr restart, reboot: the record stays
+  assert.equal(by({ bridge: 'attached' }), false);
+  for (const r of [ran('detached\n', { status: 2 }), ran('', { status: null }), ran('stopped\n'), ran('')]) {
+    assert.equal(by({ status: [r] }), false, JSON.stringify(r));
+  }
+  const f = fakeSys();
+  buzz.stoppedByHand(ctx(f.sys));
+  assert.deepEqual(runs(f.log), [STATUS]);
 });
 
-test('status: mark pid alive but another process (pid reused) → detached', () => {
-  const other = { [MARK]: '4242\n' };
-  assert.equal(buzz.status(ctx(fakeSys({ files: other, procs: { 4242: '/usr/bin/sleep 100 ' } }).sys)), 'detached');
-  // names the pane but is not a bridge
-  assert.equal(buzz.status(ctx(fakeSys({ files: other, procs: { 4242: `vim ${PANE} ` } }).sys)), 'detached');
-});
-
-test("status: mark pid alive and this pane's bridge → attached (space, comma and buzz-acp forms)", () => {
-  const files = { [MARK]: '4242\n' };
-  assert.equal(buzz.status(ctx(fakeSys({ files, procs: { 4242: bridgeCmd(PANE) } }).sys)), 'attached');
-  assert.equal(buzz.status(ctx(fakeSys({ files, procs: { 4242: bridgeCmd(`w1:p2,${PANE}`) } }).sys)), 'attached');
-  assert.equal(buzz.status(ctx(fakeSys({ files, procs: { 4242: `node /opt/buzz-acp/main.js ${PANE} ` } }).sys)), 'attached');
-});
-
-test("status: w6J:p1 does not match a bridge for w6J:p12", () => {
-  const files = { [MARK]: '4242\n' };
-  assert.equal(buzz.status(ctx(fakeSys({ files, procs: { 4242: bridgeCmd('w6J:p12') } }).sys)), 'detached');
-  assert.equal(buzz.status(ctx(fakeSys({ files, procs: { 4242: bridgeCmd('w1:p2,w6J:p12') } }).sys)), 'detached');
-});
-
-test('settings: bridge, identities and marks are read from node.toml, ~ expands to HOME', () => {
-  const settings = { bridge: '~/bb/bridge', identities: '~/ids', marks: '/var/marks' };
-  const f = fakeSys({ files: { [`${HOME}/ids/CTO.env`]: 'BUZZ_CHANNEL=c\n' } });
-  f.sys.run = (argv) => {
-    f.log.push(['run', argv]);
-    if (argv.includes('attach')) { f.files['/var/marks/w6J_p1'] = '77'; f.procs[77] = bridgeCmd(PANE); }
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  assert.deepEqual(buzz.attach(ctx(f.sys, { settings: { ...settings, scope: false } })), { state: 'attached' });
-  assert.deepEqual(runs(f.log), [['env', 'HERDR_PLUGIN_STATE_DIR=/var/marks', 'BUZZ_AGENT_NAME=CTO', `PATH=${HOME}/.local/bin:/usr/bin`, `${HOME}/bb/bridge`, 'attach', PANE]]);
-  assert.equal(buzz.status(ctx(f.sys, { settings })), 'attached');
-});
-
-test('attach: already attached → attached, nothing run', () => {
-  const f = fakeSys({ files: { ...PINNED, [MARK]: '4242' }, procs: { 4242: bridgeCmd(PANE) } });
-  assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'attached' });
-  assert.deepEqual(f.log, []);
+test("settings: bridge and identities from node.toml, ~ expands to HOME; herdr's state dir for herdr-buzz follows XDG_STATE_HOME", () => {
+  const f = fakeSys({ files: { [`${HOME}/ids/CTO.env`]: 'BUZZ_CHANNEL=c\n' }, env: { XDG_STATE_HOME: '/x' } });
+  assert.deepEqual(buzz.attach(ctx(f.sys, { settings: { bridge: '~/bb/bridge', identities: '~/ids', scope: false } })), { state: 'attached' });
+  const env = ENV('CTO', '/x/herdr/plugins/herdr-buzz');
+  assert.deepEqual(runs(f.log), [[...env, `${HOME}/bb/bridge`, 'attach', PANE], [...env, `${HOME}/bb/bridge`, 'status', PANE]]);
 });
 
 test('attach: identity file missing or not pinned to a channel → failed, nothing run', () => {
@@ -137,29 +141,18 @@ test('attach: identity file missing or not pinned to a channel → failed, nothi
   assert.deepEqual(buzz.attach(ctx(missing.sys)), { state: 'failed', reason: `no pinned Buzz identity ${ID_FILE}` });
   const unpinned = fakeSys({ files: { [ID_FILE]: 'BUZZ_PUBLIC_KEY=abc\n# BUZZ_CHANNEL=x\n' } });
   assert.deepEqual(buzz.attach(ctx(unpinned.sys)), { state: 'failed', reason: `no pinned Buzz identity ${ID_FILE}` });
-  assert.deepEqual([...missing.log, ...unpinned.log], []);
+  assert.deepEqual([...runs(missing.log), ...runs(unpinned.log)], []);
 });
 
-test("attach: a live mark pid that isn't this pane's bridge is truncated before attaching", () => {
-  const f = fakeSys({ files: { ...PINNED, [MARK]: '4242\n' }, procs: { 4242: '/usr/bin/sleep 100 ' } });
-  assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'attached' });
-  assert.deepEqual(f.log[0], ['write', MARK, '']);
-  assert.equal(f.log.findIndex((e) => e[0] === 'run' && e[1].includes('attach')) > 0, true);
-});
-
-test('attach: a dead mark pid is left for the bridge to overwrite', () => {
-  const f = fakeSys({ files: { ...PINNED, [MARK]: '4242\n' } });
-  assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'attached' });
-  assert.equal(f.log.some((e) => e[0] === 'write'), false);
-});
-
-test("attach: own systemd scope, bound to the service this node runs in (the herdr server's unit)", () => {
+test("attach: own systemd scope, bound to the service this node runs in (the herdr server's unit); then bridge status", () => {
   const f = fakeSys({ files: { ...PINNED, [CGROUP]: IN_UNIT('herdr-second.service') } });
   assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'attached' });
   assert.deepEqual(runs(f.log), [
     ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', 'herdr-buzz-w6J-p1-1700000000',
       '-p', 'BindsTo=herdr-second.service', '-p', 'After=herdr-second.service', '--', ...TAIL],
+    STATUS,
   ]);
+  assert.deepEqual(sleeps(f.log), []);
 });
 
 test('attach: own systemd scope, unbound when the node runs outside a service', () => {
@@ -167,81 +160,93 @@ test('attach: own systemd scope, unbound when the node runs outside a service', 
     const f = fakeSys({ files: { ...PINNED, [CGROUP]: cgroup } });
     if (cgroup === null) delete f.files[CGROUP];
     assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'attached' });
-    assert.deepEqual(runs(f.log), [['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', 'herdr-buzz-w6J-p1-1700000000', '--', ...TAIL]], String(cgroup));
+    assert.deepEqual(runs(f.log)[0], ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', 'herdr-buzz-w6J-p1-1700000000', '--', ...TAIL], String(cgroup));
   }
 });
 
 test('attach: scope = false runs the bridge directly, no systemctl', () => {
   const f = fakeSys({ files: { ...PINNED } });
   assert.deepEqual(buzz.attach(ctx(f.sys, { settings: { bridge: '~/herdr-buzz/bin/bridge', scope: false } })), { state: 'attached' });
-  assert.deepEqual(runs(f.log), [TAIL]);
+  assert.deepEqual(runs(f.log), [TAIL, STATUS]);
 });
 
-test('attach: non-zero exit → failed with the status and first stderr line', () => {
+test('attach: non-zero exit → failed with the status and first stderr line, no status asked', () => {
   const f = fakeSys({ files: { ...PINNED }, attach: () => ({ status: 1, stdout: '', stderr: 'Failed to start transient scope unit\nmore\n' }) });
   assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'failed', reason: 'bridge attach exited 1: Failed to start transient scope unit' });
+  assert.equal(runs(f.log).length, 1);
   const quiet = fakeSys({ files: { ...PINNED }, attach: () => ({ status: null, stdout: '', stderr: '' }) });
   assert.deepEqual(buzz.attach(ctx(quiet.sys)), { state: 'failed', reason: 'bridge attach exited null' });
 });
 
-test('attach: exit 0 and a live mark pid still running the bridge script (before exec) → attached', () => {
-  const f = fakeSys({ files: { ...PINNED }, attach: () => {
-    f.files[MARK] = '6161\n';
-    f.procs[6161] = `bash /tmp/t/bin/bridge attach ${PANE} `;
-    return { status: 0, stdout: '', stderr: '' };
-  } });
+test('attach: exit 0, then bridge status until it says attached, in short steps', () => {
+  const f = fakeSys({ files: { ...PINNED }, attach: () => ran('attached to #CTO\n'), status: [said('detached'), ran('', { status: 1 }), said('attached')] });
   assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'attached' });
-  assert.equal(buzz.status(ctx(f.sys)), 'detached', 'status keeps the full ownership check');
+  assert.deepEqual(runs(f.log).slice(1), [STATUS, STATUS, STATUS]);
+  assert.deepEqual(sleeps(f.log), [300, 300]);
 });
 
-test('attach: exit 0 but no mark, or a dead mark pid → failed', () => {
-  const none = fakeSys({ files: { ...PINNED }, attach: () => ({ status: 0, stdout: 'attached\n', stderr: '' }) });
-  assert.deepEqual(buzz.attach(ctx(none.sys)), { state: 'failed', reason: 'bridge did not start' });
-  const dead = fakeSys({ files: { ...PINNED }, attach: () => { dead.files[MARK] = '6262\n'; return { status: 0, stdout: '', stderr: '' }; } });
-  assert.deepEqual(buzz.attach(ctx(dead.sys)), { state: 'failed', reason: 'bridge did not start' });
+test('attach: not attached within about 3 s → pending, the next pass looks again', () => {
+  const f = fakeSys({ files: { ...PINNED }, attach: () => ran('attached to #CTO\n'), status: [said('detached')] });
+  assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'pending', reason: 'bridge not attached yet' });
+  const waited = sleeps(f.log).reduce((a, b) => a + b, 0);
+  assert.ok(waited > 0 && waited <= 3000, `waited ${waited} ms`);
+  assert.equal(runs(f.log).length, 1 + sleeps(f.log).length + 1);
 });
 
-test('detach: runs bridge detach on the recorded pane with the marks dir pinned; needs no agent or config', () => {
+test('attach: the bridge died right after starting → failed with its log, no more waiting', () => {
+  const f = fakeSys({ files: { ...PINNED }, attach: () => ran('attached to #CTO\n'), status: [said('died')] });
+  assert.deepEqual(buzz.attach(ctx(f.sys)), { state: 'failed', reason: `bridge died on start (log: ${STATE}/w6J_p1.log)` });
+  assert.deepEqual(sleeps(f.log), []);
+});
+
+test('detach: runs bridge detach on the recorded pane with the state dir pinned; needs no agent or config', () => {
   const f = fakeSys();
   assert.equal(buzz.detach({ agent: null, instance: { pane_id: PANE }, herdrName: null, config: null, settings: { bridge: BRIDGE }, node: null, sys: f.sys }), undefined);
-  assert.deepEqual(runs(f.log), [['env', `HERDR_PLUGIN_STATE_DIR=${MARKS}`, BRIDGE, 'detach', PANE]]);
+  assert.deepEqual(runs(f.log), [['env', `HERDR_PLUGIN_STATE_DIR=${STATE}`, BRIDGE, 'detach', PANE]]);
 });
 
-test('observe: no bridge on the pane → nothing', () => {
-  assert.equal(buzz.observe(ctx(fakeSys().sys, { config: null })), null);
-});
+const SMM = `${HOME}/.config/buzz-acp/agents/social_media_manager.env`;
+const SMM_ENV = "BUZZ_PRIVATE_KEY='secret'\nBUZZ_PUBLIC_KEY='3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d'\nBUZZ_RELAY_URL='wss://relay'\nBUZZ_CHANNEL='chan-9'\n";
 
-test('observe: a bridge started by hand (herdr-buzz popup) yields the channel config rostr should keep', () => {
-  // after exec the mark pid is buzz-acp; the pane is in --agent-args, the channel in --channels.
-  // The public key becomes the npub (NIP-19 test vector); the private key is never read into the config.
-  const acp = `/usr/bin/buzz-acp --agent-command python3 --agent-args=/x/tee.py,--channel,chan-9,--pane,${PANE} --channels chan-9 --subscribe all `;
-  const f = fakeSys({
-    files: {
-      [MARK]: '777\n', ...PINNED,
-      [`${HOME}/.config/buzz-acp/agents/social_media_manager.env`]:
-        "BUZZ_PRIVATE_KEY='secret'\nBUZZ_PUBLIC_KEY='3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d'\nBUZZ_RELAY_URL='wss://relay'\nBUZZ_CHANNEL='chan-9'\n",
-    },
-    procs: { 777: acp },
-  });
+test('observe: a bridge attached by hand (herdr-buzz popup) yields the channel config rostr should keep', () => {
+  // identity and channel are what `bridge status` says attach started; the public key becomes the npub
+  // (NIP-19 test vector) and the private key is never read into the config.
+  const f = fakeSys({ files: { [SMM]: SMM_ENV }, status: [said('attached', 'social_media_manager', 'chan-9')] });
   assert.deepEqual(buzz.observe(ctx(f.sys, { config: null })), {
     config: { identity: 'social_media_manager', npub: 'npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6', relay: 'wss://relay', channel: 'chan-9' },
   });
-  assert.deepEqual(runs(f.log), []); // observing never runs the bridge
+  assert.deepEqual(runs(f.log), [[...ENV(null), BRIDGE, 'status', PANE]]); // no identity pinned: the bridge names it
 });
 
-test('observe: a bridge still in the herdr-buzz script (before exec) names its identity itself', () => {
-  const f = fakeSys({ files: { [MARK]: '778\n' }, procs: { 778: bridgeCmd(PANE) } });
-  assert.deepEqual(buzz.observe(ctx(f.sys, { config: null })).config, { identity: 'CTO', channel: 'chan-1' });
+test('observe: an identity file without public key or relay gives identity and channel only', () => {
+  const f = fakeSys({ files: { ...PINNED }, status: [said('attached', 'CTO', 'chan-7')] });
+  assert.deepEqual(buzz.observe(ctx(f.sys, { config: null })), { config: { identity: 'CTO', channel: 'chan-7' } });
 });
 
-test('stoppedByHand: only `bridge detach` deletes the mark; a crashed bridge leaves it', () => {
-  assert.equal(buzz.stoppedByHand(ctx(fakeSys().sys)), true);                                        // mark deleted
-  assert.equal(buzz.stoppedByHand(ctx(fakeSys({ files: { [MARK]: '5151\n' } }).sys)), false);        // process died, mark left
+test('observe: nothing unless attached with a channel and an identity this computer has', () => {
+  const none = (status, files = { [SMM]: SMM_ENV }) => {
+    const f = fakeSys({ files, status: [status] });
+    assert.equal(buzz.observe(ctx(f.sys, { config: null })), null, JSON.stringify(status));
+    return f;
+  };
+  none(said('detached', 'social_media_manager', 'chan-9'));
+  none(said('died', 'social_media_manager', 'chan-9'));
+  none(said('attached', 'social_media_manager', ''));            // empty channel
+  none(ran('attached\nagent: social_media_manager\nlog: /l\n')); // no channel line
+  none(said('attached', '', 'chan-9'));                          // no identity
+  none(said('attached', 'stranger', 'chan-9'));                  // no identity file here
+  none(ran(said('attached', 'social_media_manager', 'chan-9').stdout, { status: 1 }));
+  const odd = none(said('attached', '../../etc/passwd', 'chan-9'));
+  assert.equal(odd.log.some((e) => e[0] === 'read' && e[1].includes('..')), false, 'an odd identity is never a path');
 });
 
-test('no bridge in node.toml: attach fails with how to fix it and runs nothing; detach runs nothing', () => {
+test('no bridge in node.toml: attach fails with how to fix it; nothing is run', () => {
   const f = fakeSys({ files: { ...PINNED } });
-  assert.deepEqual(buzz.attach(ctx(f.sys, { settings: {} })), { state: 'failed', reason: 'no bridge: set bridge in [channels.buzz] of node.toml' });
-  buzz.detach(ctx(f.sys, { settings: {} }));
+  const c = ctx(f.sys, { settings: {} });
+  assert.deepEqual(buzz.attach(c), { state: 'failed', reason: 'no bridge: set bridge in [channels.buzz] of node.toml' });
+  buzz.detach(c);
+  assert.equal(buzz.status(c), 'detached');
+  assert.equal(buzz.stoppedByHand(c), false);
+  assert.equal(buzz.observe({ ...c, config: null }), null);
   assert.deepEqual(runs(f.log), []);
 });

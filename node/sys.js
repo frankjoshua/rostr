@@ -18,28 +18,8 @@ function readFile(file) {
   try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
 }
 
-function writeFile(file, text) {
-  try { fs.writeFileSync(file, text); return true; } catch { return false; }
-}
+// Blocks this thread: only for a plug-in's short waits inside a pass (e.g. a bridge coming up).
+const SLEEPER = new Int32Array(new SharedArrayBuffer(4));
+const sleep = (ms) => { Atomics.wait(SLEEPER, 0, 0, ms); };
 
-const exists = (file) => fs.existsSync(file);
-
-// pid 0 and negative pids would signal whole process groups: never.
-const validPid = (pid) => Number.isInteger(pid) && pid > 0;
-
-function pidAlive(pid) {
-  if (!validPid(pid)) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } // EPERM: alive, another user's
-}
-
-// argv joined, every word followed by a space ("a b c ").
-// ponytail: Linux /proc only; on macOS this is null and a buzz bridge always reads as detached.
-function cmdline(pid) {
-  if (!validPid(pid)) return null;
-  const raw = readFile(`/proc/${pid}/cmdline`);
-  return raw ? raw.replace(/\0/g, ' ') : null;
-}
-
-const listDir = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
-
-module.exports = { run, readFile, writeFile, exists, listDir, pidAlive, cmdline, env: process.env, now: () => Date.now() };
+module.exports = { run, readFile, sleep, env: process.env, now: () => Date.now() };

@@ -12,7 +12,7 @@ URL=http://127.0.0.1:$PORT
 TMP=${TMP:-$(mktemp -d)}
 export ROSTR_DB=$TMP/rostr.db
 STATE=$HOME/.local/state/herdr/plugins/rostr   # herdr's state dir for the rostr plugin: the loop's files
-MARKS=$TMP/marks                               # the fake bridge's marks and calls.log
+MARKS=$HOME/.local/state/herdr/plugins/herdr-buzz # herdr's state dir for herdr-buzz: the fake bridge's records, calls.log
 FAKE=$HOME/.fake-agent                         # fake agents' session files and launches.log
 OWNER='' NODE_ID='' SRV='' HERDR_PID=''
 # Harness knobs (README Development): herdr inherits these and passes them to the rostr-node it starts. A pass at
@@ -92,7 +92,6 @@ argv = ["cl"]
 [channels.buzz]
 bridge = "$ROOT/test/harness/bin/bridge"
 identities = "$HOME/.config/buzz-acp/agents"
-marks = "$MARKS"
 scope = false
 EOF
   node "$ROOT/bin/rostr-node" enroll "$URL" "$NODE_ID" "$(jq -r .token <<<"$node")" >/dev/null
@@ -121,8 +120,9 @@ retired_count() { api GET '/v1/events?since=0&limit=1000' | jq '[.events[] | sel
 starts() { events "$1" | jq '[.events[] | select(.type=="launched" or .type=="resumed")] | length'; } # <agent>: launches
 session_file() { agent_field "$1" session_id; }                          # omp session refs are file paths
 session_recorded() { [ "$(agent_field "$1" session_id)" != null ]; }     # <agent>: the node has reported its session
-mark_of() { echo "$MARKS/${1//:/_}"; }
+mark_of() { echo "$MARKS/${1//:/_}"; }   # the fake bridge's own record: harness bookkeeping, rostr never reads it
 bridge_pid() { cat "$(mark_of "$1")" 2>/dev/null; }
+bridge_state() { { HERDR_PLUGIN_STATE_DIR=$MARKS bridge status "$1" 2>/dev/null || true; } | sed -n 1p; } # <pane>: line 1 of `bridge status`
 bridge_on() { # <pane>: the mark holds a live process whose argv names herdr-buzz and that pane
   local pid; pid=$(bridge_pid "$1") && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
     tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q "herdr-buzz .* $1 "

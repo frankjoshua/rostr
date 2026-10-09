@@ -43,7 +43,8 @@ flowchart LR
   computers).
 - **Channels.** A channel type is a plug-in on the client. `herdr-pane` is observed (the agent's
   current pane). `buzz` is configured: the node runs a [herdr-buzz](https://github.com/frankjoshua/herdr-buzz)
-  bridge on the agent's pane, keeps it attached across restarts and relaunches, and reports its state.
+  bridge on the agent's pane, keeps it attached across restarts and relaunches, and reports its state. It
+  reads the bridge's state only through herdr-buzz's `bridge status <pane>` interface (herdr-buzz ≥ ad34eeb).
   The server stores channel settings as opaque JSON and never interprets them.
 - **Hand changes are kept.** The client may change what should be only from a deliberate action it
   saw in herdr: a Buzz bridge attached by hand on an agent's pane is saved as that agent's channel,

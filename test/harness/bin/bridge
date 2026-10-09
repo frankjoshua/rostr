@@ -1,16 +1,32 @@
 #!/usr/bin/env bash
-# Stand-in for herdr-buzz's bin/bridge with the same CLI and marks: `attach` starts a long-lived process
-# named like herdr-buzz's (`herdr-buzz <identity> <pane> <channel>`), writes its pid to the pane's mark and
-# returns; `detach` kills it and deletes the mark (as the popup's detach and herdr-buzz's pane-closed hook
-# do). The channel comes from the identity file, as in herdr-buzz. Every call goes to calls.log in the marks.
+# Stand-in for herdr-buzz's bin/bridge with the same CLI, state dir and `status` answers. `attach` starts a
+# long-lived process named like herdr-buzz's (`herdr-buzz <identity> <pane> <channel>`), records its pid and what
+# it runs as, and returns; `detach` kills it and deletes the record (as the popup's detach and herdr-buzz's
+# pane-closed hook do); `status` prints attached | died (record left, process gone) | detached, then `agent:`,
+# `channel:` and `log:` lines, with some noise on stderr. The identity is BUZZ_AGENT_NAME or the workspace
+# label and its channel comes from the identity file, as in herdr-buzz. Every call goes to calls.log in the
+# state dir. Its files are the harness's own: rostr reads only `status`.
 set -eu
 cmd=$1 pane=$2
-marks=${HERDR_PLUGIN_STATE_DIR:?}; mark="$marks/${pane//:/_}"
-echo "$cmd $pane ${BUZZ_AGENT_NAME:-}" >>"$marks/calls.log"
+state=${HERDR_PLUGIN_STATE_DIR:-$HOME/.local/state/herdr/plugins/herdr-buzz}; mkdir -p "$state"
+key=${pane//:/_}; mark="$state/$key"; info="$state/$key.info"; log="$state/$key.log"
+echo "$cmd $pane ${BUZZ_AGENT_NAME:-}" >>"$state/calls.log"
+agent_name() {
+  if [ -n "${BUZZ_AGENT_NAME:-}" ]; then echo "$BUZZ_AGENT_NAME"; else herdr workspace get "${pane%%:*}" | jq -r .result.workspace.label; fi
+}
+channel_of() { sed -n "s/^BUZZ_CHANNEL=//p" "$HOME/.config/buzz-acp/agents/$1.env" 2>/dev/null | tr -d "'\""; }
+alive() { [ -f "$mark" ] && kill -0 "$(cat "$mark")" 2>/dev/null; }
 case $cmd in
+  status)
+    echo "bridge: looking at $pane" >&2
+    if alive; then echo attached; elif [ -f "$mark" ]; then echo died; else echo detached; fi
+    if [ -f "$mark" ] && [ -f "$info" ]; then cat "$info"
+    else name=$(agent_name); echo "agent: $name"; echo "channel: $(channel_of "$name")"; fi
+    echo "log: $log" ;;
   attach)
-    channel=$(sed -n "s/^BUZZ_CHANNEL=//p" "$HOME/.config/buzz-acp/agents/$BUZZ_AGENT_NAME.env" 2>/dev/null | tr -d "'\"")
-    setsid bash -c 'while sleep 1; do :; done' herdr-buzz "$BUZZ_AGENT_NAME" "$pane" "${channel:-none}" </dev/null >/dev/null 2>&1 &
-    echo $! >"$mark"; echo "attached to #$BUZZ_AGENT_NAME" ;;
-  detach) if [ -s "$mark" ]; then kill "$(cat "$mark")" 2>/dev/null || true; fi; rm -f "$mark"; echo detached ;;
+    if alive; then echo "already attached"; exit 0; fi
+    name=$(agent_name); channel=$(channel_of "$name")
+    setsid bash -c 'while sleep 1; do :; done' herdr-buzz "$name" "$pane" "${channel:-none}" </dev/null >"$log" 2>&1 &
+    echo $! >"$mark"; printf 'agent: %s\nchannel: %s\n' "$name" "$channel" >"$info"; echo "attached to #$name" ;;
+  detach) if [ -s "$mark" ]; then kill "$(cat "$mark")" 2>/dev/null || true; fi; rm -f "$mark" "$info"; echo detached ;;
 esac

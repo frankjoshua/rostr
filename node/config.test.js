@@ -121,6 +121,10 @@ test('[channels.<type>] tables pass through as plug-in settings; a non-table is 
   assert.deepEqual(c.channels, { buzz: { bridge: '~/b/bridge', scope: false } }); // ~ is the plug-in's to expand
   assert.throws(() => loadConfig(write(`${head}channels = { buzz = "x" }\n`)), /channels\.buzz must be a table \[channels\.buzz\]/);
   assert.throws(() => loadConfig(write(`${head}channels = 1\n`)), /channels must be tables/);
+  // the plug-in checks its own keys: [channels.buzz] marks is gone (rostr asks `bridge status`)
+  assert.throws(() => loadConfig(write(`${head}[channels.buzz]\nbridge = "~/b/bridge"\nmarks = "~/m"\n`)),
+    /channels\.buzz: unknown key "marks" \(known: bridge, identities, scope\)/);
+  assert.deepEqual(loadConfig(write(`${head}[channels.other]\nanything = 1\n`)).channels, { other: { anything: 1 } }); // no plug-in here
 });
 
 test('[usage.prices."<model>"]: USD per million tokens; cache prices default to 0; bad entries rejected', () => {

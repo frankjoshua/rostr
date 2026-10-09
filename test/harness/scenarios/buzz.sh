@@ -30,11 +30,13 @@ api GET "/v1/agents/$A/contact" | jq -e '.channels[] | select(.type=="buzz") | .
 [ "$(buzz_by_hand channel_added)" = 1 ] || fail "no channel_added by hand"
 [ "$(bridge_pid "$P")" = "$PID" ] || fail "the hand-attached bridge was restarted"
 
-say "2. the bridge crashes (its marker stays) → rostr reattaches it; the channel stays"
+say "2. the bridge crashes (bridge status: died) → rostr reattaches it; the channel stays"
 kill "$PID"
+wait_eq "bridge status says died" 10 died bridge_state "$P"
 nudge
 wait_for "a new bridge" 30 bash -c "p=\$(cat '$(mark_of "$P")' 2>/dev/null) && [ \"\$p\" != $PID ] && kill -0 \$p"
 [ "$(buzz)" = "$CH attached" ] || wait_eq "channel kept" 30 "$CH attached" buzz
+[ "$(buzz_by_hand channel_removed)" = 0 ] || fail "a crashed bridge was read as detached by hand"
 
 say "3. herdr killed and restarted → the agent and its bridge come back; the channel stays"
 herdr_kill
@@ -44,7 +46,7 @@ P=$(pane_of handy)
 wait_for "bridge back on $P" 60 bridge_on "$P"
 wait_eq "channel kept" 30 "$CH attached" buzz
 
-say "4. the agent's pane dies (herdr-buzz's clean-up deletes the marker) → relaunched, bridge back, channel kept"
+say "4. the agent's pane dies (herdr-buzz's clean-up deletes the record) → relaunched, bridge back, channel kept"
 pane_die "$P"
 hand detach "$P"
 wait_for "handy relaunched" 60 bash -c "p=\$(herdr agent get handy 2>/dev/null | jq -r '.result.agent.pane_id // empty') && [ -n \"\$p\" ] && [ \"\$p\" != '$P' ]"
@@ -52,9 +54,10 @@ P=$(pane_of handy)
 wait_for "bridge on the new pane $P" 60 bridge_on "$P"
 wait_eq "channel kept" 30 "$CH attached" buzz
 
-say "5. detached by hand while the agent is in its pane → removed from rostr and stays off"
+say "5. detached by hand while the agent is in its pane (bridge status: detached) → removed from rostr and stays off"
 wait_for "a pass saw it attached on $P" 30 jq -e --arg p "$P" --arg ch "$CH" '.[$ch].pane_id == $p' "$STATE/attachments.json"
 hand detach "$P"
+[ "$(bridge_state "$P")" = detached ] || fail "bridge status after a hand detach: $(bridge_state "$P")"
 nudge
 wait_eq "channel removed" 30 "" buzz
 [ "$(buzz_by_hand channel_removed)" = 1 ] || fail "no channel_removed by hand"

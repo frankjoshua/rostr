@@ -22,6 +22,7 @@ HERDR=$(command -v herdr)
 # This shell may run inside a herdr pane: never let its session's variables reach the trial.
 unset HERDR_SOCKET_PATH HERDR_SESSION HERDR_PLUGIN_STATE_DIR HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID
 export XDG_CONFIG_HOME=$DIR/config XDG_STATE_HOME=$DIR/state ROSTR_NODE_CONFIG=$DIR/node.toml
+BUZZ_STATE=$XDG_STATE_HOME/herdr/plugins/herdr-buzz # herdr's state dir for herdr-buzz, where rostr-node points the bridge
 
 say() { echo "== $*"; }
 fail() { echo "FAIL: $*"; echo "--- loop.log"; tail -n 40 "$XDG_STATE_HOME/herdr/plugins/rostr/sessions/$SESSION/loop.log" 2>/dev/null || true; exit 1; }
@@ -46,7 +47,7 @@ omp_sessions() { # <agent folder>: omp's session files for it (omp keys sessions
 
 up() {
   [ ! -e "$DIR" ] || { echo "trial already exists in $DIR (test/harness/trial down first)"; exit 1; }
-  mkdir -p "$XDG_CONFIG_HOME/herdr" "$XDG_STATE_HOME" "$DIR/agents/omp" "$DIR/agents/quiet" "$DIR/agents/claude" "$DIR/identities" "$DIR/marks"
+  mkdir -p "$XDG_CONFIG_HOME/herdr" "$XDG_STATE_HOME" "$DIR/agents/omp" "$DIR/agents/quiet" "$DIR/agents/claude" "$DIR/identities"
   printf '[session]\nresume_agents_on_restore = false\n' >"$XDG_CONFIG_HOME/herdr/config.toml"
   "$HERDR" plugin link "$ROOT/herdr-plugin" >/dev/null
 
@@ -77,7 +78,6 @@ $env
 [channels.buzz]
 bridge = "$ROOT/test/harness/bin/bridge"
 identities = "$DIR/identities"
-marks = "$DIR/marks"
 EOF
   echo 'BUZZ_CHANNEL=trial' >"$DIR/identities/trial.env"
   "$ROOT/bin/rostr-node" enroll "$URL" "$(jq -r .id <<<"$node")" "$(jq -r .token <<<"$node")" >/dev/null
@@ -112,8 +112,8 @@ check() {
   quiet_files=$(omp_sessions "$DIR/agents/quiet" | sort)
   echo "   trial-omp session (known to rostr): $omp_session"
   echo "   trial-quiet session (unknown to rostr): $quiet_files"
-  wait_for "trial-omp's bridge" 40 bash -c "test -s '$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)'"
-  bridge_pid=$(cat "$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)")
+  wait_for "trial-omp's bridge" 40 bash -c "test -s '$BUZZ_STATE/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)'"
+  bridge_pid=$(cat "$BUZZ_STATE/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)")
 
   say "2. herdr killed (SIGKILL to the server, as the OOM killer does); systemd restarts it"
   local t0; t0=$(date +%s)
@@ -138,8 +138,8 @@ check() {
   say "4. Buzz: the old bridge stopped with herdr, a new one runs on the new pane, bound to $UNIT"
   ! kill -0 "$bridge_pid" 2>/dev/null || fail "old bridge $bridge_pid still running"
   local mark pid scope
-  wait_for "new bridge" 60 bash -c "f='$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)'; test -s \"\$f\" && kill -0 \$(cat \"\$f\")"
-  mark="$DIR/marks/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)"; pid=$(cat "$mark")
+  wait_for "new bridge" 60 bash -c "f='$BUZZ_STATE/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)'; test -s \"\$f\" && kill -0 \$(cat \"\$f\")"
+  mark="$BUZZ_STATE/$(hx agent get trial-omp | jq -r .result.agent.pane_id | tr : _)"; pid=$(cat "$mark")
   scope=$(sed -n 's#^0::.*/\(herdr-buzz-[^/]*\.scope\)$#\1#p' "/proc/$pid/cgroup")
   echo "   bridge $pid in $scope, BindsTo=$(systemctl --user show -p BindsTo --value "$scope")"
   [ "$(systemctl --user show -p BindsTo --value "$scope")" = "$UNIT.service" ] || fail "bridge not bound to $UNIT.service"

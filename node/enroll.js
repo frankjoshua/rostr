@@ -20,9 +20,8 @@ accepted_spaces = []            # space slugs this computer runs agents for, e.g
 # env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
 
 # [channels.buzz]               # settings for the buzz channel plug-in
-# bridge = "~/herdr-buzz/bin/bridge"                 # herdr-buzz's bridge script; required for buzz channels
-# identities = "~/.config/buzz-acp/agents"          # default
-# marks = "~/.local/state/herdr/plugins/herdr-buzz" # default
+# bridge = "~/herdr-buzz/bin/bridge"         # herdr-buzz's bridge script (with \`bridge status\`); required for buzz channels
+# identities = "~/.config/buzz-acp/agents"  # default
 `;
 
 // Replace `key = …` above the first [table], or add it at the top. Line edits keep the user's comments.

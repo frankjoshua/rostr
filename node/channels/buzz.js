@@ -1,13 +1,16 @@
 'use strict';
-// Configured channel: attaches the agent's pane to Buzz by starting herdr-buzz's bridge on it.
+// Configured channel: attaches the agent's pane to Buzz by starting herdr-buzz's bridge on it, and reads the
+// bridge's state only through `bridge status <pane>`, herdr-buzz's interface (its state files are its own).
 // The identity's private key stays in <identities>/<identity>.env on this computer.
 const IDENTITY_RE = /^[A-Za-z0-9._-]{1,64}$/;
-// herdr-buzz's own locations; the bridge script has no default and comes from node.toml.
+// herdr-buzz's identity files; the bridge script has no default and comes from node.toml.
 const DEFAULTS = {
   identities: '~/.config/buzz-acp/agents',
-  marks: '~/.local/state/herdr/plugins/herdr-buzz',
   scope: true,
 };
+const SETTINGS = ['bridge', ...Object.keys(DEFAULTS)];
+// After `bridge attach` returns: look up to 10 more times, 300 ms apart (3 s), for the bridge to be up.
+const STATUS_STEP_MS = 300, STATUS_STEPS = 10;
 
 function validate(config) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('buzz config must be an object');
@@ -19,6 +22,12 @@ function validate(config) {
   }
 }
 
+// node.toml [channels.buzz]
+function validateSettings(settings) {
+  const unknown = Object.keys(settings).find((k) => !SETTINGS.includes(k));
+  if (unknown) throw new Error(`unknown key "${unknown}" (known: ${SETTINGS.join(', ')})`);
+}
+
 function display({ identity, npub, relay }) {
   return { text: `Buzz #${identity}${npub ? ` (${npub})` : ''}${relay ? ` on ${relay}` : ''}` };
 }
@@ -27,24 +36,30 @@ function setup({ settings, instance, sys }) {
   const home = sys.env.HOME;
   const s = { ...DEFAULTS, ...settings };
   const tilde = (p) => p?.replace(/^~(?=\/|$)/, home);
-  const marks = tilde(s.marks);
-  const pane = instance.pane_id;
-  return { home, pane, bridge: tilde(s.bridge), identities: tilde(s.identities), marks, scope: s.scope !== false,
-    mark: `${marks}/${pane.replace(/:/g, '_')}` };
+  // herdr's state dir for the herdr-buzz plugin, by herdr's rule: what its popup's bridge gets, and herdr-buzz's own
+  // default without XDG_STATE_HOME. Always passed: rostr-node's HERDR_PLUGIN_STATE_DIR is rostr's.
+  const state = `${sys.env.XDG_STATE_HOME || `${home}/.local/state`}/herdr/plugins/herdr-buzz`;
+  return { home, pane: instance.pane_id, bridge: tilde(s.bridge), identities: tilde(s.identities), state, scope: s.scope !== false };
 }
 
-// The mark holds the pid of the bridge `bridge attach` started. Only a positive integer counts:
-// process.kill(0, 0) would probe our own process group and always succeed.
-function markPid(sys, mark) {
-  const text = (sys.readFile(mark) ?? '').trim();
-  return /^[1-9][0-9]*$/.test(text) ? Number(text) : null;
+// What `bridge attach` and `bridge status` run with: the identity pinned when rostr knows it, ~/.local/bin for buzz.
+const bridgeEnv = (p, sys, identity) => ['env', `HERDR_PLUGIN_STATE_DIR=${p.state}`,
+  ...(identity ? [`BUZZ_AGENT_NAME=${identity}`] : []), `PATH=${p.home}/.local/bin:${sys.env.PATH}`];
+
+// `bridge status <pane>`: line 1 attached | died (record left, process gone: never a decision) | detached (never
+// attached, or `bridge detach`), then `agent: `, `channel: `, `log: ` lines. Stdout only: stderr may carry noise. A
+// failed command or another first line is no answer (null).
+function parseStatus(r) {
+  if (r.status !== 0) return null;
+  const [first, ...rest] = String(r.stdout ?? '').split('\n').map((l) => l.trim());
+  if (!['attached', 'died', 'detached'].includes(first)) return null;
+  const field = (key) => rest.find((l) => l.startsWith(`${key}:`))?.slice(key.length + 1).trim() ?? '';
+  return { state: first, agent: field('agent'), channel: field('channel'), log: field('log') };
 }
 
-// Every cmdline word ends in a space, so `w6J:p1 ` never matches `w6J:p12`.
-function bridgeOwns(sys, pid, pane) {
-  if (pid === null || !sys.pidAlive(pid)) return false;
-  const cmd = sys.cmdline(pid) ?? '';
-  return (cmd.includes(` ${pane} `) || cmd.includes(`,${pane} `)) && (cmd.includes('herdr-buzz') || cmd.includes('buzz-acp'));
+function bridgeStatus(ctx, p = setup(ctx)) {
+  if (!p.bridge) return null;
+  return parseStatus(ctx.sys.run([...bridgeEnv(p, ctx.sys, ctx.config?.identity), p.bridge, 'status', p.pane]));
 }
 
 // The systemd service this node runs in. The startup hook starts the loop from the herdr server, so that
@@ -56,24 +71,17 @@ function serviceUnit(sys) {
   return unit?.endsWith('.service') ? unit : null;
 }
 
-function status(ctx) {
-  const { pane, mark } = setup(ctx);
-  return bridgeOwns(ctx.sys, markPid(ctx.sys, mark), pane) ? 'attached' : 'detached';
-}
+const status = (ctx) => (bridgeStatus(ctx)?.state === 'attached' ? 'attached' : 'detached');
 
+// Called after status() said not attached (node/attach.js).
 function attach(ctx) {
   const { sys, config: { identity } } = ctx;
   const p = setup(ctx);
-  if (status(ctx) === 'attached') return { state: 'attached' };
   if (!p.bridge) return { state: 'failed', reason: 'no bridge: set bridge in [channels.buzz] of node.toml' };
   const idFile = `${p.identities}/${identity}.env`;
   // Without a pinned BUZZ_CHANNEL, `bridge attach` would mint a new identity and channel.
   if (!/^BUZZ_CHANNEL=/m.test(sys.readFile(idFile) ?? '')) return { state: 'failed', reason: `no pinned Buzz identity ${idFile}` };
-  // A live pid that is not this pane's bridge makes `bridge attach` answer "already attached".
-  const pid = markPid(sys, p.mark);
-  if (pid !== null && sys.pidAlive(pid)) sys.writeFile(p.mark, '');
-  // HERDR_PLUGIN_STATE_DIR pins the bridge's mark dir to `marks`: rostr-node's own environment points it elsewhere.
-  const tail = ['env', `HERDR_PLUGIN_STATE_DIR=${p.marks}`, `BUZZ_AGENT_NAME=${identity}`, `PATH=${p.home}/.local/bin:${sys.env.PATH}`, p.bridge, 'attach', p.pane];
+  const tail = [...bridgeEnv(p, sys, identity), p.bridge, 'attach', p.pane];
   // `bridge attach` backgrounds the long-lived herdr-buzz and exits. Its own scope keeps that child out of
   // the herdr server's cgroup, and BindsTo stops it with herdr (the next pass re-attaches after a restart).
   let argv = tail;
@@ -88,43 +96,38 @@ function attach(ctx) {
     const line = String(r.stderr ?? '').split('\n')[0].trim();
     return { state: 'failed', reason: `bridge attach exited ${r.status}${line ? `: ${line}` : ''}` };
   }
-  // `bridge attach` writes the pid of `setsid bash -c "exec herdr-buzz …" &` and returns before the exec, so the
-  // pid's cmdline may not show herdr-buzz yet: a live pid is enough here, status() checks ownership on later passes.
-  const started = markPid(sys, p.mark);
-  return started !== null && sys.pidAlive(started) ? { state: 'attached' } : { state: 'failed', reason: 'bridge did not start' };
+  for (let step = 0; ; step++) {
+    const s = bridgeStatus(ctx, p);
+    if (s?.state === 'attached') return { state: 'attached' };
+    if (s?.state === 'died') return { state: 'failed', reason: `bridge died on start${s.log ? ` (log: ${s.log})` : ''}` };
+    if (step === STATUS_STEPS) return { state: 'pending', reason: 'bridge not attached yet' };
+    sys.sleep(STATUS_STEP_MS);
+  }
 }
 
 function detach(ctx) {
-  const { bridge, marks, pane } = setup(ctx);
-  if (bridge) ctx.sys.run(['env', `HERDR_PLUGIN_STATE_DIR=${marks}`, bridge, 'detach', pane]);
+  const { bridge, state, pane } = setup(ctx);
+  if (bridge) ctx.sys.run(['env', `HERDR_PLUGIN_STATE_DIR=${state}`, bridge, 'detach', pane]);
 }
 
 // A bridge on the agent's pane that rostr did not start (herdr-buzz's prefix+y popup), looked at only when the
-// agent has no configured buzz channel: the config rostr should keep for it (spec §6.3, §7), or null. Reads
+// agent has no configured buzz channel: the config rostr should keep for it (spec §6.3, §7), or null. Identity and
+// channel are what the bridge runs as; an identity this computer has no file for could not be restored. Reads
 // the identity's public values only; the private key stays in the file.
 function observe(ctx) {
-  const { sys } = ctx;
   const p = setup(ctx);
-  const pid = markPid(sys, p.mark);
-  if (!bridgeOwns(sys, pid, p.pane)) return null;
-  const cmd = sys.cmdline(pid) ?? '';
-  // before exec: `herdr-buzz <identity> <pane> <channel>`; after: `buzz-acp … --channels <channel>`
-  const script = new RegExp(`herdr-buzz (\\S+) ${p.pane.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} (\\S+) `).exec(cmd);
-  const channel = script?.[2] ?? /--channels[ =](\S+)/.exec(cmd)?.[1] ?? null;
-  const envOf = (name) => sys.readFile(`${p.identities}/${name}.env`) ?? '';
-  const identity = script?.[1]
-    ?? (channel && sys.listDir(p.identities).map((f) => f.replace(/\.env$/, '')).find((n) => envValue(envOf(n), 'BUZZ_CHANNEL') === channel))
-    ?? null;
-  if (!identity) return null; // a buzz channel names its identity; without one there is nothing to keep
-  const env = envOf(identity);
+  const s = bridgeStatus(ctx, p);
+  if (s?.state !== 'attached' || !s.channel || !IDENTITY_RE.test(s.agent)) return null;
+  const env = ctx.sys.readFile(`${p.identities}/${s.agent}.env`);
+  if (env === null) return null;
   const pub = envValue(env, 'BUZZ_PUBLIC_KEY');
   const relay = envValue(env, 'BUZZ_RELAY_URL');
-  return { config: { identity, ...(/^[0-9a-f]{64}$/.test(pub ?? '') && { npub: npub(pub) }), ...(relay && { relay }), ...(channel && { channel }) } };
+  return { config: { identity: s.agent, ...(/^[0-9a-f]{64}$/.test(pub ?? '') && { npub: npub(pub) }), ...(relay && { relay }), channel: s.channel } };
 }
 
-// A bridge stopped on purpose: only `bridge detach` (the popup's detach, rostr's own) deletes the mark; a
-// bridge that crashed or died with herdr leaves it behind.
-const stoppedByHand = (ctx) => !ctx.sys.exists(setup(ctx).mark);
+// A bridge stopped on purpose: `detached` comes only from `bridge detach` (the popup's detach, rostr's own); a bridge
+// that crashed or died with herdr or the computer is `died`. No answer is no decision.
+const stoppedByHand = (ctx) => bridgeStatus(ctx)?.state === 'detached';
 
 const envValue = (text, key) => text.split('\n').map((l) => l.trim()).find((l) => l.startsWith(`${key}=`))?.slice(key.length + 1).replace(/^['"]|['"]$/g, '') || null;
 
@@ -142,4 +145,4 @@ function npub(hex) {
   return `npub1${[...words, ...sum].map((w) => C[w]).join('')}`;
 }
 
-module.exports = { id: 'buzz', version: 1, source: 'configured', validate, display, status, attach, detach, observe, stoppedByHand };
+module.exports = { id: 'buzz', version: 1, source: 'configured', validate, validateSettings, display, status, attach, detach, observe, stoppedByHand };
