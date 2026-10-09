@@ -57,10 +57,14 @@ flowchart LR
   `operator` (+ manage), `owner` (+ admin). Credentials are bearer tokens, or a Tailscale login on the
   optional Tailscale listener behind `tailscale serve`. See [Access and grants](#access-and-grants) and
   [Security model](#security-model); terms are in the [Glossary](#glossary).
+- **Schedules.** Independent, space-scoped inventory records: where a schedule is defined, where it may execute,
+  optional plural agent targets, native trigger text and reported execution evidence. There is no required agent
+  or computer. rostr stores and lists safe projections; it never discovers, configures or runs a native scheduler.
 - **Status page.** `GET /` serves a read-only page: every agent with its status, how recently it was active, channels,
   links and tokens (spaces and the agents in each ordered by most recent activity), the
-  computers, copyable herdr commands, each agent's full `GET /v1/agents/:id` record as copyable JSON and the live event stream. Paste a token to use it, or open it through
-  `tailscale serve` to be signed in by your Tailscale login.
+  computers, copyable herdr commands, each agent's full `GET /v1/agents/:id` record as copyable JSON and the live event stream.
+  The **Schedules** view groups records by definition location, with scheduler/location/search/attention filters,
+  evidence-aware state labels and copyable details. Paste a token, or open through `tailscale serve` to sign in.
 
 ## Set up
 
@@ -184,8 +188,8 @@ npx skills add ~/rostr --skill rostr -g -y
 
 ## CLI
 
-`bin/rostr` is a thin client of the REST API: `me`, `get`, `contact`, `agents`, `usage`,
-`agent show|add|edit|retire`, `adopt`, `channel add|rm`, `principal add|tailscale`, `token create`, `grant add|rm`.
+`bin/rostr` is a thin client of the REST API: `me`, `get`, `contact`, `agents`, `usage`, `schedules`,
+`agent show|add|edit|retire`, `schedule show|add|edit`, `adopt`, `channel add|rm`, `principal add|tailscale`, `token create`, `grant add|rm`.
 It takes `ROSTR_URL` and `ROSTR_TOKEN` from the environment; when `ROSTR_URL` is unset, from `KEY=VALUE` lines in
 `~/.config/rostr/cli.env` (`$XDG_CONFIG_HOME/rostr/cli.env`; only those two keys, quotes stripped, the
 environment wins per key), so scripts and agents need no exported secret. The token may be left out where the
@@ -197,6 +201,8 @@ server identifies you otherwise: through `tailscale serve`, your Tailscale login
 `rostr agent edit dev --reports-to CTO` records who an agent reports to (an agent, or a person's principal
 id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
 `rostr agent add|edit … --artifacts '<json array>'` stores artifact pointers with flexible metadata; `[]` clears the list.
+`rostr schedules` lists inventory; `rostr schedule show <id>` shows one record. `schedule add|edit --config '<json object>'`
+registers or updates rostr's record only, not a cron entry or timer. See [Schedules](#schedules).
 `bin/rostr --help` lists the options. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden,
 64 usage (also: no `ROSTR_URL` in the environment or `cli.env`).
 
@@ -212,6 +218,7 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
+| `GET/POST /v1/schedules`, `GET/PATCH /v1/schedules/:id` | independent schedule inventory; registry writes only, never native scheduler control |
 | `POST /v1/principals`, `PUT/DELETE /v1/principals/:id/tailscale`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, Tailscale logins, tokens, grants |
 | `GET /v1/events`, `GET /v1/stream` | the event log; Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
 | `GET /v1/usage[?from=&to=&space=&agent=&node=&by=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
@@ -278,6 +285,53 @@ rostr agent edit reviewer --artifacts '[]'
 with `pane_id`), `exited` (its program ended in `pane_id`, `relaunch_on_exit` false) or `worktree_removed` (with
 `checkout_path`).
 
+### Schedules
+
+Schedules belong to spaces, not agents. A record can have no agent target, multiple targets, an execution pool
+or an external definition without a registered node. `source` identifies the scheduler (`kind`, extensible id),
+native job `key`, authoritative definition `location` and opaque `locator`. Execution `placement` is separate
+from the last reported executor. Locations have `kind: node|pool|external|unknown`; node locations require a
+known `node_id`, pool/external locations a label, and an optional native `ref` gives them a stable authority.
+Duplicate native identity (space, scheduler kind, authority and key) answers 409. Schedule ids stay stable across
+placement or label edits; use a native `ref` when available rather than depending on a display label.
+
+`enabled` is true/false/null (unknown), not a run state. `definition` retains `native`, `timezone` and `summary`
+without interpreting cron or systemd. `observation` defaults to null, or carries `observed_at`, `fresh_until`,
+`running_count`, `next_run_at` and a `last_run` summary (`started_at`, `finished_at`, `outcome`, `exit_code`, `location`).
+Missing evidence stays null: an enabled job need not be running, a disabled job can still have an in-flight run,
+and a crontab alone does not prove any invocation ran. No next trigger or outcome is computed from a definition.
+Timestamps normalize to ISO UTC. Freshness is `unknown` without an expiry, `fresh` before `fresh_until`, and
+`stale` at/after expiry. Offline sources retain their last-known records and values; stale does not mean disabled,
+deleted or failed. The dashboard updates derived freshness on its regular refresh.
+
+Viewer/operator **space** grants govern reads/writes; agent or node grants alone do not grant schedule access.
+Only visible target ids appear in `execution.agent_ids` and `agents`; `hidden_agent_count` accounts for omitted
+associations. Target writes accept visible ids or unique live names. Minimal PATCHes preserve omitted targets,
+including hidden ones. A supplied `agent_ids` array deliberately replaces the full association list; do not
+echo a filtered viewer projection when editing targets.
+
+PATCH merges individual `source`, `definition` and `execution` fields. Location/placement, `locator`, `metadata`
+and `observation` are replacement values, not recursive merges. `metadata` is free-form JSON; source locators
+are opaque. Senders must store safe projections, not credentials, raw commands or environment values; rostr
+does not scan arbitrary metadata for secrets. `created_by`/`updated_by` identify registry writers, while
+observation timestamps describe source evidence. The scheduler still owns its original configuration.
+
+```bash
+rostr schedules --space work --source cron --freshness unknown
+rostr schedules --agent reviewer --json
+rostr schedule show <schedule id> --json
+rostr schedule add --config '{"space":"work","name":"Hourly check","source":{"kind":"cron","key":"alice:hourly-check","location":{"kind":"external","label":"workstation","ref":"workstation:user:alice"}},"enabled":true,"definition":{"native":"0 * * * *","timezone":"UTC","summary":"Runs an existing check"}}'
+rostr schedule edit <schedule id> --config '{"metadata":{"purpose":"Local maintenance"}}'
+```
+
+`GET /v1/schedules` filters by `space`, `source` (kind), `location` (definition node id/label/ref), visible
+`agent` ref and `freshness`. The CLI has the same flags. `GET /v1/schedules/:id` returns the full safe record.
+Changes publish `schedule_created`/`schedule_changed` with id/name and changed field names only: no raw
+configurations, metadata or target identities in events. Moving spaces refreshes both audiences without
+disclosing the new name to the old audience. Schedule records are not sent to nodes as desired state and do
+not affect `/health` or metrics. Collection and execution are separate from this inventory feature; an empty
+list means no visible inventory has been registered, not that the computer has no cron jobs or timers.
+
 ## Access and grants
 
 Everything that calls the API is a **principal**: a person, a service (a script, a dashboard), an agent
@@ -285,13 +339,13 @@ or a node. A principal can do nothing until a **grant** gives it a **role** on a
 
 | role | adds | lets you |
 |---|---|---|
-| `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, links, channel types and states (not their settings); read events and usage |
+| `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, links, channel types and states (not their settings); read events and usage; a space grant also reads its schedule inventory |
 | `member` | `contact` | read an agent's channels and the commands to reach it |
-| `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels |
+| `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels; a space grant also registers or edits schedule records (not native scheduler configuration) |
 | `owner` | `admin` | issue and revoke grants on the object; owners of a **space** also create people, services and service tokens (only the server owner links Tailscale logins) |
 
-The object is a **space** (every agent in it), one **agent**, a **tag** in a space (every agent in that
-space carrying the tag) or a **node** (every agent placed on that computer). Roles add up across
+The object is a **space** (its agents and schedule inventory), one **agent**, a **tag** in a space (every agent in that
+space carrying the tag) or a **node** (every agent placed on that computer). Agent/tag/node grants do not cover schedules. Roles add up across
 grants; there are no deny rules. Grants can expire. The server's first owner (from `init`) owns every
 space it creates; only that owner creates spaces.
 

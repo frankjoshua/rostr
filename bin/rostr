@@ -11,6 +11,11 @@ const USAGE = `usage:
   rostr get <path>                 any JSON GET, e.g. /health, /v1/nodes, '/v1/events?agent=ref'
   rostr contact <ref> [--type herdr-pane|buzz] [--json]
   rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
+  rostr schedules [--space s] [--source kind] [--location ref] [--agent ref]
+                  [--freshness fresh|stale|unknown] [--json]
+  rostr schedule show <id> [--json]
+  rostr schedule add --config '<JSON object>' [--json]
+  rostr schedule edit <id> --config '<JSON patch object>' [--json]
   rostr usage [--since 24h|7d|ISO] [--until ISO] [--space s] [--agent ref] [--node id]
               [--by agent,space,node,role,name,model,hour,session] [--json]
   rostr agent show <ref> [--json]
@@ -31,6 +36,8 @@ const USAGE = `usage:
   rostr grant rm <grant-id>
 --reports-to: an agent (id or name) or a person principal id; none clears it.
 --artifacts: replaces the list of {url, metadata} records; '[]' clears it.
+schedule --config: registers or updates rostr's inventory only; never changes a native scheduler.
+                  --location filters where defined, not where executed. Observations may be unknown or stale.
 config: ROSTR_URL and ROSTR_TOKEN from the environment; when ROSTR_URL is unset, from
         KEY=VALUE lines in \${XDG_CONFIG_HOME:-~/.config}/rostr/cli.env (the environment wins per key).
         No token is fine where the server knows you otherwise (tailscale serve).
@@ -108,6 +115,25 @@ function exactlyOne(values, names) {
   if (given.length !== 1) throw usage(`give exactly one of --${names.join(', --')}`);
   return given[0];
 }
+function jsonObject(value, flag) {
+  let object;
+  try { object = JSON.parse(value); } catch { throw usage(`${flag} must be a JSON object`); }
+  if (object === null || typeof object !== 'object' || Array.isArray(object)) throw usage(`${flag} must be a JSON object`);
+  return object;
+}
+
+function scheduleConfig(values) {
+  required(values, ['config']);
+  const body = jsonObject(values.config, '--config');
+  if (!Object.keys(body).length) throw usage('--config must not be empty');
+  return body;
+}
+
+function scheduleId(id) {
+  if (!id.trim()) throw usage('schedule id must not be empty');
+  return enc(id);
+}
+
 
 const str = { type: 'string' };
 const shellJoin = (argv) => argv
@@ -150,6 +176,71 @@ function formatAgent(a) {
   ];
   return [`${a.name} (${a.id})`, ...rows.map(([k, v]) => `  ${k.padEnd(11)}  ${v ?? '-'}`)].join('\n');
 }
+function scheduleLocation(location) {
+  if (!location) return 'Unknown';
+  const name = location.label || location.node_id || 'Unknown';
+  const refs = [location.node_id && location.node_id !== name ? location.node_id : null, location.ref].filter(Boolean);
+  return `${location.kind} ${name}${refs.length ? ` (${refs.join(', ')})` : ''}`;
+}
+
+const scheduleEnabled = (s) => s.enabled === null ? 'Unknown' : s.enabled ? 'Enabled' : 'Disabled';
+function scheduleEvidence(s, value) {
+  if (s.freshness === 'stale') return `Last known: ${value}`;
+  return s.freshness === 'unknown' ? `Reported: ${value}` : String(value);
+}
+function scheduleRunning(s) {
+  const count = s.observation?.running_count;
+  return count == null ? 'Unknown' : scheduleEvidence(s, count);
+}
+
+function scheduleResult(s) {
+  const last = s.observation?.last_run;
+  if (!last) return 'Not reported';
+  const result = `${last.outcome ?? 'Unknown'}${last.exit_code == null ? '' : ` (exit ${last.exit_code})`}`;
+  return scheduleEvidence(s, result);
+}
+function scheduleExecutor(s) {
+  const location = s.observation?.last_run?.location;
+  return location ? scheduleEvidence(s, scheduleLocation(location)) : 'Not reported';
+}
+
+
+function scheduleNext(s) {
+  const next = s.observation?.next_run_at;
+  if (!next) return 'Not reported';
+  const past = Date.parse(next) <= Date.now();
+  return `${s.freshness === 'stale' || past ? 'Last reported' : 'Reported'}: ${next}${past ? ' (past)' : ''}`;
+}
+
+function scheduleTargets(s) {
+  const targets = s.agents.map((a) => `${a.name} (${a.space_slug}${a.retired ? ', retired' : ''})`);
+  if (s.hidden_agent_count) targets.push(`${s.hidden_agent_count} hidden`);
+  return targets.join(', ') || 'None';
+}
+
+function formatSchedule(s) {
+  const observed = s.observation;
+  const last = observed?.last_run;
+  const rows = [
+    ['space', s.space_slug], ['source', s.source.kind], ['native key', s.source.key],
+    ['source enabled', scheduleEnabled(s)], ['where defined', scheduleLocation(s.source.location)],
+    ['execution placement', scheduleLocation(s.execution.placement)],
+    ['targets', scheduleTargets(s)],
+    ...s.agents.map((a) => ['target id', `${a.id} (${a.name})`]),
+    ['native trigger', s.definition.native ?? 'Not reported'],
+    ['timezone', s.definition.timezone ?? 'Not reported'], ['summary', s.definition.summary || 'Not reported'],
+    ['observed running', scheduleRunning(s)], ['freshness', s.freshness],
+    ['observed at', observed?.observed_at ?? 'Not reported'], ['fresh until', observed?.fresh_until ?? 'Not reported'],
+    ['last result', scheduleResult(s)],
+    ['last started', last?.started_at ?? 'Not reported'], ['last finished', last?.finished_at ?? 'Not reported'],
+    ['last executor', scheduleExecutor(s)],
+    ['next trigger', scheduleNext(s)],
+    ['source locator', JSON.stringify(s.source.locator)], ['metadata', JSON.stringify(s.metadata)],
+    ['created at', s.created_at], ['updated at', s.updated_at],
+  ];
+  return [`${s.name} (${s.id})`, ...rows.map(([k, v]) => `  ${k.padEnd(19)}  ${v ?? 'Not reported'}`)].join('\n');
+}
+
 
 // The caller and one line per grant naming it, objects by name where the caller can list them, else by id.
 async function formatMe(me) {
@@ -252,6 +343,41 @@ const COMMANDS = {
     return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'STATUS', 'REPORTS TO'],
       r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, a.status, a.reports_to && reportsTo(a.reports_to)]));
   },
+  async schedules(args) {
+    const filters = ['space', 'source', 'location', 'agent', 'freshness'];
+    const { values } = parse(args, Object.fromEntries(filters.map((k) => [k, str])), 0);
+    if (values.freshness !== undefined && !['fresh', 'stale', 'unknown'].includes(values.freshness)) {
+      throw usage('--freshness must be fresh, stale or unknown');
+    }
+    const q = new URLSearchParams();
+    for (const k of filters) if (values[k] !== undefined) q.set(k, values[k]);
+    const r = await api('GET', `/v1/schedules${q.size ? `?${q}` : ''}`);
+    if (values.json) return r;
+    return table(['ID', 'NAME', 'SPACE', 'SOURCE', 'SOURCE ENABLED', 'WHERE DEFINED', 'EXECUTION PLACEMENT',
+      'TARGETS', 'NATIVE TRIGGER', 'OBSERVED RUNNING', 'FRESHNESS', 'LAST RESULT', 'LAST EXECUTOR', 'NEXT TRIGGER'],
+    r.schedules.map((s) => [s.id, s.name, s.space_slug, s.source.kind, scheduleEnabled(s), scheduleLocation(s.source.location),
+      scheduleLocation(s.execution.placement), scheduleTargets(s), s.definition.native ?? 'Not reported',
+      scheduleRunning(s), s.freshness, scheduleResult(s), scheduleExecutor(s), scheduleNext(s)]));
+  },
+
+  async 'schedule show'(args) {
+    const { values, positionals: [id] } = parse(args, {}, 1);
+    const r = await api('GET', `/v1/schedules/${scheduleId(id)}`);
+    return values.json ? r : formatSchedule(r.schedule);
+  },
+
+  async 'schedule add'(args) {
+    const { values } = parse(args, { config: str }, 0);
+    const r = await api('POST', '/v1/schedules', scheduleConfig(values));
+    return values.json ? r : `registered schedule inventory record\n${formatSchedule(r.schedule)}`;
+  },
+
+  async 'schedule edit'(args) {
+    const { values, positionals: [id] } = parse(args, { config: str }, 1);
+    const r = await api('PATCH', `/v1/schedules/${scheduleId(id)}`, scheduleConfig(values));
+    return values.json ? r : `updated schedule inventory record\n${formatSchedule(r.schedule)}`;
+  },
+
 
   async 'agent show'(args) {
     const { values, positionals: [ref] } = parse(args, {}, 1);
@@ -317,9 +443,7 @@ const COMMANDS = {
   async 'channel add'(args) {
     const { values, positionals: [ref] } = parse(args, { type: str, config: str, ord: str }, 1);
     required(values, ['type', 'config']);
-    let config;
-    try { config = JSON.parse(values.config); } catch { config = undefined; }
-    if (config === null || typeof config !== 'object' || Array.isArray(config)) throw usage('--config must be a JSON object');
+    const config = jsonObject(values.config, '--config');
     const body = { type: values.type, config };
     if (values.ord !== undefined) {
       if (!/^-?\d+$/.test(values.ord)) throw usage('--ord must be an integer');

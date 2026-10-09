@@ -16,6 +16,7 @@ security:
 tags:
   - name: access
   - name: agents
+  - name: schedules
   - name: channels
   - name: nodes
   - name: events
@@ -71,6 +72,99 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/schedules:
+    get:
+      tags: [schedules]
+      operationId: listSchedules
+      summary: Read the schedules inventory visible through space grants
+      description: |
+        Registry projections only; no discovery, scheduling or execution. Targets are optional and plural.
+        Unknown or invisible target filters return the same generic 404. Location filters where the native
+        definition lives, not execution placement. Agent and node grants alone do not grant schedule access.
+      parameters:
+        - { name: space, in: query, schema: { type: string }, description: Space id or slug; unknown matches nothing. }
+        - { name: source, in: query, schema: { type: string }, description: Scheduler kind. }
+        - { name: location, in: query, schema: { type: string }, description: Definition location node id, label or native ref. }
+        - { name: agent, in: query, schema: { type: string }, description: Visible agent id or unique live name. }
+        - { name: freshness, in: query, schema: { $ref: '#/components/schemas/ScheduleFreshness' } }
+      responses:
+        '200':
+          description: Schedule inventory.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    post:
+      tags: [schedules]
+      operationId: createSchedule
+      summary: Register a schedule projection (operator on the space)
+      description: |
+        Never changes a native scheduler. Neither an agent nor a node is required. Native identity is unique
+        within space + scheduler kind + definition authority + native key. Authority is location kind and node id
+        for nodes, native ref for other locations when supplied, otherwise the pool/external label or unknown.
+        Display label changes do not change identity when the authority has a node id or native ref.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScheduleCreate' }
+      responses:
+        '201':
+          description: Registered schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/schedules/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: Schedule id only; names are not refs. }
+    get:
+      tags: [schedules]
+      operationId: getSchedule
+      summary: Read one schedule projection
+      responses:
+        '200':
+          description: Visible schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [schedules]
+      operationId: updateSchedule
+      summary: Update registry fields (operator on current and, if moved, new space)
+      description: |
+        Omitted fields stay unchanged. Source, definition and execution merge their individual fields;
+        location/placement, locator, metadata and observation replace opaque values rather than recursively
+        merging. Explicit execution.agent_ids replaces all associations; omitted targets, including hidden
+        ones, are preserved. observation null clears evidence. No-op updates leave timestamps and events
+        unchanged. Moves emit safe refresh events in both spaces. No native scheduler state is changed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SchedulePatch' }
+      responses:
+        '200':
+          description: Updated schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
   /v1/agents:
     get:
@@ -719,6 +813,218 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
   schemas:
+    # ---- schedules: safe inventory projections, never scheduler controls
+    ScheduleFreshness:
+      type: string
+      enum: [fresh, stale, unknown]
+      description: Unknown without observation/fresh_until; fresh while server clock is before expiry, stale at/after it. Derived on reads; no expiry event or node-state inference.
+    ScheduleTimestamp:
+      type: string
+      pattern: '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$'
+      description: Valid ISO date-time with explicit zone; writes normalize to ISO UTC.
+    ScheduleNullableTimestamp:
+      anyOf:
+        - $ref: '#/components/schemas/ScheduleTimestamp'
+        - { type: 'null' }
+    ScheduleLocation:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [node, pool, external, unknown] }
+        node_id: { type: string, minLength: 1, description: Known node id; only for kind node. No placement-management grant is needed. }
+        label: { type: string, minLength: 1, description: 'Node name when omitted on a node, Unknown when omitted on unknown; required for pool/external.' }
+        ref: { type: string, minLength: 1, description: 'Optional safe native authority reference, not credentials.' }
+      allOf:
+        - if: { properties: { kind: { const: node } }, required: [kind] }
+          then: { required: [node_id] }
+          else: { not: { required: [node_id] } }
+        - if: { properties: { kind: { enum: [pool, external] } }, required: [kind] }
+          then: { required: [label] }
+    ScheduleLocationView:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleLocation'
+        - required: [label]
+    ScheduleSourceFields:
+      type: object
+      additionalProperties: false
+      properties:
+        kind: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$', description: 'Extensible scheduler kind, not a vendor enum.' }
+        key: { type: string, minLength: 1, maxLength: 512, description: Native job key within the definition authority. }
+        location: { $ref: '#/components/schemas/ScheduleLocation' }
+        locator: { type: object, additionalProperties: true, default: {}, description: Opaque safe native locator; replaced as a whole. }
+    ScheduleSource:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleSourceFields'
+        - required: [kind, key, location]
+    ScheduleSourceView:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleSource'
+        - required: [locator]
+          properties:
+            location: { $ref: '#/components/schemas/ScheduleLocationView' }
+    ScheduleDefinition:
+      type: object
+      additionalProperties: false
+      properties:
+        native: { type: [string, 'null'], default: null, description: Native trigger text retained without interpreting cron/systemd expressions. }
+        timezone: { type: [string, 'null'], default: null }
+        summary: { type: string, default: '' }
+    ScheduleDefinitionView:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleDefinition'
+        - required: [native, timezone, summary]
+    ScheduleExecution:
+      type: object
+      additionalProperties: false
+      properties:
+        placement: { $ref: '#/components/schemas/ScheduleLocation', default: { kind: unknown, label: Unknown } }
+        agent_ids:
+          type: array
+          default: []
+          items: { type: string, minLength: 1 }
+          description: Optional plural agent targets. Writes resolve visible ids/unique live names, deduplicate preserving order, and replace all associations when sent. Retired ids may remain. No access grants or agent-placement changes.
+    ScheduleExecutionView:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleExecution'
+        - required: [placement, agent_ids]
+          properties:
+            placement: { $ref: '#/components/schemas/ScheduleLocationView' }
+            agent_ids: { type: array, uniqueItems: true, items: { type: string }, description: Visible target ids only; hidden associations are never exposed. }
+    ScheduleLastRun:
+      type: object
+      additionalProperties: false
+      properties:
+        started_at: { $ref: '#/components/schemas/ScheduleNullableTimestamp', default: null }
+        finished_at: { $ref: '#/components/schemas/ScheduleNullableTimestamp', default: null, description: Cannot precede started_at when both are known. }
+        outcome: { type: [string, 'null'], enum: [succeeded, failed, null], default: null, description: 'Reported result, never inferred from exit code.' }
+        exit_code: { type: [integer, 'null'], default: null }
+        location:
+          anyOf: [{ $ref: '#/components/schemas/ScheduleLocation' }, { type: 'null' }]
+          default: null
+          description: Last reported executor, independent of definition authority and configured placement.
+    ScheduleLastRunView:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleLastRun'
+        - required: [started_at, finished_at, outcome, exit_code, location]
+          properties:
+            location: { anyOf: [{ $ref: '#/components/schemas/ScheduleLocationView' }, { type: 'null' }] }
+    ScheduleObservation:
+      type: object
+      additionalProperties: false
+      required: [observed_at]
+      properties:
+        observed_at: { $ref: '#/components/schemas/ScheduleTimestamp' }
+        fresh_until: { $ref: '#/components/schemas/ScheduleNullableTimestamp', default: null, description: Cannot precede observed_at; null leaves freshness unknown. }
+        running_count: { type: [integer, 'null'], minimum: 0, maximum: 9007199254740991, default: null, description: 'Reported evidence, independent of enabled; unknown is never zero.' }
+        next_run_at: { $ref: '#/components/schemas/ScheduleNullableTimestamp', default: null, description: Reported timestamp only; never computed from the trigger. }
+        last_run:
+          anyOf: [{ $ref: '#/components/schemas/ScheduleLastRun' }, { type: 'null' }]
+          default: null
+    ScheduleObservationView:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleObservation'
+        - required: [fresh_until, running_count, next_run_at, last_run]
+          properties:
+            last_run: { anyOf: [{ $ref: '#/components/schemas/ScheduleLastRunView' }, { type: 'null' }] }
+    ScheduleMetadata:
+      type: object
+      additionalProperties: true
+      default: {}
+      description: Opaque JSON object with arbitrary nested values, no reserved keys. Replaces as a whole. Senders must store safe projections, not credentials; rostr does not scan content for secrets.
+    ScheduleFields:
+      type: object
+      additionalProperties: false
+      properties:
+        space: { type: string, description: Space id or slug. }
+        space_id: { type: string, description: Alias of space on writes. }
+        name: { type: string, minLength: 1, maxLength: 64 }
+        source: { $ref: '#/components/schemas/ScheduleSourceFields' }
+        enabled: { type: [boolean, 'null'], default: null, description: 'Descriptive native source configuration, never run state.' }
+        definition: { $ref: '#/components/schemas/ScheduleDefinition' }
+        execution: { $ref: '#/components/schemas/ScheduleExecution' }
+        observation:
+          anyOf: [{ $ref: '#/components/schemas/ScheduleObservation' }, { type: 'null' }]
+          default: null
+        metadata: { $ref: '#/components/schemas/ScheduleMetadata' }
+        id: {}
+        space_slug: {}
+        freshness: {}
+        agents: {}
+        hidden_agent_count: {}
+        created_at: {}
+        updated_at: {}
+        created_by: {}
+        updated_by: {}
+      description: Writable schedule fields; view-only keys are accepted and ignored when echoed. Other unknown keys are rejected. Source/definition/execution merge individual fields on PATCH; opaque objects do not merge recursively.
+    ScheduleCreate:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ScheduleFields'
+        - required: [name, source]
+          properties:
+            source: { $ref: '#/components/schemas/ScheduleSource' }
+        - anyOf: [{ required: [space] }, { required: [space_id] }]
+    SchedulePatch:
+      $ref: '#/components/schemas/ScheduleFields'
+    ScheduleAgentSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, space_slug, retired]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        space_slug: { type: string }
+        retired: { type: boolean }
+    ScheduleView:
+      type: object
+      additionalProperties: false
+      required: [id, space_id, space_slug, name, source, enabled, definition, execution, observation, metadata, freshness, agents, hidden_agent_count, created_at, updated_at, created_by, updated_by]
+      properties:
+        id: { type: string }
+        space_id: { type: string }
+        space_slug: { type: string }
+        name: { type: string }
+        source: { $ref: '#/components/schemas/ScheduleSourceView' }
+        enabled: { type: [boolean, 'null'] }
+        definition: { $ref: '#/components/schemas/ScheduleDefinitionView' }
+        execution: { $ref: '#/components/schemas/ScheduleExecutionView' }
+        observation: { anyOf: [{ $ref: '#/components/schemas/ScheduleObservationView' }, { type: 'null' }] }
+        metadata: { $ref: '#/components/schemas/ScheduleMetadata' }
+        freshness: { $ref: '#/components/schemas/ScheduleFreshness' }
+        agents: { type: array, items: { $ref: '#/components/schemas/ScheduleAgentSummary' }, description: Visible targets only. }
+        hidden_agent_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        created_by: { type: string }
+        updated_by: { type: string }
+    ScheduleEnvelope:
+      type: object
+      additionalProperties: false
+      required: [schedule]
+      properties:
+        schedule: { $ref: '#/components/schemas/ScheduleView' }
+    ScheduleList:
+      type: object
+      additionalProperties: false
+      required: [schedules]
+      properties:
+        schedules: { type: array, items: { $ref: '#/components/schemas/ScheduleView' } }
+    ScheduleEventData:
+      type: object
+      additionalProperties: false
+      required: [schedule_id, name]
+      properties:
+        schedule_id: { type: string }
+        name: { type: string }
+        fields: { type: array, uniqueItems: true, items: { type: string, enum: [space_id, name, source, enabled, definition, execution, observation, metadata] } }
     Error:
       description: |
         Error body. `error` → HTTP status: bad_request 400, unauthorized 401, forbidden 403,
@@ -1297,8 +1603,22 @@ components:
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
             channel_gone, address_changed, links_changed, tokens_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
-            node_enrolled, node_connected, node_disconnected, node_stale, node_offline]
+            node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed]
         data: { type: object, description: Type-specific. }
+      allOf:
+        - if: { properties: { type: { enum: [schedule_created, schedule_changed] } }, required: [type] }
+          then:
+            properties:
+              space_id: { type: string }
+              agent_id: { type: 'null' }
+              node_id: { type: 'null' }
+              data: { $ref: '#/components/schemas/ScheduleEventData' }
+        - if: { properties: { type: { const: schedule_changed } }, required: [type] }
+          then:
+            properties:
+              data:
+                type: object
+                required: [fields]
     EventPage:
       type: object
       additionalProperties: false

@@ -1,7 +1,7 @@
 'use strict';
 const Database = require('better-sqlite3');
 
-// Spec §4: eight tables plus the event log. JSON columns are TEXT holding JSON.
+// Registry resources and the event log. JSON columns are TEXT holding JSON.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS principals (
   id TEXT PRIMARY KEY,
@@ -84,6 +84,33 @@ CREATE TABLE IF NOT EXISTS agents (
 CREATE INDEX IF NOT EXISTS agents_node ON agents(node_id);
 CREATE INDEX IF NOT EXISTS agents_space ON agents(space_id);
 CREATE INDEX IF NOT EXISTS agents_name ON agents(name);
+CREATE TABLE IF NOT EXISTS schedules (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id),
+  name TEXT NOT NULL,
+  source TEXT NOT NULL,
+  source_kind TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  authority TEXT NOT NULL,
+  enabled INTEGER CHECK (enabled IS NULL OR enabled IN (0,1)),
+  definition TEXT NOT NULL,
+  execution TEXT NOT NULL,
+  observation TEXT,
+  metadata TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  created_by TEXT NOT NULL REFERENCES principals(id),
+  updated_by TEXT NOT NULL REFERENCES principals(id),
+  UNIQUE (space_id, source_kind, authority, source_key)
+);
+CREATE INDEX IF NOT EXISTS schedules_space ON schedules(space_id);
+CREATE TABLE IF NOT EXISTS schedule_agents (
+  schedule_id TEXT NOT NULL REFERENCES schedules(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  ord INTEGER NOT NULL,
+  PRIMARY KEY (schedule_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS schedule_agents_agent ON schedule_agents(agent_id);
 CREATE TABLE IF NOT EXISTS instances (
   node_id TEXT NOT NULL REFERENCES nodes(id),
   pane_id TEXT NOT NULL,

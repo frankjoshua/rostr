@@ -61,6 +61,27 @@ test('every component schema compiles', () => {
   for (const name of Object.keys(SPEC.components.schemas)) assert.ok(ajv.getSchema(`${SPEC_ID}${schemaOf(name)}`), name);
 });
 
+test('schedule request and event schemas reject unknown states, executable fields and unsafe event payloads', () => {
+  const valid = (schema, body) => ajv.validate(`${SPEC_ID}${schemaOf(schema)}`, body);
+  const request = { space: 'work', name: 'Reviews', source: { kind: 'custom-source', key: 'job', location: { kind: 'unknown' } } };
+  assert.equal(valid('ScheduleCreate', request), true);
+  assert.equal(valid('ScheduleCreate', { ...request, source: { kind: 'cron', key: 'job' } }), false);
+  assert.equal(valid('ScheduleCreate', { ...request, definition: { command: 'not an inventory field' } }), false);
+  assert.equal(valid('SchedulePatch', { enabled: 'running' }), false);
+  assert.equal(valid('SchedulePatch', { observation: { observed_at: 'yesterday' } }), false);
+  assert.equal(valid('SchedulePatch', { observation: { observed_at: '2026-10-06T12:00:00+02:00', running_count: 2 } }), true);
+  assert.equal(valid('SchedulePatch', { observation: { observed_at: '2026-10-06T12:00:00Z', running_count: -1 } }), false);
+  assert.equal(valid('SchedulePatch', { observation: { observed_at: '2026-10-06T12:00:00Z', last_run: { outcome: 'running' } } }), false);
+  const event = { seq: 1, at: '2026-10-06T12:00:00.000Z', space_id: 'work', agent_id: null, node_id: null, actor_id: 'alice',
+    type: 'schedule_changed', data: { schedule_id: 'schedule', name: 'Reviews', fields: ['execution'] } };
+  assert.equal(valid('Event', event), true);
+  assert.equal(valid('Event', { ...event, agent_id: 'hidden' }), false);
+  assert.equal(valid('Event', { ...event, node_id: 'workstation' }), false);
+  assert.equal(valid('Event', { ...event, data: { ...event.data, agent_ids: ['hidden'] } }), false);
+  assert.equal(valid('Event', { ...event, data: { ...event.data, metadata: { raw: true } } }), false);
+  assert.equal(valid('Event', { ...event, data: { schedule_id: 'schedule', name: 'Reviews' } }), false);
+});
+
 // ---- conformance: a real server, a real node WebSocket, every operation at least once
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -291,6 +312,34 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal(officeNode.conflicts.length, 1);
   await expect(404, 'GET', '/v1/nodes/{id}', { params: { id: 'nope' } });
 
+  // -- schedule inventory: every new operation and its safe event shape, without node desired changes
+  const scheduleInput = { space: 'work', name: 'Reviews', source: { kind: 'cron', key: 'reviews',
+    location: { kind: 'external', label: 'Native service', ref: 'example.net' }, locator: { line: 1 } },
+    execution: { placement: { kind: 'pool', label: 'Workers' }, agent_ids: [reviewer.id, twin.id] },
+    observation: { observed_at: new Date().toISOString(), running_count: 2,
+      last_run: { outcome: 'failed', exit_code: 1, location: { kind: 'node', node_id: office.id } } },
+    metadata: { nested: [{ safe: true }] } };
+  const schedule = (await expect(201, 'POST', '/v1/schedules', { body: scheduleInput })).schedule;
+  assert.equal(schedule.freshness, 'unknown');
+  assert.equal((await expect(200, 'GET', '/v1/schedules/{id}', { params: { id: schedule.id } })).schedule.id, schedule.id);
+  assert.deepEqual((await expect(200, 'GET', '/v1/schedules', {
+    query: `?space=work&source=cron&location=example.net&agent=${reviewer.id}&freshness=unknown`,
+  })).schedules.map((s) => s.id), [schedule.id]);
+  const scheduleUpdated = (await expect(200, 'PATCH', '/v1/schedules/{id}', { params: { id: schedule.id },
+    body: { definition: { summary: 'Reviews hourly', native: '0 * * * *', timezone: 'UTC' }, enabled: false,
+      observation: { observed_at: new Date().toISOString(), fresh_until: new Date(Date.now() + 60000).toISOString(),
+        running_count: 1, next_run_at: new Date(Date.now() + 30000).toISOString(),
+        last_run: { started_at: new Date(Date.now() - 10000).toISOString(), finished_at: new Date().toISOString(), outcome: 'succeeded', exit_code: 0 } } },
+  })).schedule;
+  assert.equal(scheduleUpdated.enabled, false);
+  assert.equal(scheduleUpdated.observation.running_count, 1);
+  await expect(409, 'POST', '/v1/schedules', { body: scheduleInput });
+  await expect(404, 'GET', '/v1/schedules/{id}', { params: { id: 'missing' } });
+  await expect(400, 'GET', '/v1/schedules', { query: '?freshness=invalid' });
+  await expect(404, 'GET', '/v1/schedules', { query: '?agent=missing' });
+  await expect(400, 'PATCH', '/v1/schedules/{id}', { params: { id: schedule.id }, body: { enabled: 'running' } });
+  await expect(200, 'PATCH', '/v1/schedules/{id}', { params: { id: schedule.id }, body: { observation: null } });
+
   // -- channels and contact
   const contactNone = await expect(409, 'GET', '/v1/agents/{ref}/contact', { params: { ref: twin.id } });
   assert.equal(contactNone.error, 'no_channel');
@@ -427,7 +476,8 @@ test('responses conform to openapi.yaml', async (t) => {
   const types = new Set(page.events.map((e) => e.type));
   for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
-    'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed']) assert.ok(types.has(type), type);
+    'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed',
+    'schedule_created', 'schedule_changed']) assert.ok(types.has(type), type);
   await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
   await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
 

@@ -106,6 +106,34 @@ pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/
 #signin form{display:flex;gap:8px;flex-wrap:wrap}
 #signin input{flex:1 1 260px}
 .error{color:var(--bad)}
+.view-switch{display:flex;gap:6px;padding-top:14px}
+.view-switch button[aria-pressed=true]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.schedule-filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-bottom:14px}
+.schedule-filters .field{display:grid;gap:4px;min-width:0}
+.schedule-filters .field:first-child,.schedule-filters .check{grid-column:1/-1}
+.schedule-filters label{font-size:12px;color:var(--muted)}
+.schedule-filters select{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%;min-width:0}
+.schedule-filters .check{display:flex;align-items:center;gap:6px}
+.schedule-note{margin:0 0 14px;color:var(--muted);font-size:12px}
+.schedule-heading{flex-wrap:wrap;overflow-wrap:anywhere}
+.schedule-rows{list-style:none;margin:0;padding:0}
+.schedule-rows li+li{border-top:1px solid var(--line)}
+.schedule-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;width:100%;text-align:left;border:0;border-radius:0;padding:12px;background:transparent}
+.schedule-row:hover,.schedule-row[aria-pressed=true]{background:var(--sunk)}
+.schedule-row[aria-pressed=true]{box-shadow:inset 3px 0 0 var(--accent)}
+.schedule-row .stack{display:grid;gap:5px;min-width:0}
+.schedule-row .evidence{align-content:start;justify-items:end;text-align:right}
+.schedule-row .evidence .chips{justify-content:flex-end}
+.schedule-row .pill{white-space:normal;text-align:left}
+.schedule-row .pill::before{flex-shrink:0}
+.schedule-row .chip,.schedule-detail .chip{max-width:100%;overflow-wrap:anywhere}
+.schedule-detail h3,#schedule-error{overflow-wrap:anywhere}
+.schedule-block{border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
+.schedule-block h4{margin:0 0 6px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.schedule-detail dl{grid-template-columns:110px minmax(0,1fr)}
+.schedule-detail .native{white-space:pre-wrap;overflow-wrap:anywhere}
+.schedule-detail .warning{color:var(--warn)}
+@media(max-width:560px){.schedule-row{grid-template-columns:minmax(0,1fr)}.schedule-row .evidence{justify-items:start;text-align:left}.schedule-row .evidence .chips{justify-content:flex-start}}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -132,17 +160,38 @@ pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/
 </div>
 
 <div id="app" hidden>
+  <nav class="view-switch" aria-label="Inventory view">
+    <button id="view-agents" type="button" aria-pressed="true" aria-controls="agent-inventory">Agents</button>
+    <button id="view-schedules" type="button" aria-pressed="false" aria-controls="schedule-inventory">Schedules</button>
+  </nav>
   <div class="summary" id="summary"></div>
+  <div class="summary" id="schedule-summary" aria-label="Schedule inventory summary" hidden></div>
   <main>
-    <section aria-labelledby="agents-h">
+    <section id="agent-inventory" aria-labelledby="agents-h">
       <h2 id="agents-h">Agents</h2>
       <div class="toolbar"><input id="filter" type="search" placeholder="Filter by name, folder, node…" aria-label="Filter agents"></div>
       <div id="agents"></div>
     </section>
+    <section id="schedule-inventory" aria-labelledby="schedules-h" hidden>
+      <h2 id="schedules-h">Schedules <span id="schedule-results" class="meta" aria-live="polite"></span></h2>
+      <p class="schedule-note">Read-only inventory, grouped by where defined. Native schedulers own execution; rostr does not discover or run schedules.</p>
+      <div class="schedule-filters">
+        <div class="field"><label for="schedule-search">Find a schedule</label><input id="schedule-search" type="search" placeholder="Name, location, agent target…"></div>
+        <div class="field"><label for="schedule-source">Scheduler</label><select id="schedule-source"><option value="">All schedulers</option></select></div>
+        <div class="field"><label for="schedule-location">Where defined</label><select id="schedule-location"><option value="">All locations</option></select></div>
+        <label class="check" for="schedule-attention"><input id="schedule-attention" type="checkbox">Needs attention: fresh running, fresh last failure or stale inventory</label>
+      </div>
+      <div id="schedule-error" class="error" role="status" hidden></div>
+      <div id="schedules"></div>
+    </section>
     <div style="display:grid;gap:20px">
-      <section aria-labelledby="detail-h">
+      <section id="agent-selection" aria-labelledby="detail-h">
         <h2 id="detail-h">Selected agent</h2>
         <div id="detail" class="panel"><div class="empty">Pick an agent to see where it runs and how to reach it.</div></div>
+      </section>
+      <section id="schedule-selection" aria-labelledby="schedule-detail-h" hidden>
+        <h2 id="schedule-detail-h">Selected schedule</h2>
+        <div id="schedule-detail" class="panel"><div class="empty">Pick a schedule to inspect its definition and reported evidence.</div></div>
       </section>
       <section aria-labelledby="events-h">
         <h2 id="events-h">Live events <span class="meta" style="text-transform:none;letter-spacing:0;font-weight:400">since this page opened</span></h2>
@@ -157,7 +206,8 @@ pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/
 const $ = (id) => document.getElementById(id);
 const KEY = 'rostr.token';
 // token null + tailscale true: the server knows the caller by its Tailscale login; requests carry no credential.
-const state = { token: null, tailscale: false, agents: [], nodes: [], selected: null, lastSeq: null, stream: null };
+const state = { token: null, tailscale: false, agents: [], nodes: [], selected: null, schedules: [], selectedSchedule: null, view: 'agents', lastSeq: null, stream: null };
+let refreshGeneration = 0, scheduleDetailGeneration = 0;
 
 // Build DOM without innerHTML: every value from the API is text.
 function h(tag, attrs, ...kids) {
@@ -187,6 +237,7 @@ async function api(path) {
 }
 
 function showSignin(message) {
+  ++refreshGeneration; ++scheduleDetailGeneration;
   $('app').hidden = true; $('signout').hidden = true; $('signin').hidden = false;
   $('signin-error').hidden = !message; $('signin-error').textContent = message || '';
   $('token').focus();
@@ -206,11 +257,21 @@ $('theme').addEventListener('click', () => {
 });
 
 async function refresh() {
-  const [{ agents }, { nodes }] = await Promise.all([api('/v1/agents'), api('/v1/nodes')]);
+  const generation = ++refreshGeneration;
+  const [{ agents }, { nodes }, inventory] = await Promise.all([
+    api('/v1/agents'), api('/v1/nodes'),
+    api('/v1/schedules').catch((e) => { if (e instanceof AuthError) throw e; return { error: e.message }; }),
+  ]);
+  if (generation !== refreshGeneration) return;
   state.agents = agents.filter((a) => !a.retired_at);
   state.nodes = nodes;
+  $('schedule-error').hidden = !inventory.error;
+  $('schedule-error').textContent = inventory.error ? `Could not refresh schedules. ${inventory.error} Retrying on the next update.` : '';
+  if (!inventory.error) state.schedules = inventory.schedules;
   renderSummary(); renderAgents();
+  renderScheduleFilters(); renderSchedules();
   if (state.selected) renderDetail();
+  if (state.view === 'schedules' && state.selectedSchedule) renderScheduleDetail();
 }
 // The event log pages forward from a seq; an agent's log is short, so read it to the end for its latest events.
 async function agentEvents(id) {
@@ -275,7 +336,7 @@ const AGENT_EVENTS = /^(launched|resumed|renamed|relabeled|exited|launch_failed|
 function onEvent(e) {
   state.lastSeq = e.seq;
   addEvent(e, true);
-  if (AGENT_EVENTS.test(e.type) || e.type.startsWith('node_')) refreshSoon();
+  if (AGENT_EVENTS.test(e.type) || e.type.startsWith('node_') || e.type.startsWith('schedule_')) refreshSoon();
 }
 
 function renderSummary() {
@@ -292,6 +353,211 @@ function renderSummary() {
       h('span', { class: 'meta' }, `${n.may_sleep && n.state !== 'online' ? 'sleeping · ' : ''}${n.agent_count} agents · seen ${ago(n.last_seen_at)}`),
       n.conflicts?.length ? pill(`${n.conflicts.length} conflict`, 'failed') : null))),
   );
+}
+
+function setView(view) {
+  state.view = view;
+  ++scheduleDetailGeneration;
+  for (const name of ['agents', 'schedules']) $('view-' + name).setAttribute('aria-pressed', String(view === name));
+  $('agent-inventory').hidden = $('agent-selection').hidden = $('summary').hidden = view !== 'agents';
+  $('schedule-inventory').hidden = $('schedule-selection').hidden = $('schedule-summary').hidden = view !== 'schedules';
+  if (view === 'schedules') {
+    renderSchedules();
+    if (state.selectedSchedule) renderScheduleDetail();
+  }
+}
+
+// Freshness follows the source's deadline, never node health or enabled configuration.
+function scheduleFreshness(s) {
+  const until = s.observation?.fresh_until;
+  return until ? (Date.now() >= Date.parse(until) ? 'stale' : 'fresh') : 'unknown';
+}
+const freshRunning = (s) => scheduleFreshness(s) === 'fresh' && s.observation?.running_count > 0;
+const freshFailure = (s) => scheduleFreshness(s) === 'fresh' && s.observation?.last_run?.outcome === 'failed';
+const scheduleAttention = (s) => freshRunning(s) || freshFailure(s) || scheduleFreshness(s) === 'stale';
+const sourceLabel = (s) => s.source.kind;
+const enabledText = (s) => s.enabled === true ? 'Enabled at source' : s.enabled === false ? 'Disabled at source' : 'Enabled state unknown';
+const locationKey = (l) => JSON.stringify([l.kind, l.node_id || l.ref || l.label || '']);
+const locationLabel = (l) => l?.label || l?.node_id || l?.ref || 'Unknown';
+const locationText = (l) => l ? [locationLabel(l), `(${l.kind})`, l.node_id ? `node: ${l.node_id}` : '', l.ref ? `ref: ${l.ref}` : ''].filter(Boolean).join(' · ') : 'Not reported';
+const scheduleWhen = (iso) => iso ? new Date(iso).toISOString().replace('T', ' ').replace('.000Z', ' UTC').replace('Z', ' UTC') : 'Not reported';
+function nextTriggerText(s) {
+  const next = s.observation?.next_run_at;
+  if (!next) return 'Next trigger: not reported';
+  const old = scheduleFreshness(s) !== 'fresh' || Date.parse(next) <= Date.now();
+  return `${old ? 'Last reported next trigger' : 'Next trigger (reported)'}: ${scheduleWhen(next)}`;
+}
+function targetText(s) {
+  const visible = s.agents.map((a) => a.name + (a.retired ? ' (retired)' : ''));
+  if (s.hidden_agent_count) visible.push(`${s.hidden_agent_count} hidden target${s.hidden_agent_count === 1 ? '' : 's'}`);
+  return visible.join(' + ') || 'No agent targets';
+}
+function scheduleBadges(s) {
+  const freshness = scheduleFreshness(s), count = s.observation?.running_count, outcome = s.observation?.last_run?.outcome;
+  const current = freshness === 'fresh';
+  return [
+    pill(enabledText(s), s.enabled === true ? 'ok' : 'unknown'),
+    count == null ? pill('Run state unknown', 'unknown') :
+      pill(`${current ? 'Observed' : 'Last reported'} ${count} running`, current && count > 0 ? 'working' : 'unknown'),
+    outcome ? pill(`${current ? 'Last run' : 'Last reported run'} ${outcome}`, outcome === 'failed' ? 'failed' : 'ok') : pill('Last result unknown', 'unknown'),
+    pill(`Inventory ${freshness}`, freshness === 'fresh' ? 'ok' : freshness),
+  ];
+}
+function renderScheduleFilters() {
+  function options(id, all, values) {
+    const el = $(id), selected = el.value;
+    const entries = [...values].sort((a, b) => a[1].localeCompare(b[1]));
+    const signature = JSON.stringify(entries);
+    if (el.dataset.options === signature) return;
+    el.dataset.options = signature;
+    el.replaceChildren(h('option', { value: '' }, all), ...entries.map(([value, label]) => h('option', { value }, label)));
+    el.value = entries.some(([value]) => value === selected) ? selected : '';
+  }
+  options('schedule-source', 'All schedulers', new Map(state.schedules.map((s) => [s.source.kind, sourceLabel(s)])));
+  options('schedule-location', 'All locations', new Map(state.schedules.map((s) => [locationKey(s.source.location), locationText(s.source.location)])));
+}
+function renderScheduleSummary() {
+  const counts = [
+    [state.schedules.length, 'schedules', null],
+    [state.schedules.filter(freshRunning).length, 'fresh running', 'working'],
+    [state.schedules.filter(freshFailure).length, 'fresh last failure', 'failed'],
+    [state.schedules.filter((s) => scheduleFreshness(s) === 'stale').length, 'inventory stale', 'stale'],
+    [state.schedules.filter((s) => scheduleFreshness(s) === 'unknown').length, 'freshness unknown', 'unknown'],
+  ];
+  $('schedule-summary').replaceChildren(...counts.map(([count, label, cls]) => h('div', { class: 'group' },
+    h('span', { class: 'count' }, String(count)), cls ? pill(label, cls) : h('span', { class: 'label' }, label))));
+}
+function clearScheduleSelection() {
+  state.selectedSchedule = null;
+  ++scheduleDetailGeneration;
+  $('schedule-detail').replaceChildren(h('div', { class: 'empty' }, 'Pick a schedule to inspect its definition and reported evidence. Clear or change filters if no records are shown.'));
+}
+function renderSchedules() {
+  renderScheduleSummary();
+  const q = $('schedule-search').value.trim().toLowerCase(), source = $('schedule-source').value, location = $('schedule-location').value;
+  const shown = state.schedules.filter((s) =>
+    (!source || s.source.kind === source) && (!location || locationKey(s.source.location) === location) &&
+    (!$('schedule-attention').checked || scheduleAttention(s)) &&
+    (!q || [s.id, s.name, s.space_slug, s.source.kind, s.source.key, locationText(s.source.location),
+      locationText(s.execution.placement), s.definition.summary, s.definition.native, ...s.agents.map((a) => a.name),
+      JSON.stringify(s.metadata)].join(' ').toLowerCase().includes(q)));
+  if (state.selectedSchedule && !shown.some((s) => s.id === state.selectedSchedule)) clearScheduleSelection();
+  $('schedule-results').textContent = `${shown.length} shown`;
+  if (!shown.length) {
+    $('schedules').replaceChildren(h('div', { class: 'panel empty' }, state.schedules.length ?
+      'No schedules match these filters. Change the search, scheduler, location or attention filter.' :
+      $('schedule-error').hidden ? 'No schedules registered yet. Register inventory through the API or rostr schedule add --config. There is no automatic discovery; registration does not configure or run a native scheduler.' :
+      'Schedule inventory is unavailable. The next update will retry.'));
+    return;
+  }
+  const focused = $('schedules').contains(document.activeElement) ? document.activeElement.dataset.schedule : null;
+  const groups = new Map();
+  for (const s of shown) {
+    const key = locationKey(s.source.location);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  const rank = (s) => freshRunning(s) ? 0 : freshFailure(s) ? 1 : 2;
+  $('schedules').replaceChildren(...[...groups.values()].sort((a, b) => locationText(a[0].source.location).localeCompare(locationText(b[0].source.location))).map((rows) => {
+    rows.sort((a, b) => rank(a) - rank(b) || (a.observation?.next_run_at || 'z').localeCompare(b.observation?.next_run_at || 'z') || a.name.localeCompare(b.name));
+    return h('div', { class: 'space' },
+      h('h2', { class: 'schedule-heading' }, locationLabel(rows[0].source.location),
+        h('span', { class: 'meta' }, `${rows[0].source.location.kind} · ${rows.length} schedules`)),
+      h('ul', { class: 'schedule-rows panel' }, rows.map((s) => h('li', {},
+        h('button', { class: 'schedule-row', type: 'button', 'data-schedule': s.id, 'aria-label': `Inspect ${s.name}`,
+          'aria-pressed': String(state.selectedSchedule === s.id), onclick: () => selectSchedule(s.id) },
+        h('span', { class: 'stack' }, h('span', { class: 'name' }, s.name),
+          h('span', { class: 'chips' }, h('span', { class: 'chip' }, sourceLabel(s)), h('span', { class: 'chip' }, s.space_slug)),
+          h('span', { class: 'meta' }, `Executes: ${locationLabel(s.execution.placement)}`),
+          h('span', { class: 'meta' }, `Targets: ${targetText(s)}`)),
+        h('span', { class: 'stack evidence' }, h('span', { class: 'chips' }, scheduleBadges(s)),
+          h('span', { class: 'meta' }, nextTriggerText(s)),
+          h('span', { class: 'meta' }, s.observation ? `Observed ${ago(s.observation.observed_at)}` : 'No execution evidence reported')))))));
+  }));
+  if (focused) [...$('schedules').querySelectorAll('button')].find((el) => el.dataset.schedule === focused)?.focus({ preventScroll: true });
+}
+function selectSchedule(id) {
+  state.selectedSchedule = id;
+  renderSchedules();
+  renderScheduleDetail();
+  if (matchMedia('(max-width: 900px)').matches) $('schedule-selection').scrollIntoView({
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start',
+  });
+}
+function schedulePairs(entries) {
+  return h('dl', {}, entries.flatMap(([label, value]) => [h('dt', {}, label), h('dd', {}, value ?? 'Not reported')]));
+}
+function scheduleBlock(title, ...content) {
+  return h('section', { class: 'schedule-block' }, h('h4', {}, title), ...content);
+}
+async function renderScheduleDetail() {
+  const id = state.selectedSchedule, generation = ++scheduleDetailGeneration;
+  if (!id) return;
+  const panel = $('schedule-detail');
+  if (panel.dataset.id !== id) {
+    panel.dataset.id = id;
+    panel.replaceChildren(h('div', { class: 'empty' }, 'Loading schedule…'));
+  }
+  try {
+    const { schedule: s } = await api(`/v1/schedules/${encodeURIComponent(id)}`);
+    if (generation !== scheduleDetailGeneration || state.selectedSchedule !== id || state.view !== 'schedules') return;
+    const old = panel.querySelector('.json pre');
+    const keep = old?.dataset.id === id ? [old.scrollTop, old.scrollLeft] : null;
+    const json = JSON.stringify(s, null, 2), observation = s.observation, last = observation?.last_run;
+    const freshness = scheduleFreshness(s);
+    panel.replaceChildren(h('div', { class: 'detail schedule-detail' },
+      h('h3', {}, s.name), h('div', { class: 'chips' }, scheduleBadges(s)),
+      s.definition.summary ? h('p', { class: 'meta' }, s.definition.summary) : null,
+      h('p', { class: `schedule-note${freshness === 'stale' ? ' warning' : ''}` }, freshness === 'stale' ?
+        'Inventory is stale. Execution values are last reported, not confirmation of current activity. A reported next trigger is not a promise.' :
+        freshness === 'unknown' ? 'Freshness is unknown. Missing evidence stays unknown; reported values do not confirm current activity.' :
+        'Enabled is source configuration, not a run state. Execution evidence reflects the last observation; reported next triggers are not guarantees.'),
+      scheduleBlock('Definition and placement', schedulePairs([
+        ['Schedule id', s.id], ['Space', `${s.space_slug} · ${s.space_id}`], ['Scheduler', s.source.kind],
+        ['Source key', s.source.key], ['Where defined', locationText(s.source.location)],
+        ['Executes', locationText(s.execution.placement)], ['Last executor', locationText(last?.location)],
+      ])),
+      scheduleBlock('Native trigger', h('pre', { class: 'native' }, s.definition.native ?? 'Not reported'),
+        schedulePairs([['Timezone', s.definition.timezone]]),
+        h('p', { class: 'meta' }, 'Preserved as reported; rostr does not reinterpret or execute this trigger.')),
+      scheduleBlock('Source locator', h('pre', { tabindex: '0', 'aria-label': 'Source locator JSON' }, JSON.stringify(s.source.locator, null, 2))),
+      scheduleBlock('Agent targets', h('div', { class: 'chips' },
+        s.agents.map((a) => h('span', { class: 'chip', title: a.id }, `${a.name} · ${a.space_slug}${a.retired ? ' · retired' : ''}`)),
+        s.hidden_agent_count ? pill(`${s.hidden_agent_count} hidden target${s.hidden_agent_count === 1 ? '' : 's'}`, 'unknown') : null),
+        !s.agents.length && !s.hidden_agent_count ? h('p', { class: 'meta' }, 'No agent targets. Schedules do not require an agent.') : null,
+        h('p', { class: 'meta' }, 'Declared associations, not proof of execution. Hidden targets are omitted by the API; no names or IDs are disclosed.')),
+      scheduleBlock('Observed execution', schedulePairs([
+        ['Running count', observation?.running_count == null ? 'Unknown (not reported)' : `${observation.running_count} at ${freshness === 'fresh' ? 'last observation' : 'last reported observation'}`],
+        ['Next trigger', nextTriggerText(s)],
+        ['Last started', scheduleWhen(last?.started_at)], ['Last finished', scheduleWhen(last?.finished_at)],
+        ['Last result', last?.outcome ? `${last.outcome}${freshness === 'fresh' ? '' : ' (last reported)'}` : 'Unknown (not reported)'],
+        ['Exit code', last?.exit_code],
+      ])),
+      scheduleBlock('Inventory freshness', schedulePairs([
+        ['Freshness', freshness], ['Observed at', observation ? `${scheduleWhen(observation.observed_at)} · ${ago(observation.observed_at)}` : 'Not reported'],
+        ['Fresh until', scheduleWhen(observation?.fresh_until)],
+      ])),
+      scheduleBlock('Registry record', schedulePairs([
+        ['Created at', scheduleWhen(s.created_at)], ['Updated at', scheduleWhen(s.updated_at)],
+        ['Created by', s.created_by], ['Updated by', s.updated_by],
+      ])),
+      scheduleBlock('Metadata', h('pre', { tabindex: '0', 'aria-label': 'Schedule metadata JSON' }, JSON.stringify(s.metadata, null, 2))),
+      h('div', { class: 'json' },
+        h('div', { class: 'head' }, h('h2', { id: 'schedule-json-h' }, 'Full API record'),
+          h('button', { type: 'button', onclick: (e) => copyText(json, e.currentTarget, 'Copy JSON') }, 'Copy JSON')),
+        h('div', { class: 'meta' }, `GET /v1/schedules/${id} → schedule`),
+        h('pre', { tabindex: '0', 'aria-labelledby': 'schedule-json-h', 'data-id': id }, json)),
+    ));
+    const pre = panel.querySelector('.json pre');
+    if (keep) [pre.scrollTop, pre.scrollLeft] = keep;
+  } catch (e) {
+    if (generation !== scheduleDetailGeneration || state.selectedSchedule !== id || state.view !== 'schedules') return;
+    if (e instanceof AuthError) return fatal(e);
+    if (e.status === 404) {
+      state.schedules = state.schedules.filter((s) => s.id !== id);
+      clearScheduleSelection(); renderSchedules(); refreshSoon();
+    } else panel.replaceChildren(h('div', { class: 'empty error' }, `Could not load this schedule. ${e.message} Retrying on the next update.`));
+  }
 }
 
 function renderAgents() {
@@ -431,7 +697,7 @@ function describe(e) {
 function eventRow(e, fresh) {
   const agent = state.agents.find((a) => a.id === e.agent_id);
   const node = state.nodes.find((n) => n.id === e.node_id);
-  const who = agent?.name || (e.type.startsWith('node_') ? node?.name : null) || e.data?.agent?.name || '';
+  const who = agent?.name || (e.type.startsWith('node_') ? node?.name : null) || e.data?.agent?.name || (e.type.startsWith('schedule_') ? e.data?.name : '') || '';
   const cls = /failed|refused|conflict|exited|disconnected/.test(e.type) ? 'bad' : /launched|resumed|attached|connected/.test(e.type) ? 'ok' : '';
   return h('li', { class: fresh ? 'fresh' : null },
     h('time', { datetime: e.at, title: e.at }, clock(e.at)),
@@ -472,6 +738,11 @@ async function tailscaleMe() {
 
 $('origin').textContent = location.host;
 $('filter').addEventListener('input', renderAgents);
+$('view-agents').addEventListener('click', () => setView('agents'));
+$('view-schedules').addEventListener('click', () => setView('schedules'));
+for (const id of ['schedule-search', 'schedule-source', 'schedule-location', 'schedule-attention']) {
+  $(id).addEventListener(id === 'schedule-search' ? 'input' : 'change', renderSchedules);
+}
 const fromHash = new URLSearchParams(location.hash.slice(1)).get('token');
 if (fromHash) { localStorage.setItem(KEY, fromHash); history.replaceState(null, '', location.pathname); }
 (async () => {

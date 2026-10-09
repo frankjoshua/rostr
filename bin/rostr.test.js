@@ -135,6 +135,34 @@ test('contact 403 exits 2', async () => {
   assert.match(r.stderr, /HTTP 403/);
 });
 
+test('schedule add and edit reject malformed, non-object or empty config before sending a request', async () => {
+  for (const command of [['schedule', 'add'], ['schedule', 'edit', CIO]]) {
+    for (const config of ['', '{', 'null', '[]', '"value"', 'false', '0', '{}']) {
+      const r = await run([...command, '--config', config]);
+      assert.equal(r.code, 64, `${command.join(' ')} with ${JSON.stringify(config)}: ${r.stderr}`);
+      assert.equal(r.stdout, '');
+      assert.equal(requests.length, 0, 'invalid config must not reach the API');
+    }
+  }
+});
+
+test('schedule mutations reject missing config, missing id and unsupported arguments without requests', async () => {
+  const commands = [
+    ['schedule', 'add'],
+    ['schedule', 'edit', CIO],
+    ['schedule', 'edit', '--config', '{"enabled":false}'],
+    ['schedule', 'edit', '', '--config', '{"enabled":false}'],
+    ['schedule', 'add', '--config', '{"name":"backup"}', '--execute'],
+    ['schedule', 'edit', CIO, '--config', '{"enabled":false}', 'extra'],
+  ];
+  for (const command of commands) {
+    const r = await run(command);
+    assert.equal(r.code, 64, `${command.join(' ')}: ${r.stderr}`);
+    assert.equal(r.stdout, '');
+    assert.equal(requests.length, 0, 'invalid arguments must not send a mutation');
+  }
+});
+
 test('agent add posts the agent and prints its id', async () => {
   routes['POST /v1/agents'] = [201, { agent: { id: CIO, name: 'CIO', revision: 1 } }];
   const r = await run(['agent', 'add', '--space', 'work', '--name', 'CIO', '--kind', 'omp',

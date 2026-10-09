@@ -1,6 +1,6 @@
 ---
 name: rostr
-description: "Look up and act on coding agents tracked by rostr (agents in herdr panes on one or more computers): which exist and what they are doing, how to reach or message one, who reports to whom, token cost, events and health; as an operator, add, adopt, edit or retire agents. Use when the user mentions rostr or asks about other agents, or to set up or troubleshoot rostr on a computer."
+description: "Use rostr to find coding agents, inspect activity, channels, artifacts, usage and relationships; list independent schedules, their locations and observed runs; manage registry records through the CLI/API, or set up and troubleshoot rostr. Use when the user asks about agents or schedules tracked by rostr."
 ---
 
 # rostr
@@ -10,6 +10,8 @@ that live in [herdr](https://github.com/herdrdev/herdr) panes. The server keeps 
 exist (name, space, computer, folder, launch profile, who each reports to). A client on each computer
 (`rostr-node`, started by rostr's herdr plugin) makes herdr match: it launches what is missing, brings agents
 back after crashes and herdr restarts with their own session, and reports each agent's status and address.
+It also stores independent schedule inventory: native definitions, execution placement and source evidence.
+Schedules do not require an agent or a registered computer; rostr never discovers or executes them.
 
 What it is not: rostr never sends prompts or carries messages, and never starts, stops or restarts herdr.
 It tells you how to reach an agent; you (or the user) use that channel. It sends no alerts either.
@@ -48,6 +50,8 @@ It tells you how to reach an agent; you (or the user) use that channel. It sends
 | Is everything healthy? | `rostr get /health` |
 | What runs on computer N? | `rostr agents --node N`; `rostr get /v1/nodes` for each computer's state |
 | Conflicts or untracked agents on N? | `rostr get /v1/nodes/<node id>` (`conflicts`, `untracked`; owner or grant on the node) |
+| Which schedules exist / where are they defined? | `rostr schedules` (filters: `--space`, `--source`, `--location`, `--agent`, `--freshness`) |
+| What is schedule S doing? | `rostr schedule show <schedule id>`; enabled, running evidence and freshness are different facts |
 | Retired agents? | `rostr agents --status retired` |
 
 Team of X as names: `rostr agents --json | jq -r '.agents[] | select(.reports_to.name? == "X") | .name'`.
@@ -117,6 +121,41 @@ channel summaries. The fields:
 - `enabled`: false keeps it registered but not launched. `relaunch_on_exit`: true, it comes back when its
   program ends; false, it is retired when its program ends. `resume`: relaunch with its last session.
 - `tags`, `notes`, `revision` (raised by every change), `created_at`, `retired_at`, `principal_id`.
+
+## Schedules (inventory only)
+
+```bash
+rostr schedules --space work
+rostr schedules --source systemd --freshness stale
+rostr schedules --agent reviewer --json
+rostr schedule show <schedule id> --json
+# Only when asked, with operator on the space:
+rostr schedule add --config '{"space":"work","name":"Hourly check","source":{"kind":"cron","key":"alice:hourly-check","location":{"kind":"external","label":"workstation","ref":"workstation:user:alice"}},"enabled":true,"definition":{"native":"0 * * * *","timezone":"UTC","summary":"Runs an existing check"}}'
+rostr schedule edit <schedule id> --config '{"metadata":{"purpose":"Local maintenance"}}'
+```
+
+- These writes affect rostr records only. They do not create/disable cron jobs, edit systemd units or
+  trigger agents. Do not use `enabled: false` as a way to stop the real job.
+- Records have their own ids and space. `source` has `kind`, native `key`, authoritative `location`
+  and opaque `locator`; execution placement can be a node, pool, external location or unknown.
+  Definition location, expected execution placement and last executor are separate facts.
+- `execution.agent_ids` is optional and plural; associated `agents` are visible summaries.
+  Hidden target ids/names are omitted, with `hidden_agent_count`; associations grant no access.
+  Agent/node grants alone do not grant schedule access: viewer/operator on the space is needed.
+- `enabled` is true/false/null, not running. `observation` defaults null, otherwise gives source
+  timestamps, nullable `running_count`, next trigger and last-run result/location. Unknown is not
+  zero. Cron configuration alone does not prove execution; next times are reported, not invented.
+- `freshness` is fresh before `fresh_until`, stale at/after it, unknown without an expiry.
+  Stale values are last-known, not proof of current activity, failure, deletion or disablement.
+- PATCH leaves omitted fields unchanged and merges source/definition/execution fields. Placement,
+  location, locator, metadata and observation are replacement values. A supplied agent_ids list
+  replaces all targets: do not echo a filtered view when editing associations. Metadata-only or
+  placement-only edits retain omitted targets, including hidden ones.
+- Store safe projections, not raw commands, environment values or credentials. Metadata is
+  free-form JSON, not an automatic secrets filter. `schedule_created`/`schedule_changed` events
+  carry safe id/name/field summaries; schedules do not change node desired state or `/health`.
+- An empty list means no visible records were registered. There is no automatic discovery of
+  timers or cron jobs. See the README's Schedules section and OpenAPI for the complete contract.
 
 ## Changing agents (needs `operator` on the space or agent)
 
