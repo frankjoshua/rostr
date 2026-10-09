@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 // rostr CLI: a thin client of the REST API (spec §8.1).
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { parseArgs } = require('node:util');
 
 const USAGE = `usage:
+  rostr me [--json]
+  rostr get <path>                 any JSON GET, e.g. /health, /v1/nodes, '/v1/events?agent=ref'
   rostr contact <ref> [--type herdr-pane|buzz] [--json]
   rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
   rostr usage [--since 24h|7d|ISO] [--until ISO] [--space s] [--agent ref] [--node id]
@@ -25,7 +30,9 @@ const USAGE = `usage:
                   (--space s | --agent ref | --tag space:tag | --node id) [--expires iso] [--json]
   rostr grant rm <grant-id>
 --reports-to: an agent (id or name) or a person principal id; none clears it.
-env: ROSTR_URL (required), ROSTR_TOKEN
+config: ROSTR_URL and ROSTR_TOKEN from the environment; when ROSTR_URL is unset, from
+        KEY=VALUE lines in \${XDG_CONFIG_HOME:-~/.config}/rostr/cli.env (the environment wins per key).
+        No token is fine where the server knows you otherwise (tailscale serve).
 exit: 0 ok, 1 not found/conflict/error, 2 forbidden, 64 usage`;
 
 class CliError extends Error {
@@ -34,11 +41,30 @@ class CliError extends Error {
 const usage = (msg) => new CliError(`${msg}\n${USAGE}`, 64);
 const enc = encodeURIComponent;
 
+const CONFIG_KEYS = ['ROSTR_URL', 'ROSTR_TOKEN'];
+const configFile = () => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'rostr', 'cli.env');
+
+// ROSTR_URL and ROSTR_TOKEN: the environment's, else (only when ROSTR_URL is unset) cli.env's, per key.
+function config() {
+  const env = Object.fromEntries(CONFIG_KEYS.map((k) => [k, process.env[k] || undefined]));
+  if (env.ROSTR_URL) return env;
+  const file = configFile();
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch (err) { if (err.code !== 'ENOENT') throw new CliError(`${file}: ${err.message}`, 1); }
+  const fromFile = {};
+  for (const line of text.split('\n')) {
+    const m = /^\s*(?:export\s+)?([A-Z_]+)\s*=\s*(.*?)\s*$/.exec(line);
+    if (m && CONFIG_KEYS.includes(m[1])) fromFile[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+  const merged = { ROSTR_URL: fromFile.ROSTR_URL || undefined, ROSTR_TOKEN: env.ROSTR_TOKEN ?? (fromFile.ROSTR_TOKEN || undefined) };
+  if (!merged.ROSTR_URL) throw new CliError(`no server: set ROSTR_URL in the environment or in ${file}`, 64);
+  return merged;
+}
+
 async function api(method, path, body) {
-  const base = process.env.ROSTR_URL;
-  if (!base) throw usage('ROSTR_URL is not set');
+  const { ROSTR_URL: base, ROSTR_TOKEN: token } = config();
   const headers = { accept: 'application/json' };
-  if (process.env.ROSTR_TOKEN) headers.authorization = `Bearer ${process.env.ROSTR_TOKEN}`;
+  if (token) headers.authorization = `Bearer ${token}`;
   if (body !== undefined) headers['content-type'] = 'application/json';
   let res;
   try {
@@ -112,12 +138,34 @@ function formatAgent(a) {
   const to = a.reports_to;
   const where = !to || to.hidden ? '' : to.type === 'person' ? ' (person)' : ` (${to.space}${to.retired ? ', retired' : ''})`;
   const rows = [
-    ['space', a.space_slug], ['node', `${a.node_name} (${a.node_state})`], ['status', a.status], ['kind', a.kind],
-    ['profile', a.profile], ['cwd', a.cwd], ['label', a.workspace_label], ['reports to', to ? reportsTo(to) + where : null],
-    ['tags', a.tags.join(', ') || null], ['enabled', a.enabled], ['revision', a.revision], ['notes', a.notes || null],
+    ['space', a.space_slug], ['node', `${a.node_name} (${a.node_state})`], ['status', a.status],
+    ['last active', a.last_active_at], ['kind', a.kind], ['profile', a.profile], ['cwd', a.cwd],
+    ['label', a.workspace_label], ['reports to', to ? reportsTo(to) + where : null], ['tags', a.tags.join(', ') || null],
+    ['enabled', a.enabled], ['relaunch', a.relaunch_on_exit], ['revision', a.revision], ['notes', a.notes || null],
+    ...a.tokens.map((t) => ['token', `${t.source} ${t.name}: ${t.text}`]),
+    ...Object.entries(a.links).map(([name, url]) => ['link', `${name} ${url}`]),
+    ...a.channels.map((ch) => ['channel', `${ch.type} ${ch.state}`]),
   ];
-  return [`${a.name} (${a.id})`, ...rows.map(([k, v]) => `  ${k.padEnd(10)}  ${v ?? '-'}`),
-    ...a.channels.map((ch) => `  channel     ${ch.type} ${ch.state}`)].join('\n');
+  return [`${a.name} (${a.id})`, ...rows.map(([k, v]) => `  ${k.padEnd(11)}  ${v ?? '-'}`)].join('\n');
+}
+
+// The caller and one line per grant naming it, objects by name where the caller can list them, else by id.
+async function formatMe(me) {
+  const types = new Set(me.grants.map((g) => g.object_type));
+  const byId = (list, name) => new Map(list.map((x) => [x.id, x[name]]));
+  const spaces = types.has('space') || types.has('tag') ? byId((await api('GET', '/v1/spaces')).spaces, 'slug') : new Map();
+  const agents = types.has('agent') ? byId((await api('GET', '/v1/agents')).agents, 'name') : new Map();
+  const nodes = types.has('node') ? byId((await api('GET', '/v1/nodes')).nodes, 'name') : new Map();
+  const object = ({ object_type: type, object: o }) => {
+    if (type === 'space') return `space ${spaces.get(o.space) ?? o.space}`;
+    if (type === 'tag') return `tag ${spaces.get(o.space) ?? o.space}:${o.tag}`;
+    if (type === 'agent') return `agent ${agents.get(o.agent) ?? o.agent}`;
+    return `node ${nodes.get(o.node) ?? o.node}`;
+  };
+  const p = me.principal;
+  return [`${p.name} (${p.type}, ${p.id})`, `tailscale login: ${me.tailscale_login ?? '-'}`,
+    me.grants.length ? 'grants:' : 'grants: none',
+    ...me.grants.map((g) => `  ${g.role} on ${object(g)}${g.expires_at ? `, expires ${g.expires_at}` : ''}`)].join('\n');
 }
 
 const AGENT_FIELDS = {
@@ -168,6 +216,19 @@ function formatUsage(r) {
 }
 
 const COMMANDS = {
+  async me(args) {
+    const { values } = parse(args, {}, 0);
+    const me = await api('GET', '/v1/me');
+    return values.json ? me : formatMe(me);
+  },
+
+  // Any JSON read the CLI has no command for (events, nodes, grants, health), with the CLI's credentials.
+  async get(args) {
+    const { positionals: [p] } = parse(args, {}, 1);
+    if (!p.startsWith('/')) throw usage('the path must start with /, e.g. /v1/events?agent=reviewer');
+    return api('GET', p);
+  },
+
   async contact(args) {
     const { values, positionals: [ref] } = parse(args, { type: str }, 1);
     const q = values.type ? `?type=${enc(values.type)}` : '';

@@ -1,7 +1,9 @@
 'use strict';
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
@@ -50,14 +52,17 @@ before(() => new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
   base = `http://127.0.0.1:${server.address().port}`;
   resolve();
 })));
-after(() => server.close());
+const tmpDirs = [];
+const tmpDir = (prefix) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
+after(() => { server.close(); for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 beforeEach(() => { routes = {}; requests = []; });
 
-// execFile, not execFileSync: the stub server runs in this process's event loop.
+// execFile, not execFileSync: the stub server runs in this process's event loop. An env value undefined unsets it.
 function run(args, env = {}) {
+  const merged = { ...process.env, ROSTR_URL: base, ROSTR_TOKEN: 'rostr_test', ...env };
+  for (const [k, v] of Object.entries(merged)) if (v === undefined) delete merged[k];
   return new Promise((resolve) => {
-    execFile(process.execPath, [CLI, ...args],
-      { env: { ...process.env, ROSTR_URL: base, ROSTR_TOKEN: 'rostr_test', ...env } },
+    execFile(process.execPath, [CLI, ...args], { env: merged },
       (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr }));
   });
 }
@@ -304,17 +309,137 @@ test('agents lists REPORTS TO: the name, (hidden) for an agent the caller cannot
 
 test('agent show prints the agent with who it reports to', async () => {
   const agent = { id: CIO, name: 'dev', space_slug: 'work', node_name: 'workstation', node_state: 'online', status: 'working', kind: 'omp',
-    profile: 'omp', cwd: '/w/a', workspace_label: null, tags: [], enabled: true, revision: 7, notes: '', channels: [],
+    profile: 'omp', cwd: '/w/a', workspace_label: null, tags: [], enabled: true, relaunch_on_exit: true, revision: 7, notes: '',
+    channels: [], tokens: [], links: {}, last_active_at: null,
     reports_to: { type: 'agent', principal_id: 'p', agent_id: 'p', name: 'CIO', space: 'work', retired: true } };
   routes['GET /v1/agents/dev'] = [200, { agent }];
   let r = await run(['agent', 'show', 'dev']);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /^dev \(0192f1c4-.*\)$/m);
-  assert.match(r.stdout, /^ {2}reports to {2}CIO \(work, retired\)$/m);
+  assert.match(r.stdout, /^ {2}reports to {3}CIO \(work, retired\)$/m);
   routes['GET /v1/agents/dev'] = [200, { agent: { ...agent, reports_to: { hidden: true } } }];
   r = await run(['agent', 'show', 'dev']);
-  assert.match(r.stdout, /^ {2}reports to {2}\(hidden\)$/m);
+  assert.match(r.stdout, /^ {2}reports to {3}\(hidden\)$/m);
   routes['GET /v1/agents/dev'] = [200, { agent: { ...agent, reports_to: null } }];
   r = await run(['agent', 'show', 'dev']);
-  assert.match(r.stdout, /^ {2}reports to {2}-$/m);
+  assert.match(r.stdout, /^ {2}reports to {3}-$/m);
+});
+
+test('agent show prints last active, relaunch, one line per token, link and channel; none of them when absent', async () => {
+  const agent = { id: CIO, name: 'dev', space_slug: 'work', node_name: 'workstation', node_state: 'online', status: 'working', kind: 'omp',
+    profile: 'omp', cwd: '/w/a', workspace_label: null, tags: [], enabled: true, relaunch_on_exit: false, revision: 7, notes: '',
+    reports_to: null, last_active_at: '2026-10-09T12:00:00.000Z',
+    tokens: [{ source: 'herdr-pane', name: 'title', text: 'fixing login' }, { source: 'herdr-workspace', name: 'prompt', text: 'make it work' }],
+    links: { web: 'https://workstation.example.net:7317/?pane=w1%3Ap1' },
+    channels: [{ id: 'c1', type: 'herdr-pane', source: 'observed', state: 'ok' }] };
+  routes['GET /v1/agents/dev'] = [200, { agent }];
+  let r = await run(['agent', 'show', 'dev']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^ {2}last active {2}2026-10-09T12:00:00\.000Z$/m);
+  assert.match(r.stdout, /^ {2}relaunch {5}false$/m);
+  assert.match(r.stdout, /^ {2}token {8}herdr-pane title: fixing login\n {2}token {8}herdr-workspace prompt: make it work$/m);
+  assert.match(r.stdout, /^ {2}link {9}web https:\/\/workstation\.example\.net:7317\/\?pane=w1%3Ap1$/m);
+  assert.match(r.stdout, /^ {2}channel {6}herdr-pane ok$/m);
+  routes['GET /v1/agents/dev'] = [200, { agent: { ...agent, last_active_at: null, tokens: [], links: {}, channels: [] } }];
+  r = await run(['agent', 'show', 'dev']);
+  assert.match(r.stdout, /^ {2}last active {2}-$/m);
+  assert.doesNotMatch(r.stdout, /token|link|channel/);
+});
+
+const P = '0192f1c4-1111-7000-8000-000000000001';
+const grant = (role, object_type, object, expires_at = null) => ({ id: `g-${role}-${object_type}`, subject_type: 'principal',
+  subject: { principal: P }, role, object_type, object, expires_at, issued_by: P, created_at: '2026-10-01T00:00:00Z', revoked_at: null });
+const ME = {
+  principal: { id: P, type: 'person', name: 'alice', created_at: '2026-10-01T00:00:00Z' },
+  tailscale_login: 'alice@example.net',
+  credentials: [{ id: 'c1', provider: 'token', scope: null, created_at: '2026-10-01T00:00:00Z', last_used_at: null }],
+  grants: [
+    grant('owner', 'space', { space: 's-work' }),
+    grant('member', 'tag', { space: 's-work', tag: 'review' }),
+    grant('operator', 'agent', { agent: CIO }, '2027-01-01T00:00:00Z'),
+    grant('viewer', 'agent', { agent: 'a-retired' }),
+    grant('operator', 'node', { node: 'n1' }),
+  ],
+};
+
+test('me prints the caller, its Tailscale login and its grants with the names it can list', async () => {
+  routes['GET /v1/me'] = [200, ME];
+  routes['GET /v1/spaces'] = [200, { spaces: [{ id: 's-work', slug: 'work', name: 'Work', join_rules: {}, created_at: 'x' }] }];
+  routes['GET /v1/agents'] = [200, { agents: [{ id: CIO, name: 'CIO' }] }];
+  routes['GET /v1/nodes'] = [200, { nodes: [{ id: 'n1', name: 'workstation' }] }];
+  const r = await run(['me']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, [`alice (person, ${P})`, 'tailscale login: alice@example.net', 'grants:',
+    '  owner on space work', '  member on tag work:review', '  operator on agent CIO, expires 2027-01-01T00:00:00Z',
+    '  viewer on agent a-retired', '  operator on node workstation', ''].join('\n'));
+});
+
+test('me without grants or login asks nothing more; --json prints GET /v1/me as is', async () => {
+  const bare = { ...ME, principal: { ...ME.principal, type: 'service', name: 'dashboard' }, tailscale_login: null, grants: [] };
+  routes['GET /v1/me'] = [200, bare];
+  let r = await run(['me']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `dashboard (service, ${P})\ntailscale login: -\ngrants: none\n`);
+  assert.equal(requests.length, 1);
+  routes['GET /v1/me'] = [200, ME];
+  r = await run(['me', '--json']);
+  assert.deepEqual(JSON.parse(r.stdout), ME);
+  assert.equal(requests.length, 2);
+});
+
+function configHome(text) {
+  const dir = tmpDir('rostr-cli-');
+  if (text !== undefined) {
+    fs.mkdirSync(path.join(dir, 'rostr'));
+    fs.writeFileSync(path.join(dir, 'rostr', 'cli.env'), text);
+  }
+  return dir;
+}
+
+test('without ROSTR_URL the CLI reads both keys from cli.env: quotes stripped, export, comments and other keys ignored', async () => {
+  routes['GET /v1/me'] = [200, ME];
+  const dir = configHome(`# rostr\nOTHER=x\nROSTR_URL="${base}"\nexport ROSTR_TOKEN='rostr_file'\n`);
+  const r = await run(['me', '--json'], { ROSTR_URL: undefined, ROSTR_TOKEN: undefined, XDG_CONFIG_HOME: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(requests[0].auth, 'Bearer rostr_file');
+});
+
+test('the environment wins per key: its token over the file\'s; with ROSTR_URL set the file is not read', async () => {
+  routes['GET /v1/me'] = [200, ME];
+  const dir = configHome(`ROSTR_URL=${base}\nROSTR_TOKEN=rostr_file\n`);
+  let r = await run(['me', '--json'], { ROSTR_URL: undefined, ROSTR_TOKEN: 'rostr_env', XDG_CONFIG_HOME: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(requests[0].auth, 'Bearer rostr_env');
+  r = await run(['me', '--json'], { ROSTR_TOKEN: undefined, XDG_CONFIG_HOME: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(requests[1].auth, undefined, 'no token: no authorization header');
+});
+
+test('cli.env lives under ~/.config without XDG_CONFIG_HOME; no URL anywhere names both places and exits 64', async () => {
+  routes['GET /v1/me'] = [200, ME];
+  const home = tmpDir('rostr-home-');
+  fs.mkdirSync(path.join(home, '.config', 'rostr'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'rostr', 'cli.env'), `ROSTR_URL=${base}\n`);
+  let r = await run(['me', '--json'], { ROSTR_URL: undefined, ROSTR_TOKEN: undefined, XDG_CONFIG_HOME: undefined, HOME: home });
+  assert.equal(r.code, 0, r.stderr);
+  const empty = configHome();
+  r = await run(['me'], { ROSTR_URL: undefined, XDG_CONFIG_HOME: empty });
+  assert.equal(r.code, 64);
+  assert.match(r.stderr, new RegExp(`ROSTR_URL .*environment.*${path.join(empty, 'rostr', 'cli.env')}`));
+  assert.equal(requests.length, 1);
+});
+
+test('get sends one GET of the path with the token and prints the JSON; a path without / is a usage error', async () => {
+  const page = { events: [{ seq: 4, type: 'launched' }], next: 4 };
+  routes['GET /v1/events?agent=reviewer&limit=1000'] = [200, page];
+  let r = await run(['get', '/v1/events?agent=reviewer&limit=1000']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), page);
+  assert.deepEqual(requests.map((q) => [q.method, q.auth]), [['GET', 'Bearer rostr_test']]);
+  r = await run(['get', 'v1/nodes']);
+  assert.equal(r.code, 64);
+  assert.match(r.stderr, /must start with \//);
+  r = await run(['get', '/v1/nodes/nope']);
+  assert.equal(r.code, 1);
+  assert.equal(requests.length, 2);
 });

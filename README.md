@@ -173,9 +173,10 @@ computer.
 
 ### Agent skill
 
-[`skills/rostr/SKILL.md`](skills/rostr/SKILL.md) teaches coding agents to use rostr: find and reach agents,
-change them, read usage, add rostr to a computer and troubleshoot it. It is optional; install it into
-your agents with:
+[`skills/rostr/`](skills/rostr/SKILL.md) teaches coding agents (omp, Claude Code, Codex) to use rostr: who they
+are to rostr, which agents exist and what they are doing, how to reach one, who reports to whom, usage, events
+and health, changing agents and the rules that retire or bring them back. Its `references/` cover adding rostr
+to a computer, access and grants, and troubleshooting the client. It is optional; install it into your agents with:
 
 ```bash
 npx skills add ~/rostr --skill rostr -g -y
@@ -183,13 +184,20 @@ npx skills add ~/rostr --skill rostr -g -y
 
 ## CLI
 
-`bin/rostr` is a thin client of the REST API (`ROSTR_URL`, `ROSTR_TOKEN`): `contact`, `agents`, `usage`,
+`bin/rostr` is a thin client of the REST API: `me`, `get`, `contact`, `agents`, `usage`,
 `agent show|add|edit|retire`, `adopt`, `channel add|rm`, `principal add|tailscale`, `token create`, `grant add|rm`.
+It takes `ROSTR_URL` and `ROSTR_TOKEN` from the environment; when `ROSTR_URL` is unset, from `KEY=VALUE` lines in
+`~/.config/rostr/cli.env` (`$XDG_CONFIG_HOME/rostr/cli.env`; only those two keys, quotes stripped, the
+environment wins per key), so scripts and agents need no exported secret. The token may be left out where the
+server identifies you otherwise: through `tailscale serve`, your Tailscale login does.
+`rostr me` prints who you are (principal, Tailscale login) and your grants (`--json`: `GET /v1/me`).
+`rostr get <path>` prints any JSON `GET` (`/health`, `/v1/nodes`, `'/v1/events?agent=reviewer'`) with those credentials.
+`rostr agent show` prints an agent with its status, last activity, tokens, links and channels.
 `rostr usage --since 7d --by agent,model` prints tokens and cost per group with a total.
 `rostr agent edit dev --reports-to CTO` records who an agent reports to (an agent, or a person's principal
 id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
 `bin/rostr --help` lists the options. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden,
-64 usage.
+64 usage (also: no `ROSTR_URL` in the environment or `cli.env`).
 
 ## API
 

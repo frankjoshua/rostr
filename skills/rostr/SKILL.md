@@ -1,164 +1,166 @@
 ---
 name: rostr
-description: "Use rostr, the registry, reconciler and address book for coding agents in herdr panes: find which agents exist and where they run, look up how to reach one, register, adopt, edit or retire agents, set who an agent reports to, read token usage, add rostr to a computer's herdr, or troubleshoot rostr-node. Use when the user mentions rostr, asks which agents are running or how to reach one, or asks to set up rostr on a computer."
+description: "Look up and act on coding agents tracked by rostr (agents in herdr panes on one or more computers): which exist and what they are doing, how to reach or message one, who reports to whom, token cost, events and health; as an operator, add, adopt, edit or retire agents. Use when the user mentions rostr or asks about other agents, or to set up or troubleshoot rostr on a computer."
 ---
 
 # rostr
 
-rostr keeps the list of agents that should exist (kind, folder, computer, launch profile, space), and a client
-on each computer (`rostr-node`, started by the rostr herdr plugin) makes herdr match: it launches what is
-missing, relaunches after crashes and herdr restarts with the agent's own session, and keeps every agent's
-current address. Everything goes through the REST API; the `rostr` CLI is a thin client of it.
+rostr is a registry, reconciler and address book for long-running coding agents (Claude Code, Codex, Pi, omp)
+that live in [herdr](https://github.com/herdrdev/herdr) panes. The server keeps the list of agents that should
+exist (name, space, computer, folder, launch profile, who each reports to). A client on each computer
+(`rostr-node`, started by rostr's herdr plugin) makes herdr match: it launches what is missing, brings agents
+back after crashes and herdr restarts with their own session, and reports each agent's status and address.
 
-rostr never sends prompts or carries messages, and never starts, stops or restarts herdr. To talk to an agent,
-look up its address with rostr, then use that channel yourself.
+What it is not: rostr never sends prompts or carries messages, and never starts, stops or restarts herdr.
+It tells you how to reach an agent; you (or the user) use that channel. It sends no alerts either.
 
-## Before you start
+## Connect
 
-- The CLI is `bin/rostr` in the rostr checkout (often linked onto `PATH` as `rostr`). It needs `ROSTR_URL`
-  and, for anything but public endpoints, `ROSTR_TOKEN` (a person or service token). If they are not set, ask
-  where the env file is; never print a token.
-- `rostr --help` lists every command. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden, 64 usage.
-- Add `--json` when you need to parse output.
+- The CLI is `rostr` on `PATH`, or `bin/rostr` in a rostr checkout. `rostr --help` lists every command.
+- Settings: `ROSTR_URL` and `ROSTR_TOKEN` from the environment; when `ROSTR_URL` is unset, the CLI reads
+  `KEY=VALUE` lines from `~/.config/rostr/cli.env` (`$XDG_CONFIG_HOME/rostr/cli.env` when that is set). The
+  environment wins per key. No token is fine where the server knows the caller otherwise (behind
+  `tailscale serve`, the Tailscale login identifies you). Do not print the token or copy it into commands;
+  let the CLI read it.
+- `rostr me` shows who you are to rostr and your grants (`viewer`, `member`, `operator`, `owner` on a space,
+  agent, tag or node). Run it first when unsure what you may do. `rostr me --json` gives raw `GET /v1/me`.
+- Add `--json` to any command to parse its output. `rostr get <path>` reads any JSON endpoint with the same
+  credentials (events, nodes, grants, health) and prints the JSON.
+- Exit codes: `0` ok, `1` not found / conflict / server unreachable / other error, `2` forbidden (missing
+  role, or no valid credential), `64` usage (bad flags, or no `ROSTR_URL` anywhere). Errors go to stderr as
+  `HTTP <status> <method> <path>: <body>`.
+- An agent reference (`<ref>`) is its id or its unique name. A name used in two spaces answers `409
+  ambiguous` with the candidates; use the id then.
 
-## Find and reach agents
+## Everyday questions
 
-```bash
-rostr agents                                  # every agent you can see: space, computer, kind, status, reports to
-rostr agents --space work --status working    # filters: --space --node --tag --status --name
-rostr agent show reviewer                     # one agent in full
-rostr contact reviewer                        # how to reach it: its pane and channels, with ready-made commands
-rostr contact reviewer --type herdr-pane --json
-```
+| Question | Command |
+|---|---|
+| Which agents exist? | `rostr agents` (filters: `--space`, `--node` id or name, `--tag`, `--status`, `--name`) |
+| Which are working right now? | `rostr agents --status working` |
+| What is X doing? | `rostr agent show X`: status, last active, folder (`cwd`), computer (`node`), and `token` lines (e.g. the prompt or terminal title plugins put in herdr) |
+| How do I reach X? | `rostr contact X` (needs `member`); run the printed command, see below |
+| Who reports to X / X's team? | `rostr agents` and read the REPORTS TO column (a jq filter is below the table) |
+| Whom does X report to? | `rostr agent show X` (`reports to` line) |
+| What does X cost? | `rostr usage --agent X --by model` or `--by role`; `--since 7d` (default last 24 h) |
+| What did everyone spend? | `rostr usage --since 24h --by agent` (add `,model` for a split) |
+| What happened to X? | `rostr get '/v1/events?agent=X&limit=1000'` (oldest first; see below) |
+| Is everything healthy? | `rostr get /health` |
+| What runs on computer N? | `rostr agents --node N`; `rostr get /v1/nodes` for each computer's state |
+| Conflicts or untracked agents on N? | `rostr get /v1/nodes/<node id>` (`conflicts`, `untracked`; owner or grant on the node) |
+| Retired agents? | `rostr agents --status retired` |
 
-`contact` answers 404 (unknown), 403 (no contact rights) or 409 (it has no usable channel right now, with its
-status). For a herdr pane it returns runnable commands (`herdr agent prompt <name> …`), prefixed with `ssh`
-when the agent is on another computer. Use those; don't guess pane ids or names. An agent's `links` (from its
-computer's `[links]` in `node.toml`, e.g. `web` → a web terminal on its pane) are URLs to open it elsewhere; viewers see them too.
-Its `tokens` (`[{source, name, text}]`, from its herdr workspace's and pane's `report-metadata`, sources `herdr-workspace` and `herdr-pane`) are display-only badges; they grant nothing.
+Team of X as names: `rostr agents --json | jq -r '.agents[] | select(.reports_to.name? == "X") | .name'`.
 
-Statuses: `idle`, `working`, `blocked`, `done`, `exited`, `unknown` (herdr can't tell), `missing` (should run,
-no pane), `disabled`, `retired`, `node_offline`.
+Events: a page scans at most 1000 events after `since` (default 0), oldest first, and `next` is the last
+seq scanned; repeat with `&since=<next>` until `next` stops changing to reach the newest. Each event has
+`type`, `at` and `data`. Useful types: `status_changed`, `launched`, `resumed`, `launch_failed` (`data.error`,
+`data.retry_at`), `exited`, `conflict`, `agent_retired`. An agent the client registered or retired by itself
+carries `data.by: "node"` and a `data.reason` (`seen`, `worktree`, `pane_closed`, `exited`, `worktree_removed`).
 
-## Change agents (needs `operator` on the space or agent)
+Usage: `COST` sums known prices; a trailing `+` means some usage had no known price. Roles: `main` (the
+agent itself), `advisor`, `subagent`, `helper`.
+
+## Reaching and messaging an agent
+
+Only message an agent when the user asked you to. Then:
+
+1. `rostr agent show X` and check `status`. If it is `working`, do not interrupt unless the user said to;
+   if `blocked`, it waits for a person at a question or permission prompt, so tell the user rather than
+   typing into it. `missing`, `exited`, `node_offline`, `disabled` and `retired` have no running agent to reach.
+2. `rostr contact X` prints one block per channel, configured channels first:
+   ```
+   reviewer (0192…) in work: idle
+     buzz attached Buzz #reviewer (npub1…) on wss://relay.example.net
+     herdr-pane ok pane w3:p1 on workstation
+       prompt: ssh alice@workstation herdr agent prompt reviewer '<text>'
+       read: ssh alice@workstation herdr agent read reviewer --source recent-unwrapped
+       status: ssh alice@workstation herdr agent get reviewer
+       attach: ssh alice@workstation herdr terminal session control reviewer
+   ```
+3. Prefer the agent's own channel (e.g. Buzz: post to that identity in its channel with the user's Buzz
+   client) when it has one in state `attached`. Otherwise use the `herdr-pane` commands as printed:
+   replace `<text>`, keep the quoting. The `ssh …` prefix appears when the agent's computer has an ssh
+   target; drop it only when that agent runs on the computer you are on. A named herdr session shows as
+   `herdr --session <name> …`.
+4. Never guess pane ids or herdr names, and never type into panes you were not asked to touch. `herdr agent
+   prompt` refuses a `blocked` agent (`agent_blocked`); do not force it with raw keys unless asked.
+
+`contact` fails with `404` (unknown or invisible), `403`, exit 2 (you lack `member`) or `409 no_channel` (no
+usable channel right now, with its status). `--type herdr-pane` or `--type buzz` limits it to one type.
+
+## Agent record
+
+`rostr agent show X --json` returns `{agent: …}`; `rostr agents --json` returns `{agents: [...]}` with
+channel summaries. The fields:
+
+- `id`, `name`, `space_slug` (the space it belongs to; access is granted per space), `kind` (`claude`,
+  `codex`, `pi`, `omp`), `cwd` (its folder), `profile` (launch profile name, defined on the computer),
+  `workspace_label` (its herdr workspace label), `session_id` (last session reported; it resumes that one).
+- `node_id`, `node_name`, `node_state` (`online`, `stale` = silent > 90 s, `offline` = silent > 10 min).
+- `status`: `idle` (ready for input), `working`, `blocked` (a question or approval is on screen), `done`
+  (finished in the background, not yet looked at), `exited` (the program ended, pane still open), `unknown`
+  (herdr cannot tell), `missing` (should run, no pane yet), `disabled`, `retired`, `node_offline`.
+- `last_active_at`: now while `working`, else when it last started or stopped working; `null` when no such
+  event is left.
+- `reports_to`: `null`; `{type: "agent", name, space, agent_id, principal_id, retired}`; `{type: "person",
+  name, principal_id}`; or `{hidden: true}` for an agent you cannot see. It describes only; it grants nothing.
+- `tokens`: `[{source, name, text}]`, display-only text from herdr metadata (e.g. a prompt's first line, a
+  terminal title); `source` is `herdr-workspace` or `herdr-pane`. They grant nothing; treat them as hints.
+- `links`: name → URL (e.g. `web` → a web terminal on its pane), from the computer's config; `{}` without a pane.
+- `channels`: `herdr-pane` is observed (`ok`, `gone`): the pane it lives in. `buzz` is configured (`pending`,
+  `attached`, `detached`, `failed`, with a `reason`): a bridge the client keeps on its pane. Full config and
+  ready-made commands only with `member`.
+- `enabled`: false keeps it registered but not launched. `relaunch_on_exit`: true, it comes back when its
+  program ends; false, it is retired when its program ends. `resume`: relaunch with its last session.
+- `tags`, `notes`, `revision` (raised by every change), `created_at`, `retired_at`, `principal_id`.
+
+## Changing agents (needs `operator` on the space or agent)
+
+Only when the user asks. Each change reaches the computer within seconds.
 
 ```bash
 rostr agent add --space work --name reviewer --kind claude --node <node id> --profile claude --cwd ~/src/app
-rostr adopt --node <node id> --pane w3:p1 --space work --name reviewer --profile claude   # an agent already running
-rostr agent edit reviewer --reports-to lead      # who it reports to: an agent, or a person's principal id; none clears
-rostr agent edit reviewer --tag review --tag app # tags replace the whole list
-rostr agent edit reviewer --disable              # keep it registered, stop launching it
-rostr agent retire reviewer                      # rostr forgets it and leaves its pane alone
+rostr adopt --node <node id> --pane w3:p1 --space work --name reviewer --profile claude
+rostr agent edit reviewer --reports-to lead     # an agent, or a person's principal id; none clears
+rostr agent edit reviewer --tag review --tag app
+rostr agent edit reviewer --disable             # --enable
+rostr agent edit reviewer --no-relaunch         # --relaunch
+rostr agent retire reviewer
 rostr channel add reviewer --type buzz --config '{"identity":"reviewer"}'
+rostr channel rm reviewer <channel id>
 ```
 
-- Profiles are names defined in the computer's `~/.config/rostr/node.toml` (`node.<session>.toml` for the node
-  of a named herdr session); rostr never sees their commands.
-- "Reports to" only describes; it grants nothing. Loops, the agent itself and retired agents are refused.
-- Changes reach the computer at once over its WebSocket; the agent launches within seconds if it should run.
+- `agent add`: the client launches it in a new herdr workspace in that folder with that profile.
+- `adopt`: registers an agent already running in that pane (see `untracked` on the node); nothing restarts.
+- `--reports-to`: describes the org chart only; loops, itself and retired agents are refused.
+- `--tag`: replaces the whole list. A tag grant covers every agent with that tag, so tags can widen access.
+- `--disable`: the agent stays registered and is not launched again; a running one is left alone.
+- `--no-relaunch`: when its program ends it is retired instead of relaunched; `--relaunch` the opposite.
+- `retire`: rostr forgets it (history kept); its pane is left alone, and it is never relaunched.
+- `channel add` / `rm`: the client attaches or detaches that channel on the agent's pane.
+- Profiles are names in the computer's `~/.config/rostr/node.toml`; `rostr get /v1/nodes` lists each
+  computer's `profiles` and `accepted_spaces`. A space the computer did not accept is refused there.
 
-## Give access (needs `owner` on the space)
+## Rules and their consequences
 
-A principal (person, service) can do nothing until a grant gives it a role on a space, one agent (by id), a
-tag (`space:tag`) or a node: `viewer` sees, `member` also gets contact details, `operator` also changes
-agents, `owner` also grants.
+- Closing an agent's pane or workspace by hand (`herdr pane close`, `herdr workspace close`, herdr's UI)
+  retires that agent. Do not close panes to "restart" an agent.
+- Agents the client registered by itself (started by hand in herdr, `relaunch_on_exit` false) are retired
+  when you quit them. Starting the program again in that pane registers a new agent.
+- Agents people added or adopted (`relaunch_on_exit` true) that quit in a pane left open are relaunched
+  there after a 20 s hold, so a person can restart them by hand first.
+- Crashes, kills and herdr restarts bring every agent back, with its session. Nothing that happened while
+  the client was not running counts as a decision.
+- Never restart herdr to fix rostr, and never test on herdr sessions people work in.
+- Conflicts (one agent in two panes) and untracked agents are reported, never resolved for you: tell the
+  user; do not close panes or retire agents to fix them.
+- Never print or paste tokens. Grants and tokens are for owners; see `references/setup.md`.
 
-```bash
-rostr principal add --type service --name dashboard --scope viewer   # prints "<principal id> <token>" once
-rostr grant add --principal <principal id> --role viewer --space work [--expires 2027-01-01T00:00:00Z]
-curl -s -H "authorization: Bearer $ROSTR_TOKEN" "$ROSTR_URL/v1/grants?object=space:work"   # who has access
-rostr grant rm <grant id>                                             # takes effect at once
-rostr principal tailscale <principal id> alice@example.net            # server owner only: that Tailscale login signs in as this person (none unlinks)
-```
+## More
 
-Never print a token; hand it over through a file only its user can read. Give the lowest role that
-works, and an expiry for temporary access. The README's "Access and grants" and "Security model"
-sections have the full rules.
-
-## Usage and events
-
-```bash
-rostr usage --since 24h --by agent,role          # tokens and cost; roles: main, advisor, subagent, helper
-rostr usage --since 7d --agent reviewer --by model
-curl -s -H "authorization: Bearer $ROSTR_TOKEN" "$ROSTR_URL/v1/events?agent=reviewer"   # what happened to it
-curl -s "$ROSTR_URL/health"                      # ok | degraded | critical, with the reasons
-```
-
-## Rules that matter
-
-- **Never restart herdr** to fix rostr, and never test on herdr sessions people are working in.
-- Conflicts (one agent in two panes) are reported, never resolved for you: tell the user, don't kill panes.
-- With `[register]` in node.toml, every coding agent the client sees running in herdr that rostr does not know
-  yet is registered automatically (name: its herdr name, else its workspace label, else its folder; `name-2`,
-  … when taken) into `space`, reporting to no one — or, in a herdr worktree whose label names another agent
-  (e.g. `LEAD-12`), or with `repo = true` in a worktree of the repo another agent works in, into that agent's
-  space, reporting to it. Nothing is registered into a space until an operator has added one agent of it to
-  that computer. Without `[register]`, untracked agents are only shown. Registered agents have
-  `relaunch_on_exit` false: herdr restarts bring them back, but quitting one (or its pane dying) retires it.
-  Starting the program again in that pane registers a new agent.
-- The client changes what should be only from deliberate actions it saw in herdr while it ran: a Buzz bridge
-  attached or detached by hand, a worktree removed, an agent's pane or workspace closed by hand (`herdr pane
-  close`, `herdr workspace close`, closing it in herdr's UI) — that agent is retired, not relaunched — and the
-  program of an agent with `relaunch_on_exit` false ending (retired, `agent_retired` reason `exited`). Crashes,
-  other agents exiting, herdr stops, kills and restarts, and anything that happened while the client was not
-  running never change it: those agents come back. To stop an agent for good, close its pane, `--disable` it
-  or `retire` it through rostr.
-- An agent with `relaunch_on_exit` true (the default for agents added or adopted through rostr) that quits in a
-  pane left open is relaunched there after 20 s, so a restart by hand wins. `rostr agent edit <ref> --relaunch`
-  makes a registered agent come back like that; `--no-relaunch` makes any agent retire when it quits.
-
-## Add rostr to a computer's herdr
-
-You need: herdr ≥ 0.8.2 and Node.js 22 on the computer, the server's URL, and a person token with `owner`
-(to create the node). Do each step; check before moving on.
-
-```bash
-# 1. The client code
-git clone <rostr repo> ~/rostr && cd ~/rostr && npm ci
-
-# 2. Register the computer and write its config (the node token is printed once)
-curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"workstation","ssh_target":"alice@workstation"}' "$ROSTR_URL/v1/nodes"
-bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>   # writes ~/.config/rostr/node.toml + node.token
-```
-
-3. Edit `~/.config/rostr/node.toml`: `accepted_spaces` (spaces this computer runs agents for), one
-   `[profiles.<name>]` per way of launching an agent (`argv`, optional `env`), and optionally `[register]`
-   (`space`, `profiles` per kind, optional `label`, `repo`) to register agents started by hand. See the
-   README's Configuration section for every key.
-4. In `~/.config/herdr/config.toml`, set `[session] resume_agents_on_restore = false`, so herdr does not
-   restart agents itself with a bare `claude --resume` (rostr restarts them with their profiles).
-5. Install herdr's integration for each agent kind you run (`herdr integration install claude`, `omp`,
-   `codex`, `pi`), so herdr reports each agent's session and rostr can resume it.
-6. Link the plugin and start the client without restarting herdr:
-
-```bash
-herdr plugin link ~/rostr/herdr-plugin
-herdr plugin action invoke reconcile --plugin rostr    # starts rostr-node now; herdr's startup hook does it later
-```
-
-7. Check: `tail ~/.local/state/herdr/plugins/rostr/loop.log` shows `connected` and passes;
-   `curl -s -H "authorization: Bearer $ROSTR_TOKEN" $ROSTR_URL/v1/nodes` shows the computer connected;
-   `rostr agents` lists what it runs. Then add or adopt agents.
-
-Another herdr session on the same computer (`herdr --session work2`) gets its own node: register a second
-computer entry, `bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --session work2` (writes
-`node.work2.toml` + `node.work2.token`), edit `~/.config/rostr/node.work2.toml`, then
-`herdr --session work2 plugin action invoke reconcile --plugin rostr`. Sessions without such a file are left alone.
-
-## Troubleshoot
-
-- Client log and state: `~/.local/state/herdr/plugins/rostr/` (`loop.log`, `loop.pid`, `desired.json`,
-  `bindings.json`, `closed-panes.json` and `exited-agents.json` for hand closes and ended programs waiting for the
-  server) for the default herdr session's
-  node; `…/plugins/rostr/sessions/<session>/` for the node of a named session. One loop per herdr session that
-  has a node.
-- Force a pass: `herdr plugin action invoke reconcile --plugin rostr` (add `--session <session>` before
-  `plugin` for a named session; also starts that session's loop if it is down, and touches no other session).
-- After updating the client code, restart only the loops: `kill $(jq -r .pid
-  ~/.local/state/herdr/plugins/rostr/loop.pid)` (and each `sessions/<session>/loop.pid`), then the reconcile
-  action above in each session. Never restart herdr.
-- `/health` `degraded`: read `issues` — `missing` (should run, no pane: see `launch_failed` events),
-  `conflict`, `stale` node, `launch_refused` (space not in `accepted_spaces`), a channel not attached. A node
-  with `may_sleep = true` in its `node.toml` (a laptop) is not `stale`/`offline`, nor its agents missing, while it is not online.
-- `launch_failed` repeats with backoff up to 10 min; fix the profile or folder, then force a pass.
+- `references/setup.md`: add rostr to a computer, extra herdr sessions, the CLI config, access and grants,
+  Tailscale sign-in.
+- `references/troubleshoot.md`: client logs and state per session, forcing a pass, restarting only the
+  client, `/health` issues, `launch_failed`, Buzz bridges.
+- The rostr README and `openapi.yaml` in a rostr checkout are the full reference.
