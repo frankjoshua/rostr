@@ -353,6 +353,71 @@ test('agent show prints the agent with who it reports to', async () => {
   assert.match(r.stdout, /^ {2}reports to {3}-$/m);
 });
 
+const inferenceAgent = (inference, kind = 'omp') => ({
+  id: CIO, name: 'dev', space_slug: 'work', node_name: 'workstation', node_state: 'online', status: 'idle', kind,
+  profile: kind, cwd: '/home/alice/app', workspace_label: null, tags: [], enabled: true, relaunch_on_exit: true,
+  revision: 1, notes: '', channels: [], tokens: [], links: {}, artifacts: [], last_active_at: null, reports_to: null, inference,
+});
+const inferenceObservation = (fields, source = 'omp-selection', reported_at = '2026-10-23T12:34:56.000Z') => ({
+  ...fields, source, reported_at,
+});
+
+test('agents preserves raw model/provider and the distinction between automatic selection and reported effort', async () => {
+  const inference = {
+    model: inferenceObservation({ id: 'org/model-v2', provider: 'custom-provider' }),
+    effort: inferenceObservation({ configured: 'auto', level: 'xhigh' }, 'omp-thinking'),
+  };
+  routes['GET /v1/agents'] = [200, { agents: [inferenceAgent(inference)] }];
+  const r = await run(['agents']);
+  assert.equal(r.code, 0, r.stderr);
+  const [header, row] = r.stdout.trimEnd().split('\n').map((line) => line.split(/ {2,}/));
+  const fields = Object.fromEntries(header.map((key, i) => [key, row[i]]));
+  assert.equal(fields['MODEL (LAST REPORTED)'], 'org/model-v2 · provider custom-provider');
+  assert.equal(fields['EFFORT (LAST REPORTED)'], 'auto → xhigh (reported level)');
+  assert.doesNotMatch(r.stdout, /fixed|frontier|budget/i);
+});
+
+test('agent inference does not invent missing models, providers, selectors or effort levels', async () => {
+  const cases = [
+    { kind: 'claude', inference: null, model: 'Model not reported · Claude Code', effort: 'Effort not reported' },
+    { kind: 'codex', inference: { model: inferenceObservation({ id: null, provider: 'local-provider' }, 'codex-session', null), effort: null },
+      model: 'Model not reported · provider local-provider · Codex', effort: 'Effort not reported' },
+    { inference: { model: inferenceObservation({ id: 'raw/model-id', provider: null }), effort: inferenceObservation({ configured: 'auto', level: null }) },
+      model: 'raw/model-id', effort: 'configured auto; level not reported' },
+    { inference: { model: null, effort: inferenceObservation({ configured: null, level: 'high' }) },
+      model: 'Model not reported · OMP', effort: 'high (reported level; selector not reported)' },
+    { inference: { model: null, effort: inferenceObservation({ configured: 'off', level: null }) },
+      model: 'Model not reported · OMP', effort: 'configured off; level not reported' },
+    { inference: { model: null, effort: inferenceObservation({ configured: null, level: 'off' }) },
+      model: 'Model not reported · OMP', effort: 'off (reported level; selector not reported)' },
+  ];
+  for (const c of cases) {
+    const agent = inferenceAgent(c.inference, c.kind);
+    routes['GET /v1/agents/dev'] = [200, { agent }];
+    const shown = await run(['agent', 'show', 'dev']);
+    assert.equal(shown.code, 0, shown.stderr);
+    const fields = Object.fromEntries(shown.stdout.trimEnd().split('\n').slice(1).map((line) => line.trimStart().split(/ {2,}/)));
+    assert.equal(fields.model, c.model);
+    assert.equal(fields.effort, c.effort);
+    assert.doesNotMatch(shown.stdout, /fixed|frontier|budget/i);
+  }
+});
+
+test('agent show reports separate observation provenance and unknown timestamps without substituting now', async () => {
+  const agent = inferenceAgent({
+    model: inferenceObservation({ id: 'claude-sonnet-5-5', provider: null }, 'claude-response'),
+    effort: inferenceObservation({ configured: null, level: 'medium' }, 'claude-response', null),
+  }, 'claude');
+  routes['GET /v1/agents/dev'] = [200, { agent }];
+  const r = await run(['agent', 'show', 'dev']);
+  assert.equal(r.code, 0, r.stderr);
+  const fields = Object.fromEntries(r.stdout.trimEnd().split('\n').slice(1).map((line) => line.trimStart().split(/ {2,}/)));
+  assert.equal(fields['model source'], 'claude-response');
+  assert.equal(fields['model last reported'], '2026-10-23T12:34:56.000Z');
+  assert.equal(fields['effort source'], 'claude-response');
+  assert.equal(fields['effort last reported'], 'Not reported');
+});
+
 
 const P = '0192f1c4-1111-7000-8000-000000000001';
 const grant = (role, object_type, object, expires_at = null) => ({ id: `g-${role}-${object_type}`, subject_type: 'principal',

@@ -64,6 +64,7 @@ test('migration: older databases gain agent metadata and node columns on open, r
   db.exec('ALTER TABLE agents DROP COLUMN reports_to'); // the agents table as released before the column
   db.exec('ALTER TABLE agents DROP COLUMN artifacts');
   db.exec('ALTER TABLE instances DROP COLUMN links');
+  db.exec('ALTER TABLE instances DROP COLUMN inference');
   db.exec('ALTER TABLE nodes DROP COLUMN may_sleep');
   db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('p', 'person', 'alice', 'now')").run();
   db.prepare("INSERT INTO spaces (id, name, slug, created_at) VALUES ('s', 'S', 's', 'now')").run();
@@ -72,19 +73,25 @@ test('migration: older databases gain agent metadata and node columns on open, r
   db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('a', 'agent', 'cio', 'now')").run();
   db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, profile, cwd, principal_id, created_at)
     VALUES ('a', 's', 'cio', 'omp', 'n', 'omp', '/a', 'a', 'now')`).run();
+  db.prepare("INSERT INTO instances (node_id, pane_id, address, agent_id, session_id, observed_at) VALUES ('n', 'w1:p1', '{}', 'a', 'S1', 'now')").run();
   assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('agents') WHERE name = 'reports_to'").get().n, 0);
   db.close();
   db = openDb(file);
   assert.deepEqual(db.prepare("SELECT name, reports_to, artifacts FROM agents WHERE id = 'a'").get(), { name: 'cio', reports_to: null, artifacts: '[]' });
   assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('instances') WHERE name = 'links'").get().n, 1);
   assert.equal(db.prepare("SELECT may_sleep FROM nodes WHERE id = 'n'").get().may_sleep, 0);
+  assert.deepEqual(db.prepare("SELECT pane_id, session_id, inference FROM instances WHERE agent_id = 'a'").get(),
+    { pane_id: 'w1:p1', session_id: 'S1', inference: null });
   db.prepare("UPDATE agents SET reports_to = 'p' WHERE id = 'a'").run();
   assert.throws(() => db.prepare("UPDATE agents SET reports_to = 'nobody' WHERE id = 'a'").run(), /FOREIGN KEY/);
   const artifacts = JSON.stringify([{ url: 'https://example.net/report/', metadata: { custom: { revision: 1 } } }]);
   db.prepare("UPDATE agents SET artifacts = ? WHERE id = 'a'").run(artifacts);
+  const inference = JSON.stringify({ model: { id: null, provider: 'custom', source: 'codex-session', reported_at: null }, effort: null });
+  db.prepare("UPDATE instances SET inference = ? WHERE agent_id = 'a'").run(inference);
   db.close();
   db = openDb(file); // a second open finds the column and changes nothing
   assert.equal(db.prepare("SELECT reports_to FROM agents WHERE id = 'a'").get().reports_to, 'p');
   assert.equal(db.prepare("SELECT artifacts FROM agents WHERE id = 'a'").get().artifacts, artifacts);
+  assert.equal(db.prepare("SELECT inference FROM instances WHERE agent_id = 'a'").get().inference, inference);
   db.close();
 });

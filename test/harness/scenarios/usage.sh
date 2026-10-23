@@ -55,4 +55,10 @@ say "2. more passes count nothing twice"
 for _ in 1 2 3; do herdr plugin action invoke reconcile --plugin rostr >/dev/null; sleep 2; done
 check
 
+say "3. reported inference comes from the bound main session, not helpers or guessed files"
+inference_matches() { api GET "/v1/agents/$1" | jq -e "$2" >/dev/null; }
+wait_for "OMP primary model and auto effort" 40 inference_matches "$O" '.agent.inference | .model.id == "fake-opus" and .model.provider == "harness" and .effort.configured == "auto" and .effort.level == "high"'
+wait_for "Claude response model and explicit effort" 40 inference_matches "$C" '.agent.inference | .model.id == "fake-sonnet" and .effort.level == "medium" and .effort.configured == null'
+api GET "/v1/agents/$Q" | jq -e '.agent.inference == null' >/dev/null || fail "guessed inference without a live session reference"
+
 say PASS

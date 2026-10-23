@@ -127,6 +127,121 @@ test('report: untracked_seen once per new untracked pane', () => {
     [{ pane_id: 'w9:p1', kind: 'claude', herdr_name: null, cwd: '/x', workspace_label: 'cio', status: 'working' }]);
 });
 
+const inference = (extra = {}) => ({
+  model: { id: 'raw/model-id', provider: 'custom', source: 'omp-selection', reported_at: '2026-10-06T12:00:00.000Z' },
+  effort: { configured: 'auto', level: 'high', source: 'omp-thinking', reported_at: null },
+  ...extra,
+});
+
+test('report inference: safe normalized observations are instance-only and visible to viewers', () => {
+  const w = world();
+  w.hello();
+  const viewer = w.person('vic', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+  const value = inference();
+  w.report({ instances: [w.inst({ session_id: 'S1', inference: {
+    ...value, path: '/private', model: { ...value.model, prompt: 'private', filename: '/private' },
+  } })], sessions: [{ agent_id: w.cio.id, session_id: 'S1' }] });
+  assert.deepEqual(w.model.getAgent(viewer.caller(), 'CIO').agent.inference, value);
+  assert.deepEqual(w.model.listAgents(viewer.caller()).agents[0].inference, value);
+  assert.deepEqual(JSON.parse(w.db.prepare('SELECT inference FROM instances WHERE agent_id = ?').get(w.cio.id).inference), value);
+  assert.equal('inference' in w.model.desiredFor(w.office.id).agents[0], false);
+  assert.equal('inference' in w.model.agentRow(w.cio.id), false);
+  const patched = w.model.updateAgent(w.alice(), 'CIO', { inference: null, notes: 'still read only' }).agent;
+  assert.deepEqual(patched.inference, value);
+  const created = w.model.createAgent(w.alice(), { space: 'work', name: 'other', kind: 'omp', node: w.office.id,
+    profile: 'omp', cwd: '/other', inference: value }).agent;
+  assert.equal(created.inference, null);
+});
+
+test('report inference: malformed metadata is dropped piecemeal without failing status or session reports', () => {
+  const w = world();
+  w.hello();
+  w.report({ instances: [w.inst({ status: 'idle', session_id: 'S1', inference: {
+    model: { provider: 'custom-provider', source: 'codex-session', reported_at: '2026-10-06T14:00:00+02:00' },
+    effort: { configured: {}, level: '\\nprivate', source: '/private/session.jsonl' },
+  } })], sessions: [{ agent_id: w.cio.id, session_id: 'S1' }] });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, {
+    model: { id: null, provider: 'custom-provider', source: 'codex-session', reported_at: '2026-10-06T12:00:00.000Z' }, effort: null,
+  });
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.status, 'idle');
+  assert.equal(w.model.agentRow(w.cio.id).session_id, 'S1');
+  for (const value of [false, [], 'bad', { model: null, effort: {} }, null, undefined]) {
+    w.report({ instances: [w.inst({ session_id: 'S1', inference: value })] });
+    assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+    assert.equal(w.db.prepare('SELECT inference FROM instances WHERE agent_id = ?').get(w.cio.id).inference, null);
+  }
+});
+
+test('report inference: bindings, kind and current session gate observations; nothing carries over', () => {
+  const w = world();
+  w.hello();
+  const value = inference();
+  const report = (extra = {}, sessions = []) => w.report({ instances: [w.inst({ session_id: 'S1', inference: value, ...extra })], sessions });
+  report({}, [{ agent_id: w.cio.id, session_id: 'S1' }]);
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, value);
+  report({ pane_id: 'w2:p1', session_id: 'S2', inference: undefined }, [{ agent_id: w.cio.id, session_id: 'S2' }]);
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+  report({ pane_id: 'w2:p1', session_id: 'S2' });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, value);
+  report({ pane_id: 'w2:p1', session_id: null });
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+  report({ session_id: 'S2', kind: 'claude' });
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+  report({ session_id: 'S1' });
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+  report({ session_id: 'S2' });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, value);
+  w.model.updateAgent(w.alice(), 'CIO', { kind: 'claude' });
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+  w.report({ instances: [], channels: [] });
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+});
+
+test('report inference: another node cannot overwrite an agent observation or publish an event for it', () => {
+  const w = world();
+  w.hello();
+  w.report({ instances: [w.inst({ session_id: 'S1', inference: inference() })], sessions: [{ agent_id: w.cio.id, session_id: 'S1' }] });
+  const seq = w.seq();
+  w.model.applyReport(w.laptop.id, { instances: [w.inst({ session_id: 'S1', inference: inference({ effort: null }) })],
+    sessions: [{ agent_id: w.cio.id, session_id: 'evil' }] });
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, inference());
+  assert.equal(w.model.agentRow(w.cio.id).session_id, 'S1');
+  assert.equal(w.after(seq).some((e) => e.type === 'inference_changed'), false);
+  w.model.updateAgent(w.alice(), 'CIO', { node: w.laptop.id });
+  assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
+});
+
+test('report inference: semantic transitions emit old/new while bound, timestamps and no-ops do not', () => {
+  const w = world();
+  w.hello();
+  const report = (value, extra = {}) => w.report({ instances: [w.inst({ session_id: 'S1', inference: value, ...extra })],
+    sessions: [{ agent_id: w.cio.id, session_id: 'S1' }] });
+  let seq = w.seq();
+  report(inference());
+  assert.equal(w.after(seq).some((e) => e.type === 'inference_changed'), false);
+  seq = w.seq();
+  report(inference());
+  const timed = inference({ model: { ...inference().model, reported_at: '2026-10-07T12:00:00.000Z' } });
+  report(timed);
+  assert.deepEqual(w.after(seq), []);
+  assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, timed);
+  const changed = inference({ effort: { ...inference().effort, level: 'xhigh' } });
+  report(changed);
+  assert.deepEqual(w.after(seq), [{ type: 'inference_changed', data: { old: timed, new: changed, pane_id: 'w1:p1' } }]);
+  seq = w.seq();
+  report(null, { pane_id: 'w2:p1' });
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'inference_changed'),
+    [{ type: 'inference_changed', data: { old: changed, new: null, pane_id: 'w2:p1' } }]);
+  seq = w.seq();
+  report(inference(), { pane_id: 'w2:p1' });
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'inference_changed'),
+    [{ type: 'inference_changed', data: { old: null, new: inference(), pane_id: 'w2:p1' } }]);
+  seq = w.seq();
+  w.report({ instances: [], channels: [] });
+  assert.equal(w.after(seq).some((e) => e.type === 'inference_changed'), false);
+});
+
 test('report links: the bound pane\'s links on every agent view, to viewers too; bad ones dropped; links_changed while bound', () => {
   const w = world();
   w.hello();

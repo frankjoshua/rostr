@@ -82,6 +82,26 @@ test('schedule request and event schemas reject unknown states, executable field
   assert.equal(valid('Event', { ...event, data: { schedule_id: 'schedule', name: 'Reviews' } }), false);
 });
 
+test('inference schemas retain provider-only and unknown effort, constrain provenance and event payloads', () => {
+  const valid = (schema, body) => ajv.validate(`${SPEC_ID}${schemaOf(schema)}`, body);
+  const observation = { model: { id: null, provider: 'custom-provider', source: 'codex-session', reported_at: null }, effort: null };
+  assert.equal(valid('Inference', observation), true);
+  assert.equal(valid('Inference', null), true);
+  assert.equal(valid('Inference', { model: null, effort: null }), false);
+  assert.equal(valid('Inference', { ...observation, filename: '/private/session' }), false);
+  assert.equal(valid('Inference', { ...observation, model: { ...observation.model, source: '/private/session' } }), false);
+  assert.equal(valid('Inference', { ...observation, model: { ...observation.model, id: 'x'.repeat(257) } }), false);
+  assert.equal(valid('Inference', { model: { ...observation.model, provider: null }, effort: null }), false);
+  for (const configured of [null, 'off', 'auto']) {
+    assert.equal(valid('Inference', { model: null, effort: { configured, level: 'high', source: 'omp-thinking', reported_at: null } }), true);
+  }
+  const event = { seq: 1, at: '2026-10-06T12:00:00.000Z', space_id: 'work', agent_id: 'agent', node_id: 'node', actor_id: 'node',
+    type: 'inference_changed', data: { old: null, new: observation, pane_id: 'w1:p1' } };
+  assert.equal(valid('Event', event), true);
+  assert.equal(valid('Event', { ...event, data: { ...event.data, filename: '/private/session' } }), false);
+  assert.equal(valid('Event', { ...event, data: { old: null, new: observation } }), false);
+});
+
 // ---- conformance: a real server, a real node WebSocket, every operation at least once
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -269,11 +289,13 @@ test('responses conform to openapi.yaml', async (t) => {
   // and the most an agent carries: 16 per source, herdr-pane before herdr-workspace
   const fill = (source, n) => Array.from({ length: n }, (_, i) => ({ source, name: `t${String(i).padStart(2, '0')}`, text: source }));
   const tokens = [...fill('herdr-pane', 16), { source: 'herdr-workspace', name: 'glyphs', text: '\u{F04C2}'.repeat(120) }, { source: 'herdr-workspace', name: 'mr_opened', text: '\u{F04C2} 3' }, ...fill('herdr-workspace', 14)];
+  const inference = { model: { id: 'claude-sonnet-5-5', provider: null, source: 'claude-response', reported_at: '2026-10-06T12:00:00.000Z' },
+    effort: { configured: null, level: 'medium', source: 'claude-response', reported_at: '2026-10-06T12:00:00.000Z' } };
   const report = (o = {}) => ({
     type: 'report',
     instances: [
       { pane_id: 'w1:p1', address: address('w1:p1'), workspace_label: 'app', cwd: '/home/alice/src/app', kind: 'claude', herdr_name: 'reviewer',
-        status: 'working', session_id: 'S1', agent_id: reviewer.id, links: { web }, tokens },
+        status: 'working', session_id: 'S1', agent_id: reviewer.id, links: { web }, tokens, inference },
       { pane_id: 'w1:p2', address: address('w1:p2'), workspace_label: null, cwd: '/home/alice/src/other', kind: 'omp', herdr_name: 'other',
         status: 'idle', session_id: 'S2', agent_id: null },
     ],
@@ -299,12 +321,41 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal(detail.channels[0].node.name, 'workstation');
   assert.deepEqual([detail.links, listed.agents[0].links], [{ web }, { web }]);
   assert.deepEqual([detail.tokens, listed.agents[0].tokens], [tokens, tokens]);
+  assert.deepEqual([detail.inference, listed.agents[0].inference], [inference, inference]);
   const twinView = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: twin.id } })).agent;
   assert.deepEqual([twinView.links, twinView.tokens], [{}, []]); // no bound pane
+  assert.equal(twinView.inference, null);
   // working: active now; never worked: null (both validated as AgentView above)
   assert.ok(Date.parse(detail.last_active_at) > Date.now() - 60_000);
   assert.equal(twinView.last_active_at, null);
   assert.equal(ajv.validate(`${SPEC_ID}${schemaOf('AgentView')}`, { ...detail, last_active_at: 'yesterday' }), false);
+  const beforeInference = db.prepare('SELECT MAX(seq) seq FROM events').get().seq;
+  const providerOnly = { model: { id: null, provider: 'alternative', source: 'codex-session', reported_at: null }, effort: null };
+  const changedReport = report();
+  changedReport.instances[0].inference = providerOnly;
+  node.send('NodeReport', changedReport);
+  await waitFor(() => db.prepare("SELECT COUNT(*) n FROM events WHERE seq > ? AND type = 'inference_changed'").get(beforeInference).n === 1);
+  const changedView = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id } })).agent;
+  assert.deepEqual(changedView.inference, providerOnly);
+  const inferenceEvents = (await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&since=${beforeInference}` })).events;
+  assert.deepEqual(inferenceEvents.filter((e) => e.type === 'inference_changed').map((e) => e.data),
+    [{ old: inference, new: providerOnly, pane_id: 'w1:p1' }]);
+  for (const event of inferenceEvents) validate(schemaOf('Event'), event, 'inference change over node WebSocket');
+  node.send('NodeReport', report());
+  await waitFor(() => db.prepare("SELECT COUNT(*) n FROM events WHERE seq > ? AND type = 'inference_changed'").get(beforeInference).n === 2);
+  const malformedReport = report();
+  malformedReport.instances[0].inference = { model: { id: 'raw-id', source: '/private/session.jsonl' },
+    effort: { configured: {}, level: '\nprivate-message', source: 'claude-response' }, filename: '/private/session.jsonl' };
+  node.ws.send(JSON.stringify(malformedReport)); // intentionally outside the canonical NodeReport schema
+  await waitFor(() => db.prepare("SELECT COUNT(*) n FROM events WHERE seq > ? AND type = 'inference_changed'").get(beforeInference).n === 3);
+  const unknownView = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id } })).agent;
+  assert.equal(unknownView.inference, null);
+  assert.equal(unknownView.status, 'working');
+  const safeEvents = (await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&since=${beforeInference}` })).events;
+  assert.equal(JSON.stringify(safeEvents).includes('private'), false);
+  for (const event of safeEvents) validate(schemaOf('Event'), event, 'normalized malformed inference event');
+  node.send('NodeReport', report());
+  await waitFor(() => db.prepare("SELECT COUNT(*) n FROM events WHERE seq > ? AND type = 'inference_changed'").get(beforeInference).n === 4);
   const nodes = (await expect(200, 'GET', '/v1/nodes')).nodes;
   assert.deepEqual(nodes.map((n) => [n.name, n.may_sleep]), [['laptop', false], ['workstation', true]]);
   const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;
@@ -390,6 +441,7 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual(asViewer.reports_to, { hidden: true });
   assert.deepEqual(asViewer.links, { web }, 'links are shown to viewers');
   assert.deepEqual(asViewer.artifacts, artifacts);
+  assert.deepEqual(asViewer.inference, inference, 'safe inference is shown to viewers');
   await expect(403, 'GET', '/v1/agents/{ref}/contact', { params: { ref: reviewer.id }, token: bob.token.token });
   await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { artifacts: [] }, token: bob.token.token });
   const claimGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'claim', subject: { provider: 'tailscale', claim: 'domain', value: 'example.net' },
@@ -477,7 +529,7 @@ test('responses conform to openapi.yaml', async (t) => {
   for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
     'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed',
-    'schedule_created', 'schedule_changed']) assert.ok(types.has(type), type);
+    'schedule_created', 'schedule_changed', 'inference_changed']) assert.ok(types.has(type), type);
   await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
   await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
 

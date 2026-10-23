@@ -1,6 +1,6 @@
 ---
 name: rostr
-description: "Use rostr to find coding agents, inspect activity, channels, artifacts, usage and relationships; list independent schedules, their locations and observed runs; manage registry records through the CLI/API, or set up and troubleshoot rostr. Use when the user asks about agents or schedules tracked by rostr."
+description: "Use rostr to find coding agents, inspect activity, models/effort, channels, artifacts, usage and relationships; list independent schedules, their locations and observed runs; manage registry records through the CLI/API, or set up and troubleshoot rostr. Use when the user asks about agents or schedules tracked by rostr."
 ---
 
 # rostr
@@ -41,6 +41,7 @@ It tells you how to reach an agent; you (or the user) use that channel. It sends
 | Which agents exist? | `rostr agents` (filters: `--space`, `--node` id or name, `--tag`, `--status`, `--name`) |
 | Which are working right now? | `rostr agents --status working` |
 | What is X doing? | `rostr agent show X`: status, last active, folder (`cwd`), computer (`node`), and `token` lines (e.g. the prompt or terminal title plugins put in herdr) |
+| What model and effort did X report? | `rostr agent show X` (raw id/provider, selector/level, source and timestamps); `--json` exposes `inference` |
 | How do I reach X? | `rostr contact X` (needs `member`); run the printed command, see below |
 | Who reports to X / X's team? | `rostr agents` and read the REPORTS TO column (a jq filter is below the table) |
 | Whom does X report to? | `rostr agent show X` (`reports to` line) |
@@ -107,6 +108,18 @@ channel summaries. The fields:
   (herdr cannot tell), `missing` (should run, no pane yet), `disabled`, `retired`, `node_offline`.
 - `last_active_at`: now while `working`, else when it last started or stopped working; `null` when no such
   event is left.
+- `inference`: null or `{model, effort}`, each observation independently nullable. Model has raw `id`,
+  nullable `provider`, `source`, `reported_at`; id can be null when only the provider was reported.
+  Effort has nullable `configured` and `level`, `source`, `reported_at`. Auto -> High keeps the selector
+  separate from the reported level. A level without a selector is not necessarily fixed; missing is
+  unknown, not off. Only explicit `off` means off.
+- Inference is last-reported main-session evidence, not a promise about the next model or provider compute.
+  OMP selections/responses/thinking metadata, Claude Code responses/top-level effort and Codex
+  session-provider/turn-context metadata are read without changing agent programs. Helpers/advisors do
+  not set the main model. Exact live session references are required; no newest-file/profile-default
+  guesses. Catch-up, missing logs, unsupported formats or unobservable idle tree moves can leave unknowns.
+  No universal model-class mapping is imposed: callers can group raw ids/providers; `kind` is only runtime.
+  Agent edits cannot set `inference`. `inference_changed` refreshes semantic changes, not timestamp churn.
 - `reports_to`: `null`; `{type: "agent", name, space, agent_id, principal_id, retired}`; `{type: "person",
   name, principal_id}`; or `{hidden: true}` for an agent you cannot see. It describes only; it grants nothing.
 - `tokens`: `[{source, name, text}]`, display-only text from herdr metadata (e.g. a prompt's first line, a

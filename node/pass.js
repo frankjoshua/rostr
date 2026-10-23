@@ -6,6 +6,7 @@ const { assignHerdrNames } = require('../shared/names');
 const { CHANNEL_TYPES, getChannelType } = require('./channels');
 const { keyOf } = require('./usage');
 const { fillLink } = require('../shared/links');
+const { cleanInference } = require('../shared/inference');
 
 const REFUSAL_REPEAT_MS = 30 * 60_000;             // keeps /health's "launch_refused in the last hour" true while it lasts
 const MAX_PENDING_RESULTS = 500;                   // bound the unsent buffer while the server is unreachable
@@ -90,11 +91,16 @@ function dueRefusals(refused, seen, now) {
 // herdr tokens from observe().
 // Channels: one observed herdr-pane per bound pane that has a herdr name (an exited agent has none), built by
 // the herdr-pane plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
-function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, links = null, channelItems = [], channelChanges = [], agentChanges = [] }) {
+function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, links = null, channelItems = [], channelChanges = [], agentChanges = [], inference = {} }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, id]));
   const linksFor = (p) => {
     const values = { pane_id: p.pane_id, herdr_name: p.agent_name, session: herdr.session, workspace_id: p.workspace_id };
     return Object.fromEntries(Object.entries(links).map(([name, template]) => [name, fillLink(template, values)]));
+  };
+  const inferenceFor = (p) => {
+    const value = inference[agentOn.get(p.pane_id)];
+    return value && value.pane_id === p.pane_id && value.kind === p.kind && p.session_id && value.session === p.session_id
+      ? cleanInference(value.inference) : null;
   };
   const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map((p) => ({
     ...p,
@@ -102,6 +108,7 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, revi
     herdr_name: p.agent_name,
     status: p.kind ? p.agent_status || 'unknown' : 'exited',
     agent_id: agentOn.get(p.pane_id) ?? null,
+    inference: inferenceFor(p),
     ...(links && { links: linksFor(p) }),
   }));
   const pane = getChannelType('herdr-pane');

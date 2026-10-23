@@ -34,7 +34,7 @@ function agentStatus(row, state, instance) {
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
 const DEFAULTS = { workspace_label: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
-  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'last_active_at']);
+  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
 
 function agentsModel(ctx) {
@@ -97,6 +97,8 @@ function agentsModel(ctx) {
       notes: row.notes, principal_id: row.principal_id, created_at: row.created_at, retired_at: row.retired_at,
       status, node_state: state, channels, links: parse(instance?.links) ?? {},
       tokens: parse(instance?.tokens) ?? [], last_active_at: status === 'working' ? at : worked,
+      inference: instance?.session_id && instance.session_id === row.session_id && instance.kind === row.kind
+        ? parse(instance.inference) : null,
       artifacts: parse(row.artifacts),
     };
   }

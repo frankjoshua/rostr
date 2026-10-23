@@ -1279,7 +1279,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
         - type: object
-          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens, artifacts, last_active_at]
+          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens, inference, artifacts, last_active_at]
           properties:
             reports_to: { $ref: '#/components/schemas/ReportsTo' }
             node_id: { type: string }
@@ -1305,6 +1305,15 @@ components:
                 them with `herdr workspace|pane report-metadata`), relayed uninterpreted for clients to show; `[]` when
                 there are none or no bound pane. They change with the workspace or pane (`tokens_changed`). Shown to everyone who may see
                 the agent; a token grants nothing.
+            inference:
+              $ref: '#/components/schemas/Inference'
+              readOnly: true
+              description: |
+                Last-reported main-agent observations for the bound pane's matching kind and session; null without
+                matching metadata. Visible to viewers. Stored only on the instance, never desired agent state.
+                Raw model/provider ids are not model classes. Missing effort is unknown, not off; a reported level
+                does not guarantee internal compute or equivalence across models. Selection and response provenance
+                are distinct. Session or pane changes never carry over an earlier observation.
             last_active_at:
               type: [string, 'null']
               format: date-time
@@ -1312,6 +1321,46 @@ components:
                 When the agent was last active, from the event log: the server's current time while its status is
                 `working`; otherwise the time of its latest `status_changed` event to or from `working`; `null` when
                 no such event is left within event retention.
+    Inference:
+      description: |
+        Safe, last-reported main-agent metadata, not a promise about the next request. Both model and effort are
+        present and nullable; when both are unknown the whole value is null. Unknown keys are stripped on input,
+        malformed pieces become null without failing a report, and no timestamps are fabricated.
+      oneOf:
+        - type: 'null'
+        - type: object
+          additionalProperties: false
+          required: [model, effort]
+          properties:
+            model: { $ref: '#/components/schemas/InferenceModel' }
+            effort: { $ref: '#/components/schemas/InferenceEffort' }
+          anyOf:
+            - properties: { model: { type: object } }
+            - properties: { effort: { type: object } }
+    InferenceModel:
+      type: [object, 'null']
+      additionalProperties: false
+      required: [id, provider, source, reported_at]
+      properties:
+        id: { type: [string, 'null'], minLength: 1, maxLength: 256, pattern: '^(?=.*\S)[^\p{C}\p{Zl}\p{Zp}]+(?![\s\S])', description: Raw model id; slashes are retained. }
+        provider: { type: [string, 'null'], minLength: 1, maxLength: 128, pattern: '^(?=.*\S)[^\p{C}\p{Zl}\p{Zp}]+(?![\s\S])', description: 'Explicitly observed provider, never inferred from a model id or runtime.' }
+        source: { type: string, pattern: '^[a-z][a-z0-9_-]{0,63}(?![\s\S])', description: 'Safe provenance identifier, never a path or message.' }
+        reported_at: { type: [string, 'null'], format: date-time, description: Source time normalized to UTC; null if absent or invalid. }
+      anyOf:
+        - properties: { id: { type: string } }
+        - properties: { provider: { type: string } }
+    InferenceEffort:
+      type: [object, 'null']
+      additionalProperties: false
+      required: [configured, level, source, reported_at]
+      properties:
+        configured: { type: [string, 'null'], minLength: 1, maxLength: 64, pattern: '^(?=.*\S)[^\p{C}\p{Zl}\p{Zp}]+(?![\s\S])', description: Explicit selector only; auto remains auto even when a level is reported. }
+        level: { type: [string, 'null'], minLength: 1, maxLength: 64, pattern: '^(?=.*\S)[^\p{C}\p{Zl}\p{Zp}]+(?![\s\S])', description: Raw reported level; null is unknown and an explicit off remains off. }
+        source: { type: string, pattern: '^[a-z][a-z0-9_-]{0,63}(?![\s\S])' }
+        reported_at: { type: [string, 'null'], format: date-time }
+      anyOf:
+        - properties: { configured: { type: string } }
+        - properties: { level: { type: string } }
     Tokens:
       description: |
         Display-only tokens, sorted by (source, name); at most 16 per source (the first 16 by name), 32 in all.
@@ -1380,7 +1429,7 @@ components:
     AgentFields:
       description: |
         Writable agent fields. `space` (id or slug) and `node` (id) may also be sent as `space_id` / `node_id`.
-        Read-only fields of an agent view (`id`, `status`, `channels`, …) are accepted and ignored; any
+        Read-only fields of an agent view (`id`, `status`, `channels`, `inference`, …) are accepted and ignored; any
         other field is 400.
       type: object
       properties:
@@ -1601,11 +1650,26 @@ components:
           enum: [principal_created, credential_added, credential_revoked, grant_issued, grant_revoked,
             agent_created, adopted, agent_changed, agent_retired, session_recorded, reports_to_changed,
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
-            channel_gone, address_changed, links_changed, tokens_changed, status_changed, conflict, untracked_seen,
+            channel_gone, address_changed, links_changed, tokens_changed, inference_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
             node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed]
         data: { type: object, description: Type-specific. }
       allOf:
+        - if: { properties: { type: { const: inference_changed } }, required: [type] }
+          then:
+            properties:
+              agent_id: { type: string }
+              node_id: { type: string }
+              space_id: { type: string }
+              data:
+                type: object
+                additionalProperties: false
+                required: [old, new, pane_id]
+                description: Semantic observation changes while bound, including clearing; reported_at-only updates emit nothing.
+                properties:
+                  old: { $ref: '#/components/schemas/Inference' }
+                  new: { $ref: '#/components/schemas/Inference' }
+                  pane_id: { type: string }
         - if: { properties: { type: { enum: [schedule_created, schedule_changed] } }, required: [type] }
           then:
             properties:
@@ -1813,6 +1877,14 @@ components:
               tokens:
                 $ref: '#/components/schemas/Tokens'
                 description: The herdr tokens of this pane's workspace and of the pane. An entry that breaks the rules is dropped and more than 16 of a source keep its first 16 by name; the report still applies.
+              inference:
+                $ref: '#/components/schemas/Inference'
+                description: |
+                  Optional last-reported main-agent observations. Omitted by old reporters means null. The server
+                  drops malformed pieces and unknown fields without failing the report. Accepted only for this
+                  node's bound live agent, with an explicit session_id and matching kind. Send sessions alongside
+                  instances when the session changes; views require equality with the agent's reported session.
+                  Do not send paths, messages, credentials, helper/advisor models, defaults or inferred values.
         conflicts: { type: array, items: { $ref: '#/components/schemas/Conflict' } }
         channels:
           type: array

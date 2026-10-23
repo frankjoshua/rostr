@@ -169,7 +169,7 @@ pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/
   <main>
     <section id="agent-inventory" aria-labelledby="agents-h">
       <h2 id="agents-h">Agents</h2>
-      <div class="toolbar"><input id="filter" type="search" placeholder="Filter by name, folder, node…" aria-label="Filter agents"></div>
+      <div class="toolbar"><input id="filter" type="search" placeholder="Name, folder, node, model, provider, effort…" aria-label="Filter agents"></div>
       <div id="agents"></div>
     </section>
     <section id="schedule-inventory" aria-labelledby="schedules-h" hidden>
@@ -226,6 +226,19 @@ const ago = (iso) => {
   return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`;
 };
 const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+const runtimeName = (kind) => ({ claude: 'Claude Code', codex: 'Codex', omp: 'OMP', pi: 'Pi' })[kind] || kind || 'runtime unknown';
+function modelText(a) {
+  const model = a.inference?.model;
+  return [model?.id || 'Model not reported', model?.provider ? `provider ${model.provider}` : null,
+    !model?.id ? runtimeName(a.kind) : null].filter(Boolean).join(' · ');
+}
+function effortText(effort) {
+  if (effort?.configured && effort.level) return `${effort.configured} → ${effort.level} (reported level)`;
+  if (effort?.configured) return `configured ${effort.configured}; level not reported`;
+  if (effort?.level) return `${effort.level} (reported level; selector not reported)`;
+  return 'Effort not reported';
+}
+const inferenceWhen = (iso) => iso ? `${iso} · ${ago(iso)}` : 'Not reported';
 
 class AuthError extends Error {}
 const authHeaders = () => (state.token ? { authorization: `Bearer ${state.token}` } : {});
@@ -332,7 +345,7 @@ async function follow() {
 }
 function setLive(text, cls) { const el = $('live'); el.textContent = text; el.className = `pill s-${cls}`; }
 
-const AGENT_EVENTS = /^(launched|resumed|renamed|relabeled|exited|launch_failed|launch_refused|status_changed|address_changed|links_changed|tokens_changed|conflict|channel_|agent_|adopted|session_recorded|untracked_seen|reports_to_changed)/;
+const AGENT_EVENTS = /^(launched|resumed|renamed|relabeled|exited|launch_failed|launch_refused|status_changed|address_changed|links_changed|tokens_changed|inference_changed|conflict|channel_|agent_|adopted|session_recorded|untracked_seen|reports_to_changed)/;
 function onEvent(e) {
   state.lastSeq = e.seq;
   addEvent(e, true);
@@ -562,7 +575,9 @@ async function renderScheduleDetail() {
 
 function renderAgents() {
   const q = $('filter').value.trim().toLowerCase();
-  const shown = state.agents.filter((a) => !q || [a.name, a.cwd, a.node_name, a.space_slug, a.kind].some((v) => String(v).toLowerCase().includes(q)));
+  const shown = state.agents.filter((a) => !q || [a.name, a.cwd, a.node_name, a.space_slug, a.kind, runtimeName(a.kind),
+    modelText(a), effortText(a.inference?.effort), a.inference?.model?.source, a.inference?.effort?.source]
+    .some((v) => String(v ?? '').toLowerCase().includes(q)));
   if (!shown.length) return $('agents').replaceChildren(h('div', { class: 'panel empty' }, q ? `No agent matches “${q}”.` : 'No agents registered yet: rostr agent add …, or adopt a running pane.'));
   // Most recently active first (last_active_at, ISO so string order is time order; never active last), ties by name;
   // a space by its most recently active agent, ties by slug.
@@ -580,7 +595,9 @@ function renderAgents() {
       h('div', {}, pill(a.status.replace('_', ' '), a.status),
         a.status === 'working' ? h('div', { class: 'meta' }, 'active now') : a.last_active_at ? h('div', { class: 'meta', title: a.last_active_at }, ago(a.last_active_at)) : null),
       h('div', {}, h('div', { class: 'name' }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`,
-        a.reports_to ? h('br') : null, a.reports_to ? `reports to ${reportsTo(a.reports_to)}` : null)),
+        a.reports_to ? h('br') : null, a.reports_to ? `reports to ${reportsTo(a.reports_to)}` : null),
+        h('div', { class: 'meta' }, `Last reported: ${modelText(a)}`),
+        h('div', { class: 'meta' }, `Effort (last reported): ${effortText(a.inference?.effort)}`)),
       h('div', { class: 'meta' }, a.node_name, h('br'), a.workspace_label ? `label ${a.workspace_label}` : ''),
       h('div', { class: 'chips' }, (a.channels || []).map((c) => h('span', { class: `chip s-${c.state}`, title: `${c.source} ${c.type}: ${c.state}` }, `${c.type} ${c.state}`)),
         // the agent's links (from its node's [links]); a click opens the link, not the agent's detail
@@ -612,6 +629,7 @@ async function renderDetail() {
   const old = $('detail').querySelector('.json pre');
   const keep = old && old.dataset.id === a.id ? [old.scrollTop, old.scrollLeft] : null;
   const json = full.error ? null : JSON.stringify(full.agent, null, 2);
+  const observed = full.agent || a, model = observed.inference?.model, effort = observed.inference?.effort;
   $('detail').replaceChildren(h('div', { class: 'detail' },
     h('h3', {}, a.name, pill(a.status.replace('_', ' '), a.status)),
     h('div', { class: 'meta' }, `${a.space_slug} · ${a.kind} on ${a.node_name}`),
@@ -623,6 +641,19 @@ async function renderDetail() {
       h('dt', {}, 'session'), h('dd', {}, a.session_id || (a.resume ? 'none recorded: relaunch continues the newest session in the folder' : 'none (resume off)')),
       h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'retired on exit'].join(' · ')),
       h('dt', {}, 'reports to'), h('dd', {}, a.reports_to ? reportsTo(a.reports_to, true) : 'nobody'),
+    ),
+    h('h2', {}, 'Last reported inference'),
+    h('p', { class: 'meta' }, 'Main agent only, not helpers or advisors. Reported selections and levels do not guarantee the next model or current provider compute. Missing effort is unknown, not off.'),
+    h('dl', {},
+      h('dt', {}, 'model'), h('dd', {}, modelText(observed)),
+      h('dt', {}, 'provider'), h('dd', {}, model?.provider ?? 'Not reported'),
+      h('dt', {}, 'model source'), h('dd', {}, model?.source ?? 'Not reported'),
+      h('dt', {}, 'model last reported'), h('dd', {}, inferenceWhen(model?.reported_at)),
+      h('dt', {}, 'effort'), h('dd', {}, effortText(effort)),
+      h('dt', {}, 'configured selector'), h('dd', {}, effort?.configured ?? 'Not reported'),
+      h('dt', {}, 'reported level'), h('dd', {}, effort?.level ?? 'Not reported'),
+      h('dt', {}, 'effort source'), h('dd', {}, effort?.source ?? 'Not reported'),
+      h('dt', {}, 'effort last reported'), h('dd', {}, inferenceWhen(effort?.reported_at)),
     ),
     h('h2', {}, 'How to reach it'),
     contact.error ? h('div', { class: 'error' }, contact.error) : null,

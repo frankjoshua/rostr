@@ -12,7 +12,8 @@ const { applyActions } = require('./apply');
 const { connect } = require('./link');
 const { planAttachments, runAttachments } = require('./attach');
 const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
-const { collectUsage, usageAgents, emptyState } = require('./usage');
+const { collectUsage, usageAgents, emptyState, PASS_BYTES } = require('./usage');
+const { collectInference, inferenceAgents, reportedInference } = require('./usage/inference');
 const { agentChanges, watchPanes, keepDesired, releasedPanes, retiring, pruneRemoved, CONFIRM_MS } = require('./register');
 const sys = require('./sys');
 
@@ -203,7 +204,8 @@ function main() {
         // detached. State only; sessions and results go in the pass's final report.
         const matched = Object.fromEntries(Object.entries(plan.matches).map(([id, pane_id]) => [id, { pane_id }]));
         const step = attachStep(snapshot.observed, matched, refused);
-        link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, revision, links: cfg.links, ...step }));
+        const inference = reportedInference(inferenceAgents(input.desired, matched, snapshot.observed), usage);
+        link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, revision, links: cfg.links, inference, ...step }));
       }
       const applied = await applyActions(plan.actions, {
         cli: herdr.cli, observed: snapshot.observed, workspaces: snapshot.workspaces,
@@ -230,7 +232,9 @@ function main() {
 
       const after = plan.actions.some((a) => HERDR_CHANGES.has(a.type)) ? observe(herdr.cli).observed : snapshot.observed;
       // usage after the launches, so `after` has a fresh agent's session ref; readers log, never throw
-      queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log }));
+      const meter = { left: PASS_BYTES };
+      queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log, meter }));
+      const inference = collectInference(inferenceAgents(input.desired, bindings, after), usage, { log, meter });
       writeJson('report.json', pending);
       writeJson('usage.json', usage);
       // watch the bound panes for hand closes and ends; one bound at the start of the pass and gone since stays watched
@@ -243,7 +247,7 @@ function main() {
       }
       seen = watching;
       const step = attachStep(after, bindings, refused);
-      const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, links: cfg.links, ...step, agentChanges: work.changes });
+      const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, links: cfg.links, inference, ...step, agentChanges: work.changes });
       link.send(frame, () => { markSent(pending, frame); writeJson('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
     } catch (e) {

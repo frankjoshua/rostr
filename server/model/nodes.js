@@ -5,6 +5,7 @@ const { fail, RostrError } = require('./errors');
 const { requireName } = require('./access');
 const { LINK_NAME_RE, MAX_LINKS, startsHttp } = require('../../shared/links');
 const { cleanTokens } = require('../../shared/tokens');
+const { cleanInference, inferenceIdentity } = require('../../shared/inference');
 
 const MISSING_MS = 300_000;
 const CHANNEL_GRACE_MS = 300_000;
@@ -28,6 +29,11 @@ function storedLinks(v) {
 function storedTokens(v) {
   const ok = cleanTokens(v);
   return ok.length ? JSON.stringify(ok) : null;
+}
+
+function storedInference(value) {
+  const clean = cleanInference(value);
+  return clean === null ? null : JSON.stringify(clean);
 }
 
 // Spec §9 rule table. Pure: plain objects in, {status, issues} out.
@@ -134,6 +140,8 @@ function nodesModel(ctx) {
       pane_id: i.pane_id, address: i.address && typeof i.address === 'object' ? i.address : {}, workspace_label: str(i.workspace_label),
       cwd: str(i.cwd), kind: str(i.kind), herdr_name: str(i.herdr_name), status: STATUSES.has(i.status) ? i.status : 'unknown',
       session_id: str(i.session_id), agent_id: own(i.agent_id), links: storedLinks(i.links), tokens: storedTokens(i.tokens),
+      inference: own(i.agent_id) && str(i.session_id) && i.kind === agents.get(i.agent_id).kind
+        ? storedInference(i.inference) : null,
     }));
     const conflicts = list(report.conflicts).filter((c) => own(c?.agent_id) && Array.isArray(c.pane_ids))
       .map((c) => ({ agent_id: c.agent_id, pane_ids: c.pane_ids.map(String) }));
@@ -266,13 +274,13 @@ function nodesModel(ctx) {
     const oldByAgent = byAgent(old);
     const newByAgent = byAgent([...instances].reverse()); // first instance wins when two claim one agent
     db.prepare('DELETE FROM instances WHERE node_id = ?').run(nodeId);
-    const insert = db.prepare(`INSERT INTO instances (node_id, pane_id, address, workspace_label, cwd, kind, herdr_name, status, session_id, agent_id, observed_at, links, tokens)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const insert = db.prepare(`INSERT INTO instances (node_id, pane_id, address, workspace_label, cwd, kind, herdr_name, status, session_id, agent_id, observed_at, links, tokens, inference)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const seen = new Set();
     for (const i of instances) {
       if (seen.has(i.pane_id)) continue;
       seen.add(i.pane_id);
-      insert.run(nodeId, i.pane_id, JSON.stringify(i.address), i.workspace_label, i.cwd, i.kind, i.herdr_name, i.status, i.session_id, i.agent_id, at, i.links, i.tokens);
+      insert.run(nodeId, i.pane_id, JSON.stringify(i.address), i.workspace_label, i.cwd, i.kind, i.herdr_name, i.status, i.session_id, i.agent_id, at, i.links, i.tokens, i.inference);
       if (i.kind && !i.agent_id && !untrackedBefore.has(i.pane_id)) {
         event('untracked_seen', null, { pane_id: i.pane_id, kind: i.kind, herdr_name: i.herdr_name, cwd: i.cwd });
       }
@@ -287,6 +295,9 @@ function nodesModel(ctx) {
       // templates); gaining or losing a pane already shows as status_changed.
       if (before && after && before.links !== after.links) event('links_changed', id, { old: parse(before.links) ?? {}, new: parse(after.links) ?? {}, pane_id: after.pane_id });
       if (before && after && before.tokens !== after.tokens) event('tokens_changed', id, { old: parse(before.tokens) ?? [], new: parse(after.tokens) ?? [], pane_id: after.pane_id });
+      if (before && after && inferenceIdentity(parse(before.inference)) !== inferenceIdentity(parse(after.inference))) {
+        event('inference_changed', id, { old: parse(before.inference), new: parse(after.inference), pane_id: after.pane_id });
+      }
     }
   }
 

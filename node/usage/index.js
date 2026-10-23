@@ -2,7 +2,7 @@
 // Token usage per agent for report.usage. The readers (omp.js, claude.js, codex.js) know where an agent
 // kind keeps its session files and what a usage line looks like; this file reads those files
 // incrementally and keeps, per key (agent, session, role, name, model, UTC hour), the FULL total, which
-// the server stores by replacing. Only numbers leave the computer.
+// the server stores by replacing. Usage counters, costs and model identifiers are reported, not transcript content.
 //
 // State (usage.json): files[fileKey] = {ino, offset, skip, seen, x} per (agent, file), where x is the
 // reader's own memory (codex: last cumulative count; claude: recent message ids); keys[key] = {at, by:
@@ -78,14 +78,16 @@ function cached(key, find) {
   return v ?? null;
 }
 
+const readerContext = (home) => ({ home, cached, newestJsonl, firstLine });
+
 // One pass. agents: usageAgents(); state: usage.json (mutated). Returns report.usage items for the keys
 // that changed and whose files are all read up to date (a key fed by a file still being caught up waits,
 // so the server never gets a partial total).
-function collectUsage(agents, state, { prices = {}, now = Date.now(), home = os.homedir(), budget = PASS_BYTES, log = () => {} } = {}) {
-  const ctx = { home, cached, newestJsonl, firstLine };
+function collectUsage(agents, state, { prices = {}, now = Date.now(), home = os.homedir(), budget = PASS_BYTES, meter = null, log = () => {} } = {}) {
+  const ctx = readerContext(home);
   const dirty = new Set(state.dirty);
   const behind = new Set();
-  let left = budget;
+  let left = Math.min(budget, meter?.left ?? budget);
 
   function forget(fk) {
     for (const [k, e] of Object.entries(state.keys)) if (e.by[fk]) { delete e.by[fk]; dirty.add(k); }
@@ -156,6 +158,7 @@ function collectUsage(agents, state, { prices = {}, now = Date.now(), home = os.
     items.push(item);
   }
   state.dirty = [...dirty];
+  if (meter) meter.left = left;
   return items;
 }
 
@@ -163,6 +166,7 @@ function collectUsage(agents, state, { prices = {}, now = Date.now(), home = os.
 // never complete, so it is skipped (f.skip: drop bytes up to the next newline). A trailing partial line
 // (the agent mid-write) is left for the next pass. behind: the budget cut this read short.
 function readNew(file, f, size, left, budget, onLine) {
+  const offset = f.offset;
   const want = Math.min(size - f.offset, left);
   const buf = Buffer.allocUnsafe(want);
   const fd = fs.openSync(file, 'r');
@@ -185,11 +189,11 @@ function readNew(file, f, size, left, budget, onLine) {
   }
   for (let pos = start; pos <= end;) {
     const nl = b.indexOf(10, pos);
-    if (nl > pos) onLine(b.toString('utf8', pos, nl));
+    if (nl > pos) onLine(b.toString('utf8', pos, nl), offset + pos);
     pos = nl + 1;
   }
   f.offset += end + 1;
   return { bytes: n, behind };
 }
 
-module.exports = { collectUsage, usageAgents, emptyState, keyOf, hourOf, PASS_BYTES };
+module.exports = { collectUsage, usageAgents, emptyState, keyOf, hourOf, PASS_BYTES, readNew, readerContext, READERS };

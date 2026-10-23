@@ -46,7 +46,7 @@ function locate(agent, ctx) {
     : ref ? ctx.cached(`omp ${root} ${ref}`, () => findById(root, ref))
       : agent.cwd ? ctx.newestJsonl(path.join(root, projectDir(agent.cwd, ctx.home))) : null;
   if (!main) return null;
-  const side = main.endsWith('.jsonl') ? sideFiles(main.slice(0, -'.jsonl'.length)) : [];
+  const side = !ctx.mainOnly && main.endsWith('.jsonl') ? sideFiles(main.slice(0, -'.jsonl'.length)) : [];
   return { session: ref || main, files: [{ path: main, role: 'main', name: null }, ...side] };
 }
 

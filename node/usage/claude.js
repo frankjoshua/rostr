@@ -41,6 +41,7 @@ function locate(agent, ctx) {
     : agent.cwd ? ctx.newestJsonl(path.join(projects, projectDir(agent.cwd))) : null;
   if (!main) return null;
   id ||= path.basename(main, '.jsonl');
+  if (ctx.mainOnly) return { session: id, files: [{ path: main, role: 'main', name: null }] };
   const dir = path.join(path.dirname(main), id, 'subagents');
   let names = [];
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.jsonl')).sort(); } catch { /* none */ }

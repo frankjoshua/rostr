@@ -62,11 +62,15 @@ const now = new Date().toISOString();
 const jsonl = (...rows) => rows.map((r) => `${JSON.stringify(r)}\n`).join('');
 if (kind === 'omp') {
   const u = (input, output, cacheRead, cacheWrite, total, extra = {}) => ({ input, output, cacheRead, cacheWrite, ...extra, cost: { total } });
-  const msg = (model, usage) => ({ type: 'message', timestamp: now, message: { role: 'assistant', model, usage } });
+  let parent = null;
+  const entry = (row) => { const item = { ...row, id: crypto.randomUUID(), parentId: parent }; parent = item.id; return item; };
+  const msg = (model, usage) => entry({ type: 'message', timestamp: now, message: { role: 'assistant', provider: 'harness', model, usage } });
   fs.appendFileSync(transcript, jsonl(
+    entry({ type: 'model_change', timestamp: now, role: 'default', model: 'harness/fake-opus' }),
+    entry({ type: 'thinking_level_change', timestamp: now, configured: 'auto', thinkingLevel: 'high' }),
     msg('fake-opus', u(100, 20, 1000, 50, 0.01, { reasoningTokens: 5 })),
     msg('fake-opus', u(200, 30, 2000, 0, 0.02)),
-    { type: 'model_usage', timestamp: now, purpose: 'title', model: 'fake-haiku', usage: u(7, 3, 0, 0, 0.001) },
+    entry({ type: 'model_usage', timestamp: now, purpose: 'title', model: 'fake-haiku', usage: u(7, 3, 0, 0, 0.001) }),
   ));
   const side = transcript.slice(0, -'.jsonl'.length);
   fs.mkdirSync(side, { recursive: true });
@@ -74,7 +78,7 @@ if (kind === 'omp') {
 } else {
   const start = Date.now();
   const reply = (n, model, input, output, cacheRead, cacheCreate, over = {}) => ({
-    type: 'assistant', timestamp: now, isSidechain: false, sessionId: id, ...over,
+    type: 'assistant', timestamp: now, isSidechain: false, sessionId: id, effort: 'medium', ...over,
     message: { id: `msg_${start}_${n}`, model, role: 'assistant', usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheCreate } },
   });
   fs.appendFileSync(transcript, jsonl(

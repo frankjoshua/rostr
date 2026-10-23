@@ -61,7 +61,7 @@ flowchart LR
   optional plural agent targets, native trigger text and reported execution evidence. There is no required agent
   or computer. rostr stores and lists safe projections; it never discovers, configures or runs a native scheduler.
 - **Status page.** `GET /` serves a read-only page: every agent with its status, how recently it was active, channels,
-  links and tokens (spaces and the agents in each ordered by most recent activity), the
+  links, tokens and last-reported model/effort metadata (spaces and the agents in each ordered by most recent activity), the
   computers, copyable herdr commands, each agent's full `GET /v1/agents/:id` record as copyable JSON and the live event stream.
   The **Schedules** view groups records by definition location, with scheduler/location/search/attention filters,
   evidence-aware state labels and copyable details. Paste a token, or open through `tailscale serve` to sign in.
@@ -196,7 +196,7 @@ environment wins per key), so scripts and agents need no exported secret. The to
 server identifies you otherwise: through `tailscale serve`, your Tailscale login does.
 `rostr me` prints who you are (principal, Tailscale login) and your grants (`--json`: `GET /v1/me`).
 `rostr get <path>` prints any JSON `GET` (`/health`, `/v1/nodes`, `'/v1/events?agent=reviewer'`) with those credentials.
-`rostr agent show` prints an agent with its status, last activity, tokens, links, artifact pointers and channels.
+`rostr agents` and `rostr agent show` include the last-reported raw model/provider and effort; show also includes provenance and report timestamps alongside the existing activity, tokens, links, artifacts and channels.
 `rostr usage --since 7d --by agent,model` prints tokens and cost per group with a total.
 `rostr agent edit dev --reports-to CTO` records who an agent reports to (an agent, or a person's principal
 id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
@@ -255,6 +255,51 @@ most 16 per source (the first 16 by name), so 32 in all; names match `^[a-z][a-z
 at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
 keeps its pane is `tokens_changed`. Workspace tokens reach rostr within seconds (herdr announces them); pane tokens,
 like agent status, on the node's next pass (at most 10 s).
+
+**Inference.** Agent views carry read-only `inference`, null without usable metadata for the bound agent's
+current kind/session. Otherwise it contains independent nullable `model` and `effort` observations:
+
+```json
+{
+  "model": {
+    "id": "gpt-6.1-sol",
+    "provider": "openai-codex",
+    "source": "omp-response",
+    "reported_at": "2026-10-23T12:00:00.000Z"
+  },
+  "effort": {
+    "configured": "auto",
+    "level": "high",
+    "source": "omp-thinking",
+    "reported_at": "2026-10-23T11:59:00.000Z"
+  }
+}
+```
+
+These are **last-reported facts**, not a guarantee of the next selected model or current provider compute.
+`configured` is an explicit selector, `level` the reported level; either may be null. `auto` and its resolved
+level stay separate. Missing effort is unknown, never assumed off/fixed; an explicitly reported `off` is retained.
+Model ids/providers are raw identifiers, not universal family/quality/cost classes. No OMP opaque lineage token
+is persisted. An observed provider with an unknown model id is kept; absent data falls back only to the
+known runtime kind (`omp`, `claude`, `codex`, …), not an invented model or provider.
+
+The node reads existing main-session metadata; no agent/Herdr modifications or extra hooks are installed.
+OMP uses primary default/temporary model selections, main responses and thinking changes on the last
+appended branch. Helpers, advisors, subagent files and workload-role assignments do not set the main model.
+Claude Code uses main assistant model/provider fields and explicit top-level effort when present. Codex uses
+reported session provider and turn-context model/effort, including custom providers. Older formats can leave
+fields unknown. Each observation carries its source and nullable source timestamp; a missing timestamp is not
+replaced with the collector's current time.
+
+Inference requires an exact live session reference; the newest file in a folder and launch/global defaults
+are not evidence. A pane/kind/session change cannot inherit another session's metadata. Separate incremental
+cursors under `usage.json.inference` bootstrap existing idle sessions without resetting or recounting usage;
+catch-up shares the bounded usage-read budget and may temporarily report null. Partial/oversized/corrupt data
+or unreadable/missing session files remain unknown. OMP ancestry recovery is bounded; an in-memory-only
+idle tree-pointer move is invisible until a journal entry is appended. No message content or paths enter
+the inference payload. `inference_changed` reports semantic changes; timestamps alone do not emit events.
+The dashboard refreshes on those events and normal polling. Inference is observed state, not a writable
+agent setting, and never appears in node desired state.
 
 **Artifacts.** Agent views carry `artifacts`: an ordered list of `{url, metadata}` records, default `[]`.
 Each `url` is an absolute http(s) URL of at most 2048 characters. `metadata` is a free-form JSON object;

@@ -161,12 +161,33 @@ function formatContact(c) {
 // An agent view's reports_to (not null): the name, "(hidden)" for an agent the caller cannot see.
 const reportsTo = (r) => (r.hidden ? '(hidden)' : r.name);
 
+const runtimeName = (kind) => ({ claude: 'Claude Code', codex: 'Codex', omp: 'OMP', pi: 'Pi' })[kind] || kind || 'runtime unknown';
+function modelText(a) {
+  const model = a.inference?.model;
+  return [model?.id || 'Model not reported', model?.provider ? `provider ${model.provider}` : null,
+    !model?.id ? runtimeName(a.kind) : null].filter(Boolean).join(' · ');
+}
+function effortText(effort) {
+  if (effort?.configured && effort.level) return `${effort.configured} → ${effort.level} (reported level)`;
+  if (effort?.configured) return `configured ${effort.configured}; level not reported`;
+  if (effort?.level) return `${effort.level} (reported level; selector not reported)`;
+  return 'Effort not reported';
+}
+
 function formatAgent(a) {
   const to = a.reports_to;
   const where = !to || to.hidden ? '' : to.type === 'person' ? ' (person)' : ` (${to.space}${to.retired ? ', retired' : ''})`;
   const rows = [
     ['space', a.space_slug], ['node', `${a.node_name} (${a.node_state})`], ['status', a.status],
     ['last active', a.last_active_at], ['kind', a.kind], ['profile', a.profile], ['cwd', a.cwd],
+    ['model', modelText(a)], ['effort', effortText(a.inference?.effort)],
+    ...(a.inference?.model ? [
+      ['model source', a.inference.model.source], ['model last reported', a.inference.model.reported_at ?? 'Not reported'],
+    ] : []),
+    ...(a.inference?.effort ? [
+      ['effort source', a.inference.effort.source], ['effort last reported', a.inference.effort.reported_at ?? 'Not reported'],
+    ] : []),
+    ['inference', 'Last reported main agent; not a guarantee of current provider compute'],
     ['label', a.workspace_label], ['reports to', to ? reportsTo(to) + where : null], ['tags', a.tags.join(', ') || null],
     ['enabled', a.enabled], ['relaunch', a.relaunch_on_exit], ['revision', a.revision], ['notes', a.notes || null],
     ...a.tokens.map((t) => ['token', `${t.source} ${t.name}: ${t.text}`]),
@@ -340,8 +361,9 @@ const COMMANDS = {
     for (const k of ['space', 'node', 'tag', 'status', 'name']) if (values[k] !== undefined) q.set(k, values[k]);
     const r = await api('GET', `/v1/agents${q.size ? `?${q}` : ''}`);
     if (values.json) return r;
-    return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'STATUS', 'REPORTS TO'],
-      r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, a.status, a.reports_to && reportsTo(a.reports_to)]));
+    return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'MODEL (LAST REPORTED)', 'EFFORT (LAST REPORTED)', 'STATUS', 'REPORTS TO'],
+      r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, modelText(a), effortText(a.inference?.effort),
+        a.status, a.reports_to && reportsTo(a.reports_to)]));
   },
   async schedules(args) {
     const filters = ['space', 'source', 'location', 'agent', 'freshness'];
