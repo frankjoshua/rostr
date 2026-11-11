@@ -6,7 +6,7 @@ role, and none of them restarts herdr or touches agents already running.
 ## The CLI on a computer
 
 ```bash
-git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci
+git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci --ignore-scripts
 ln -s ~/rostr/bin/rostr ~/.local/bin/rostr        # the CLI on PATH
 mkdir -p ~/.config/rostr && install -m 600 /dev/null ~/.config/rostr/cli.env
 ```
@@ -26,11 +26,11 @@ person. Check with `rostr me`.
 
 ## Add rostr to a computer's herdr
 
-You need herdr ≥ 0.8.2, Node.js 22, the server's URL and a person's token, unscoped or scoped `owner` (any
+You need herdr ≥ 0.8.2, Node.js ≥ 22.13, the server's URL and a person's token, unscoped or scoped `owner` (any
 person may enrol a computer and owns it; placing agents on it needs `operator` on the space and ownership of,
 or `operator` on, the node).
 
-1. The client code: `git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci`.
+1. The client code: `git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci --ignore-scripts` (no compiled addon needed).
 2. Register the computer and write its config. The node token is shown this once; pipe it from one command
    into the other, so it never sits on a command line (`ROSTR_URL` must be set in this shell):
    ```bash

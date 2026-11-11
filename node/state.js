@@ -55,17 +55,17 @@ function liveLoop() {
   return (plugin || run) && (socket === undefined || socket === info.socket) ? info : null;
 }
 
-// SQLite already ships with rostr. Its process lock closes the stale-pidfile takeover race: two starters cannot
+// Node's built-in SQLite supplies a process lock without a compiled addon: two starters cannot
 // both remove the old pidfile and become its owner. The OS releases the lock even on SIGKILL or a crash.
 const locks = new Map();
 function lockLoop(socket) {
   fs.mkdirSync(stateDir(), { recursive: true });
   const file = statePath('loop.pid'), mine = `${file}.${process.pid}`;
   if (!locks.has(file)) {
-    const lock = new (require('better-sqlite3'))(statePath('loop.lock'), { timeout: 0 });
+    const lock = new (require('node:sqlite').DatabaseSync)(statePath('loop.lock'));
     try { lock.exec('BEGIN EXCLUSIVE'); } catch (e) {
       lock.close();
-      if (e.code !== 'SQLITE_BUSY') throw e;
+      if (e.errcode !== 5) throw e; // SQLITE_BUSY
       const owner = liveLoop();
       throw new Error(owner ? `a loop is already running (pid ${owner.pid}, herdr ${owner.socket})` : 'a loop is already starting');
     }

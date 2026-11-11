@@ -77,8 +77,8 @@ flowchart LR
 
 ## Set up
 
-You need Node.js 22 (or Docker) for the server, and herdr ≥ 0.8.2 plus Node.js 22 on each computer that
-runs agents. The server can run anywhere the computers can reach; one computer can do both.
+Use Node.js 22.13 or newer (or Docker) for the server, and herdr ≥ 0.8.2 plus Node.js 22.13 or newer on each
+computer that runs agents. The server can run anywhere the computers can reach; one computer can do both.
 
 ### 1. Run the server (once)
 
@@ -123,9 +123,10 @@ running in it.
 
 1. **Get the client.**
    ```bash
-   git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci
+   git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci --ignore-scripts
    ln -s ~/rostr/bin/rostr ~/.local/bin/rostr      # optional: the CLI on PATH
    ```
+   The client needs no compiled addons; only a server install needs the native SQLite build.
 2. **Register the computer** and write its config. The node token is shown this once; it goes from one
    command to the other through a pipe, never onto a command line:
    ```bash
