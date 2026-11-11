@@ -271,3 +271,89 @@ test('ping: a client that never pongs is dropped after two intervals; one that p
   assert.equal(live.ws.readyState, WebSocket.OPEN);
   live.ws.close();
 });
+
+test('a malformed upgrade URL, a protocol-violating frame and an oversized frame end that connection, never the server', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const status = await new Promise((resolve) => {
+    const sock = require('node:net').connect(new URL(s.base).port, '127.0.0.1', () => sock.write(
+      'GET // HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'));
+    let out = '';
+    sock.on('data', (d) => { out += d; });
+    sock.on('close', () => resolve(out.split('\r\n')[0]));
+  });
+  assert.equal(status, 'HTTP/1.1 400 Bad Request');
+
+  const other = connect(s.url, s.laptop.token);
+  await other.opened;
+  other.hello();
+  await other.next('desired');
+
+  const bad = connect(s.url, s.office.token);
+  await bad.opened;
+  bad.hello();
+  await bad.next('desired');
+  bad.ws.on('error', () => {});
+  bad.ws._socket.write(Buffer.from([0x81, 0x02, 0xff, 0xfe])); // an unmasked client frame
+  await bad.closed;
+
+  const big = connect(s.url, s.office.token);
+  await big.opened;
+  big.hello();
+  await big.next('desired');
+  big.ws.on('error', () => {});
+  big.send({ type: 'report', padding: 'x'.repeat(9 << 20) });
+  assert.equal(await big.closed, 1009);
+
+  other.send({ type: 'ack', revision: 0 });
+  await sleep(50);
+  assert.equal(other.ws.readyState, WebSocket.OPEN);
+  assert.equal((await s.call('GET', '/v1/nodes')).status, 200);
+  other.ws.close();
+});
+
+test('revoking a node token through the API closes its connection at once', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const { body } = await s.call('POST', '/v1/tokens', { principal: s.laptop.id });
+  const node = connect(s.url, body.token);
+  await node.opened;
+  node.hello();
+  await node.next('desired');
+  assert.equal((await s.call('DELETE', `/v1/tokens/${body.id}`)).status, 204);
+  assert.equal((await node.next('error')).error, 'revoked');
+  assert.equal(await node.closed, 1008);
+});
+
+test('a viewer-scoped node token cannot open the managing socket', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const { body } = await s.call('POST', '/v1/tokens', { principal: s.office.id, scope: 'viewer' });
+  const status = await new Promise((resolve) => {
+    const ws = new WebSocket(s.url, { headers: { authorization: `Bearer ${body.token}` } });
+    ws.on('unexpected-response', (_req, res) => { resolve(res.statusCode); res.resume(); });
+    ws.on('error', () => {});
+  });
+  assert.equal(status, 403);
+});
+
+test('report acknowledgement follows committed usage; resending the absolute bucket counts it once', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const { body: { agent } } = await s.call('POST', '/v1/agents', agentBody(s.office.id));
+  const node = connect(s.url, s.office.token);
+  await node.opened;
+  node.hello();
+  await node.next('desired');
+  const report = { type: 'report', report_id: 1, usage: [{ agent_id: agent.id, session: 'S1', role: 'main', name: null,
+    model: 'example-model', hour: new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000).toISOString(),
+    input: 42, output: 3, cache_read: 0, cache_write: 0, reasoning: 0, cost: null }] };
+  for (const report_id of [1, 2]) {
+    node.send({ ...report, report_id });
+    assert.deepEqual(await node.next('report_ack'), { type: 'report_ack', report_id });
+    const { body } = await s.call('GET', `/v1/usage?agent=${agent.id}`);
+    assert.equal(body.rows[0].input, 42);
+    assert.equal(body.rows[0].output, 3);
+  }
+  node.ws.close();
+});

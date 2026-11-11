@@ -119,7 +119,7 @@ test('disabled agent → detached and detach; retired agent (gone from desired) 
   assert.deepEqual(out.attachments, {});
   r = registry({ 'w1:p1': 'attached' });
   out = pass({ desired: [], attachments: REC }, r);
-  assert.deepEqual(out.plan.detach, [{ channel_id: 'c1', type: 'fake', agent_id: A, pane_id: 'w1:p1', agent: null, config: null }]);
+  assert.deepEqual(out.plan.detach, [{ channel_id: 'c1', type: 'fake', agent_id: A, pane_id: 'w1:p1', agent: null, config: null, record: REC.c1 }]);
   assert.deepEqual(r.calls, ['detach w1:p1']);
   assert.deepEqual(out.report, []);
 });
@@ -193,4 +193,57 @@ test('not detached by hand: a crash (mark left), a new run (after a herdr restar
   out = pass({ attachments: REC, watched: new Set(['c1']), bindings: { [A]: { pane_id: 'w2:p1' } }, observedById: new Map([pane('w2:p1')]) }, r);
   assert.deepEqual(r.calls, ['detach w1:p1', 'status w2:p1', 'attach w2:p1 x v cio']);
   assert.deepEqual(out.changes, []);
+});
+
+test('a detach that fails is logged as failed, tried again on the next pass, and never read as attached by hand', () => {
+  const calls = [], logs = [];
+  let stuck = true;
+  // a type that both keeps attachments and sees what is on a pane, as buzz does; the bridge stays on w1:p1
+  const fake = {
+    id: 'fake', version: 1, source: 'configured', validate() {}, display: () => ({ text: 'fake' }),
+    status: () => 'attached',
+    attach() { calls.push('attach'); return { state: 'attached' }; },
+    detach(ctx) { calls.push(`detach ${ctx.instance.pane_id}`); if (stuck) throw new Error('bridge detach exited 1'); },
+    observe(ctx) { calls.push(`observe ${ctx.instance.pane_id}`); return stuck ? { config: CFG } : null; },
+  };
+  const getType = (id) => (id === 'fake' ? fake : null);
+  const run = (over) => {
+    const plan = planAttachments({ ...world(over), getType, observers: [fake] });
+    return runAttachments(plan, { node: {}, sys: {}, getType, log: (m) => logs.push(m) });
+  };
+  // the operator removed the channel; its agent still runs in the pane
+  const removed = { desired: [agent({ channels: [] })], attachments: REC };
+  let out = run(removed);
+  assert.deepEqual(calls, ['detach w1:p1']);                 // the pane is not looked at
+  assert.deepEqual(out.changes, []);                         // so the channel is not added back as attached by hand
+  assert.deepEqual(out.attachments, REC);                    // still attached, as far as rostr knows
+  assert.deepEqual(logs, ['detach fake channel c1 from w1:p1 failed: bridge detach exited 1']);
+  stuck = false;
+  out = run({ ...removed, attachments: out.attachments });
+  assert.deepEqual(calls.slice(1), ['detach w1:p1', 'observe w1:p1']);
+  assert.deepEqual(out.attachments, {});
+  assert.equal(logs[1], 'detached fake channel c1 from w1:p1');
+  // a changed config: the old attachment could not be detached, so the new one is not reported attached over it
+  stuck = true;
+  calls.length = 0;
+  out = run({ desired: [agent({ channels: [ch({ config: { ok: 'y' } })] })], attachments: REC });
+  assert.deepEqual(calls, ['detach w1:p1']);
+  assert.deepEqual(out.attachments, REC);
+  assert.deepEqual(out.report, [{ channel_id: 'c1', source: 'configured', state: 'failed', detail: { display: { text: 'fake' }, reason: 'the previous attachment could not be detached' } }]);
+  // Moving panes must not overwrite the record of the old bridge while its detach is still failing.
+  calls.length = 0;
+  const moved = { attachments: REC, bindings: { [A]: { pane_id: 'w1:p2' } }, observedById: new Map([pane('w1:p1'), pane('w1:p2')]) };
+  out = run(moved);
+  assert.deepEqual(calls, ['detach w1:p1']);
+  assert.deepEqual(out.attachments, REC);
+  assert.equal(out.report[0].state, 'failed');
+  stuck = false;
+  fake.status = () => 'detached';
+  calls.length = 0;
+  out = run({ ...moved, attachments: out.attachments });
+  assert.deepEqual(calls, ['detach w1:p1', 'attach']);
+  assert.equal(out.attachments.c1.pane_id, 'w1:p2');
+  // a pane that is gone has nothing left to detach from: forgotten whatever the plug-in answers
+  out = run({ desired: [], attachments: REC, observedById: new Map() });
+  assert.deepEqual(out.attachments, {});
 });

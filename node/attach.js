@@ -22,9 +22,14 @@ function planAttachments({ desired, bindings, observedById, attachments, refused
   const keep = {}, attach = [], detach = [], report = [], observe = [], changes = [], stillOff = {};
   const wanted = new Set();
   // Detach a record on the pane it was attached to. A record whose type has no plug-in here is just forgotten.
+  // record: what to keep if the detach fails, so the next pass tries again; null when the pane is gone from
+  // herdr (nothing is left there to detach from).
   const drop = (id, agent, config) => {
     const rec = attachments[id];
-    if (rec && getType(rec.type)) detach.push({ channel_id: id, type: rec.type, agent_id: rec.agent_id, pane_id: rec.pane_id, agent, config });
+    if (rec && getType(rec.type)) {
+      detach.push({ channel_id: id, type: rec.type, agent_id: rec.agent_id, pane_id: rec.pane_id, agent, config,
+        record: observedById.has(rec.pane_id) ? rec : null });
+    }
   };
 
   for (const agent of desired) {
@@ -72,7 +77,9 @@ function planAttachments({ desired, bindings, observedById, attachments, refused
 // The I/O half: detach; for each attach item, a hand-stop check (watched only), then status → attach; then
 // observe. Returns the new attachments.json and turned-off.json, the channel ids now attached (the next run's
 // watched), report.channels items for every configured channel the plan saw, and report.channel_changes.
-// settings = cfg.channels.
+// settings = cfg.channels. A plug-in's detach throws when it could not detach: that attachment is still there, so
+// its record stays, nothing is attached over it and its pane is not looked at (what is on it is rostr's own, not a
+// hand attach).
 function runAttachments(plan, { settings = {}, node, sys, log = () => {}, getType = getChannelType }) {
   const ctxFor = (x) => ({
     agent: x.agent ?? null, instance: x.instance ?? { pane_id: x.pane_id ?? null }, herdrName: x.herdrName ?? null,
@@ -87,14 +94,20 @@ function runAttachments(plan, { settings = {}, node, sys, log = () => {}, getTyp
     report.push({ channel_id: x.channel_id, source: 'configured', state, detail: { ...(display && { display }), ...(reason && { reason }) } });
   };
 
+  const stuck = new Set(); // `<type> <pane>` where a detach failed
+  const failedChannels = new Set();
   for (const d of plan.detach) {
     try {
       getType(d.type).detach?.(ctxFor(d));
       log(`detached ${d.type} channel ${d.channel_id} from ${d.pane_id}`);
-    } catch (e) { log(`detach ${d.type} channel ${d.channel_id} from ${d.pane_id} failed: ${e.message}`); }
+    } catch (e) {
+      log(`detach ${d.type} channel ${d.channel_id} from ${d.pane_id} failed: ${e.message}`);
+      if (d.record) { attachments[d.channel_id] = d.record; stuck.add(`${d.type} ${d.pane_id}`); failedChannels.add(d.channel_id); }
+    }
   }
   for (const a of plan.attach) {
     const type = getType(a.type), ctx = ctxFor(a);
+    if (failedChannels.has(a.channel_id) || stuck.has(`${a.type} ${a.instance.pane_id}`)) { item(a, 'failed', 'the previous attachment could not be detached', true); continue; }
     if (a.handCheck && type.stoppedByHand?.(ctx)) {
       delete attachments[a.channel_id];
       turnedOff[a.channel_id] = { agent_id: a.agent.id, type: a.type };
@@ -120,6 +133,7 @@ function runAttachments(plan, { settings = {}, node, sys, log = () => {}, getTyp
   }
   for (const x of plan.report) item(x, x.state, x.reason, x.valid);
   for (const o of plan.observe) {
+    if (stuck.has(`${o.type} ${o.instance.pane_id}`)) continue;
     let seen = null;
     try { seen = getType(o.type).observe(ctxFor(o)); } catch (e) { log(`observe ${o.type} on ${o.instance.pane_id} failed: ${e.message}`); }
     if (!seen) continue;

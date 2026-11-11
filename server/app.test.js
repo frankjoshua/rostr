@@ -236,3 +236,70 @@ test('a null or non-object JSON body and a malformed path are 400, never 500', a
   assert.equal(r.status, 400);
   assert.equal(r.body.error, 'bad_request');
 });
+
+test('a malformed URL is a 400 and a failing /metrics a 500; the server keeps answering', async (t) => {
+  assert.equal((await call('GET', '//', undefined, null)).status, 400);
+  const metrics = model.metrics;
+  t.after(() => { model.metrics = metrics; });
+  t.mock.method(console, 'error', () => {});
+  model.metrics = () => { throw new Error('integer overflow'); };
+  const failed = await call('GET', '/metrics', undefined, null);
+  assert.equal(failed.status, 500);
+  assert.deepEqual(failed.body, { error: 'internal', detail: 'internal error' });
+  model.metrics = metrics;
+  assert.equal((await call('GET', '/metrics', undefined, null)).status, 200);
+});
+
+test('a body over the limit is answered 400, not dropped', async () => {
+  const r = await call('POST', '/v1/spaces', { slug: 'big', name: 'x'.repeat(1_100_000) });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.detail, 'body too large');
+  assert.equal((await call('GET', '/v1/me')).status, 200);
+});
+
+test('SSE follows access as it changes: a revoked grant stops its events, a revoked token ends the stream; since must be a seq', async () => {
+  const { body: guest } = await call('POST', '/v1/principals', { type: 'person', name: 'guest' });
+  const { body: granted } = await call('POST', '/v1/grants', { subject_type: 'principal', subject: { principal: guest.principal.id }, role: 'viewer', object_type: 'space', object: { space: 'personal' } });
+  const res = await fetch(`${base}/v1/stream`, { headers: { authorization: `Bearer ${guest.token.token}` } });
+  const reader = res.body.getReader();
+  let text = '';
+  let ended = false;
+  const until = async (s) => {
+    while (!text.includes(s) && !ended) {
+      const { value, done } = await reader.read();
+      if (done) ended = true; else text += Buffer.from(value).toString();
+    }
+  };
+  await until(': rostr');
+  await call('POST', '/v1/agents', agentBody({ name: 'while-granted', space: 'personal' }));
+  await until('while-granted');
+  assert.equal((await call('DELETE', `/v1/grants/${granted.grant.id}`)).status, 204);
+  await call('POST', '/v1/agents', agentBody({ name: 'after-revoke', space: 'personal' }));
+  assert.equal((await call('DELETE', `/v1/tokens/${guest.token.id}`)).status, 204);
+  await until('never sent');
+  assert.equal(ended, true);
+  assert.ok(text.includes('while-granted') && !text.includes('after-revoke'));
+  for (const since of ['abc', '-1', '1.5', '9007199254740992']) assert.equal((await call('GET', `/v1/stream?since=${since}`)).status, 400);
+});
+
+test('a stream that stops reading is disconnected when its queued events exceed the buffer bound', { timeout: 5000 }, async (t) => {
+  const net = require('node:net');
+  const { once } = require('node:events');
+  const { body: { agent } } = await call('POST', '/v1/agents', agentBody({ name: 'slow-reader' }));
+  const connected = once(server, 'connection');
+  const client = net.connect(new URL(base).port, '127.0.0.1', () => {
+    client.write(`GET /v1/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${boot.token}\r\n\r\n`);
+  });
+  t.after(() => client.destroy());
+  const [socket] = await connected;
+  await once(client, 'data'); // response headers; read nothing else
+  client.pause();
+  const closed = once(socket, 'close');
+  const notes = 'x'.repeat(16_384);
+  model.tx(() => {
+    for (let i = 0; i < 400; i++) model.append({ type: 'agent_changed', actor_id: boot.principal_id, agent_id: agent.id, space_id: agent.space_id, data: { notes } });
+  });
+  await closed;
+  assert.equal(socket.destroyed, true);
+  assert.equal((await call('GET', '/v1/me')).status, 200);
+});

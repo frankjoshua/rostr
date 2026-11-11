@@ -7,7 +7,7 @@ const PANE = 'w6J:p1';
 const STATE = `${HOME}/.local/state/herdr/plugins/herdr-buzz`;
 const BRIDGE = `${HOME}/herdr-buzz/bin/bridge`;
 const ID_FILE = `${HOME}/.config/buzz-acp/agents/CTO.env`;
-const NPUB = 'npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m';
+const NPUB = 'npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6'; // the NIP-19 example key
 const ENV = (identity = 'CTO', state = STATE) => ['env', `HERDR_PLUGIN_STATE_DIR=${state}`, ...(identity ? [`BUZZ_AGENT_NAME=${identity}`] : []), `PATH=${HOME}/.local/bin:/usr/bin`];
 const TAIL = [...ENV(), BRIDGE, 'attach', PANE];
 const STATUS = [...ENV(), BRIDGE, 'status', PANE];
@@ -22,7 +22,7 @@ const said = (state, agent = 'CTO', channel = 'chan-1') => ran(`${state}\nagent:
 // from the herdr server).
 const CGROUP = '/proc/self/cgroup';
 const IN_UNIT = (unit) => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`;
-function fakeSys({ files: given = {}, bridge = 'detached', status = null, attach = null, env = {} } = {}) {
+function fakeSys({ files: given = {}, bridge = 'detached', status = null, attach = null, detach = null, env = {} } = {}) {
   const files = { [CGROUP]: IN_UNIT('herdr.service'), ...given };
   const log = [];
   const sys = {
@@ -38,7 +38,10 @@ function fakeSys({ files: given = {}, bridge = 'detached', status = null, attach
         bridge = 'attached';
       }
       if (cmd === 'status') return status ? (status.length > 1 ? status.shift() : status[0]) : said(bridge);
-      if (cmd === 'detach') bridge = 'detached';
+      if (cmd === 'detach') {
+        if (detach) return detach();
+        bridge = 'detached';
+      }
       return ran('');
     },
   };
@@ -205,6 +208,12 @@ test('detach: runs bridge detach on the recorded pane with the state dir pinned;
   assert.deepEqual(runs(f.log), [['env', `HERDR_PLUGIN_STATE_DIR=${STATE}`, BRIDGE, 'detach', PANE]]);
 });
 
+test('detach: a bridge detach that fails throws with its status and first stderr line, so it is not taken as detached', () => {
+  const failing = (r) => buzz.detach({ agent: null, instance: { pane_id: PANE }, herdrName: null, config: null, settings: { bridge: BRIDGE }, node: null, sys: fakeSys({ detach: () => r }).sys });
+  assert.throws(() => failing({ status: 1, stdout: '', stderr: 'herdr: no such pane\nmore\n' }), { message: 'bridge detach exited 1: herdr: no such pane' });
+  assert.throws(() => failing({ status: null, stdout: '', stderr: `${BRIDGE}: ENOENT` }), { message: `bridge detach exited null: ${BRIDGE}: ENOENT` });
+});
+
 const SMM = `${HOME}/.config/buzz-acp/agents/social_media_manager.env`;
 const SMM_ENV = "BUZZ_PRIVATE_KEY='secret'\nBUZZ_PUBLIC_KEY='3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d'\nBUZZ_RELAY_URL='wss://relay'\nBUZZ_CHANNEL='chan-9'\n";
 
@@ -213,7 +222,7 @@ test('observe: a bridge attached by hand (herdr-buzz popup) yields the channel c
   // (NIP-19 test vector) and the private key is never read into the config.
   const f = fakeSys({ files: { [SMM]: SMM_ENV }, status: [said('attached', 'social_media_manager', 'chan-9')] });
   assert.deepEqual(buzz.observe(ctx(f.sys, { config: null })), {
-    config: { identity: 'social_media_manager', npub: 'npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6', relay: 'wss://relay', channel: 'chan-9' },
+    config: { identity: 'social_media_manager', npub: NPUB, relay: 'wss://relay', channel: 'chan-9' },
   });
   assert.deepEqual(runs(f.log), [[...ENV(null), BRIDGE, 'status', PANE]]); // no identity pinned: the bridge names it
 });

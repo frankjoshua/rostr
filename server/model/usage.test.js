@@ -143,3 +143,42 @@ test('metrics: usage totals per space, agent name and role over every retained r
     { space: 'work', agent: 'CIO', role: 'main', input: 200, output: 20, cache_read: 2000, cache_write: 0, reasoning: 0, cost: 0.5 },
   ]);
 });
+
+test('report.usage: a count above 2^40 is malformed, so no sum of buckets can overflow', () => {
+  const w = world();
+  w.report([w.u({ input: 2 ** 40 }), w.u({ model: 'opus', output: 2 ** 40 + 1 }), w.u({ model: 'haiku', cache_read: Number.MAX_SAFE_INTEGER })]);
+  assert.deepEqual(w.rows().map((r) => [r.model, r.input]), [['sonnet', 2 ** 40]]);
+});
+
+test('listUsage answers at most 10000 groups and says how to narrow; hidden agents and agents sharing a group do not count', () => {
+  const w = world();
+  const sessions = (from, to) => Array.from({ length: to - from }, (_, i) => w.u({ session: `/s/${from + i}.jsonl`, input: 1, output: 0, cache_read: 0, cost: 0 }));
+  w.report([...sessions(0, 10_000), w.u({ agent_id: w.scribe.id, session: '/s/0.jsonl' })]);
+  const page = w.model.listUsage(w.alice(), { by: 'session' });
+  assert.equal(page.rows.length, 10_000);                                    // CIO and scribe share /s/0.jsonl: one group
+  assert.deepEqual([page.rows[0].session, page.rows[0].input], ['/s/0.jsonl', 101]);
+  w.report(sessions(10_000, 10_001));
+  let err;
+  try { w.model.listUsage(w.alice(), { by: 'session' }); } catch (e) { err = e; }
+  assert.equal(err.code, 'bad_request');
+  assert.match(err.detail, /more than 10000 groups.*from.*to.*space.*agent.*node.*fewer keys/);
+  assert.equal(codeOf(() => w.model.listUsage(w.alice(), { by: 'session,agent,space,node' })), 'bad_request');
+  assert.deepEqual(w.model.listUsage(w.alice(), { by: 'role,space,node' }).rows.map((r) => [r.space, r.node, r.input]),
+    [['personal', 'workstation', 100], ['work', 'workstation', 10_001]]);
+  assert.equal(w.model.listUsage(w.alice(), { by: 'session', space: 'personal' }).rows.length, 1);
+  const bob = w.person('bob', [{ role: 'viewer', object_type: 'agent', object: { agent: w.scribe.id } }]);
+  assert.deepEqual(w.model.listUsage(bob.caller(), { by: 'session' }).rows.map((r) => [r.session, r.input]), [['/s/0.jsonl', 100]]);
+});
+
+test('metrics: usage totals are read once a minute at most; in between a scrape gets the last ones', () => {
+  const w = world();
+  const input = () => w.model.metrics().usage.map((u) => u.input);
+  assert.deepEqual(input(), []);
+  w.report([w.u()]);
+  assert.deepEqual(input(), [100]);                                          // nothing to reuse while there is no usage
+  w.report([w.u({ input: 150 })]);
+  w.clock.ms += 59_000;
+  assert.deepEqual(input(), [100]);
+  w.clock.ms += 1_000;
+  assert.deepEqual(input(), [150]);
+});

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
-const USAGE = `usage: rostr-node enroll <server-url> <node-id> <token> [--session <name>]
+const USAGE = `usage: rostr-node enroll <server-url> <node-id> [<token>] [--session <name>]
+         (the node token is read from standard input when it is left out or "-", which keeps it off the command line)
        rostr-node run [--session <name>]   (the loop in the foreground; the herdr plugin normally starts it)
 One node per herdr session: --session names it (default: the session of HERDR_SOCKET_PATH for run, else default).`;
 const [cmd, ...args] = process.argv.slice(2);
@@ -14,9 +15,12 @@ if (at >= 0) {
   try { require('../node/herdr').checkSession(session); } catch (e) { console.error(`rostr-node: --session: ${e.message}`); usage(); }
 }
 
-if (cmd === 'enroll' && args.length === 3) {
+if (cmd === 'enroll' && (args.length === 2 || args.length === 3)) {
   try {
-    const { file, tokenFile } = require('../node/enroll').enroll({ server: args[0], nodeId: args[1], token: args[2], session });
+    const fromStdin = args[2] === undefined || args[2] === '-';
+    if (fromStdin && process.stdin.isTTY) console.error('node token (paste it, then Enter and Ctrl-D):');
+    const token = fromStdin ? require('node:fs').readFileSync(0, 'utf8').trim() : args[2];
+    const { file, tokenFile } = require('../node/enroll').enroll({ server: args[0], nodeId: args[1], token, session });
     console.log(`enrolled: wrote ${file} and ${tokenFile} (0600). Next: set accepted_spaces and [profiles.*] in ${file}.`);
   } catch (e) {
     console.error(`rostr-node enroll: ${e.message}`);
@@ -25,11 +29,6 @@ if (cmd === 'enroll' && args.length === 3) {
 } else if (cmd === 'run' && args.length === 0) {
   if (session) process.env.ROSTR_NODE_SESSION = session;
   try {
-    const other = require('../node/state').liveLoop();
-    if (other) {
-      console.error(`rostr-node run: a loop is already running (pid ${other.pid}, herdr ${other.socket})`);
-      process.exit(1);
-    }
     require('../node/loop').main();
   } catch (e) { console.error(`rostr-node: ${e.message}`); process.exit(1); }
 } else {

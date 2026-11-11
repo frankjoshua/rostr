@@ -28,6 +28,24 @@ test('eventsAfter: seq order, filters, limit; data parsed', () => {
   assert.equal(model.eventsAfter(0, { limit: 2 }).length, 2);
 });
 
+test('eventsAfter: desc reads newest first; space and agent filters combine in either order', () => {
+  const { model, space } = setup();
+  model.tx(() => {
+    model.append({ type: 'a', actor_id: 'p', space_id: space.work, agent_id: 'ag' });
+    model.append({ type: 'b', actor_id: 'p', space_id: space.personal, agent_id: 'ag' });
+    model.append({ type: 'c', actor_id: 'p', space_id: space.work, agent_id: 'other' });
+    model.append({ type: 'd', actor_id: 'p', space_id: space.work, agent_id: 'ag' });
+  });
+  const types = (...args) => model.eventsAfter(...args).map((e) => e.type);
+  assert.deepEqual(types(0, { agent_id: 'ag', desc: true }), ['d', 'b', 'a']);
+  assert.deepEqual(types(0, { agent_id: 'ag', space_id: space.work }), ['a', 'd']);
+  assert.deepEqual(types(0, { agent_id: 'ag', space_id: space.work, desc: true, limit: 1 }), ['d']);
+  assert.deepEqual(types(0, { space_id: space.personal, desc: true }).slice(0, 1), ['b']);
+  const [newest, second] = model.eventsAfter(0, { desc: true, limit: 2 });
+  assert.deepEqual([newest.type, second.type], ['d', 'c']);
+  assert.deepEqual(types(second.seq, { desc: true }), ['d']);                   // since still bounds the page from below
+});
+
 test('retention: pruneEvents drops events older than the window', () => {
   const { model, clock, db } = setup();
   const total = db.prepare('SELECT COUNT(*) n FROM events').get().n;

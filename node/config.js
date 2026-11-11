@@ -24,7 +24,9 @@ const isTable = (v) => typeof v === 'object' && v !== null && !Array.isArray(v) 
 // file and every bad field.
 function loadConfig(file, session = nodeSession()) {
   file ??= configPath(session);
-  const raw = TOML.parse(fs.readFileSync(file, 'utf8'));
+  const text = fs.readFileSync(file, 'utf8');
+  let raw;
+  try { raw = TOML.parse(text); } catch (e) { throw new Error(`${file}: ${e.message}`); }
   const problems = [];
   const bad = (msg) => problems.push(msg);
   const str = (v) => typeof v === 'string' && v.length > 0;
@@ -166,9 +168,9 @@ function readToken(cfg) {
   return token;
 }
 
-// Harness knobs: the loop's timings from the environment, read once at loop start; an unset one keeps its default
-// (undefined here). Production sets none of them.
-const TIMING_VARS = { idlePassMs: 'ROSTR_IDLE_PASS_MS', holdMs: 'ROSTR_HOLD_MS', detectPollMs: 'ROSTR_DETECT_POLL_MS' };
+// The loop's timings from the environment, read once at loop start; an unset one keeps its default (undefined
+// here). The harness shortens them; production sets none.
+const TIMING_VARS = { idlePassMs: 'ROSTR_IDLE_PASS_MS', holdMs: 'ROSTR_HOLD_MS', detectPollMs: 'ROSTR_DETECT_POLL_MS', desiredWaitMs: 'ROSTR_DESIRED_WAIT_MS' };
 function timings(env = process.env) {
   const out = {}, problems = [];
   for (const [key, name] of Object.entries(TIMING_VARS)) {

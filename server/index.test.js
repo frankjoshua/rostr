@@ -30,6 +30,19 @@ test('init prints one JSON line; a second init exits 1 with already initialised'
   assert.equal(second.status, 1);
   assert.match(second.stderr, /already initialised/);
   assert.equal(spawnSync(process.execPath, [INDEX, 'init'], { env, encoding: 'utf8' }).status, 2);
+  assert.equal(fs.statSync(env.ROSTR_DB).mode & 0o077, 0, 'the database is readable by its owner only');
+});
+
+test('init without a space, and serve with a retention that is not a number of days, exit 2 naming the setting', () => {
+  const env = { ...process.env, ROSTR_DB: tmpDb() };
+  delete env.ROSTR_SPACES;
+  const init = spawnSync(process.execPath, [INDEX, 'init', '--owner', 'alice'], { env, encoding: 'utf8' });
+  assert.equal(init.status, 2);
+  assert.match(init.stderr, /ROSTR_SPACES/);
+  assert.equal(fs.existsSync(env.ROSTR_DB), false);
+  const serve = spawnSync(process.execPath, [INDEX], { env: { ...env, ROSTR_EVENT_RETENTION_DAYS: '90d' }, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(serve.status, 2);
+  assert.match(serve.stderr, /ROSTR_EVENT_RETENTION_DAYS/);
 });
 
 // Starts `serve`; resolves the ports from its log lines (`main`, and `tailscale` when that listener is on).

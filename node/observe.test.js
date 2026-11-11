@@ -73,3 +73,22 @@ test("a session ref left by another agent in the pane is not this agent's sessio
   const o = toObserved([{ pane_id: 'w1:p1', workspace_id: 'w1', agent: 'omp', agent_session: stale }], [], []);
   assert.equal(o[0].session_id, null);
 });
+
+test('a reply herdr did not answer with its list is no observation: observe throws instead of seeing no panes', () => {
+  const good = (args) => FIXTURE[args.join(' ')].result;
+  // what node/herdr.js cli() returns for a notice printed before the JSON, an empty reply, a renamed field
+  for (const bad of ['notice: update available\n{"result":{}}', {}, { items: [] }, { panes: null, workspaces: {}, agents: 'none' }]) {
+    for (const what of ['workspace', 'pane', 'agent']) {
+      assert.throws(() => observe((args) => (args[0] === what ? bad : good(args))), { message: `herdr ${what} list: unexpected reply` }, JSON.stringify(bad));
+    }
+  }
+  assert.deepEqual(observe((args) => ({ [`${args[0]}s`]: [] })), { observed: [], workspaces: [] }); // an empty herdr is an answer
+});
+
+test('folders and session references are cleaned as the desired ones are, so both sides compare one spelling', () => {
+  const o = toObserved([
+    { pane_id: 'w1:p1', workspace_id: 'w1', cwd: '/home/alice/src/app/', agent: 'claude', agent_session: { value: '--dangerously-skip-permissions' } },
+    { pane_id: 'w1:p2', workspace_id: 'w1', cwd: 'relative', agent: 'claude', agent_session: { value: 'S1' } },
+  ], [], []);
+  assert.deepEqual(o.map((p) => [p.cwd, p.session_id]), [['/home/alice/src/app', null], [null, 'S1']]);
+});

@@ -2,6 +2,7 @@ openapi: 3.1.0
 info:
   title: rostr
   version: 0.1.0
+  license: { name: MIT, identifier: MIT }
   summary: Registry, reconciler and address book for coding agents in herdr panes.
   description: |
     The REST API of the rostr server. JSON in and out (`content-type: application/json`); ids are
@@ -166,6 +167,18 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [schedules]
+      operationId: removeSchedule
+      summary: Remove a schedule record (operator on its space)
+      description: |
+        Deletes the registry record and its agent associations; the agents and the native scheduler are
+        untouched, and the same native job can be registered again. Event `schedule_removed`.
+      responses:
+        '204': { description: Removed. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/agents:
     get:
       tags: [agents]
@@ -210,13 +223,18 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Invalid' }
   /v1/agents/adopt:
     post:
       tags: [agents]
       operationId: adoptAgent
       summary: Create an agent from an untracked pane a node reported, and bind the pane to it
-      description: Kind, cwd, workspace label and session come from the observed pane.
+      description: |
+        Kind, cwd, workspace label and session come from the observed pane: the cwd in canonical form, a label
+        longer than 64 characters cut to 64, a session that is not safe as one command-line argument left out.
+        The caller must be allowed to place an agent in the space on the node (403) before the pane is looked
+        at, so 404 and 409 say nothing about a node's panes to anyone else.
       requestBody:
         required: true
         content:
@@ -460,7 +478,8 @@ paths:
           every change that affects the node; `NodeError` before the server closes with 1008.
 
         A second connection for the same node replaces the first (close code 4000). The server pings
-        every 20 s and drops a connection silent for two intervals.
+        every 20 s and drops a connection silent for two intervals. A frame larger than 8 MiB closes the
+        connection.
       responses:
         '101': { description: Switching Protocols. }
         '401': { description: Not a valid node token (no body). }
@@ -627,18 +646,32 @@ paths:
       tags: [events]
       operationId: listEvents
       summary: A page of the event log the caller can see, in seq order
-      description: Resume with `since=next`; `next` advances even when every event of the page was hidden from the caller.
+      description: |
+        Resume with `since=next`; `next` advances even when every event of the page was hidden from the caller.
+        `order=desc` reads the newest events first (the latest of an agent: `?agent=<ref>&order=desc&limit=20`).
+
+        Who gets an event: one about an agent, a space or a node goes to callers who may see it; one about
+        none of these to its actor and the principal it names. Narrower than that:
+        - `grant_issued` and `grant_revoked` go to callers with admin on the grant's object (those who may
+          list its grants) and to the principal the grant names. Seeing the object is not enough.
+        - `untracked_seen` goes to the node's owner and holders of a grant on the node, like a node's `untracked`.
+        - `channel_added`, `channel_changed`, `channel_removed`, `channel_attached`, `channel_detached`,
+          `channel_failed`, `channel_gone` and `address_changed` go to everyone who may see the agent, but with
+          their full `data` (config, old and new address, reason) only to callers who may contact it. Others
+          get `data` reduced to `channel_id`, `type`, `from`, `to` and `by`, whichever the event has.
       parameters:
         - { name: since, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: Events after this seq. }
         - { name: space, in: query, schema: { type: string }, description: Space id or slug. }
         - { name: agent, in: query, schema: { type: string }, description: Agent id or unique name. }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }, description: Events scanned (before visibility filtering); capped at 1000. }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }, description: 'Events scanned (before visibility filtering). A value below 1 counts as 1, above 1000 as 1000, a fraction is cut to a whole number, anything that is not a number is 500.' }
+        - { name: order, in: query, schema: { type: string, enum: [asc, desc], default: asc }, description: '`asc`: oldest first after `since`. `desc`: newest first, still only events after `since`. Anything else is 400.' }
       responses:
         '200':
           description: The page.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/EventPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -651,8 +684,11 @@ paths:
       description: |
         Each event is one frame: `id: <seq>`, `event: <type>`, `data: <Event as JSON>`. With `since` or
         `Last-Event-ID` the stream first replays the visible events after that seq, then follows live.
-        Comment lines (`: rostr`, `: ping` every 25 s) keep the connection open. Visibility uses the
-        caller's grants as of connecting.
+        Comment lines (`: rostr`, `: ping` every 25 s) keep the connection open. Each event is what
+        `GET /v1/events` would give this caller: hidden when the caller may not see it, with reduced
+        `data` for channel events when the caller may not contact the agent. Access follows grants and
+        revocations as they happen, and the stream ends when its credential is revoked. A `since` or
+        `Last-Event-ID` that is not a seq is 400.
 
         When a node report changes token usage, the stream also carries an ephemeral frame
         `event: usage` with `data: <UsageFrame as JSON>` and no `id:` line: the per-agent change since
@@ -669,6 +705,7 @@ paths:
               schema:
                 type: string
                 description: 'SSE frames whose `data` is an `Event`, or a `UsageFrame` for `event: usage`.'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
   /v1/usage:
@@ -679,7 +716,8 @@ paths:
       description: |
         Nodes report full totals per (agent, session, role, name, model, UTC hour); this sums the buckets
         whose hour starts in [`from`, `to`) per the `by` keys. Retired agents are included. Buckets older
-        than `ROSTR_USAGE_RETENTION_DAYS` (400) are pruned.
+        than `ROSTR_USAGE_RETENTION_DAYS` (400) are pruned. A page holds at most 10000 rows: a request that
+        would give more is 400; narrow `from` and `to`, filter by `space`, `agent` or `node`, or group by fewer keys.
       parameters:
         - { name: from, in: query, schema: { type: string }, description: ISO time; default `to` minus 24 h. }
         - { name: to, in: query, schema: { type: string }, description: ISO time; default now. }
@@ -722,6 +760,7 @@ paths:
         `rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds` (-1 never seen), `rostr_conflicts`,
         `rostr_untracked`, `rostr_channels`, and over the retained usage buckets `rostr_usage_tokens_total{space,agent,role,type}`
         (type input, output, cache_read, cache_write, reasoning) and `rostr_usage_cost_usd_total{space,agent,role}` (known costs).
+        The two usage totals are read from the buckets once a minute at most, so they can be up to a minute old.
       security: []
       responses:
         '200':
@@ -1440,7 +1479,7 @@ components:
         node: { type: string }
         node_id: { type: string }
         profile: { type: string, minLength: 1, maxLength: 64 }
-        cwd: { type: string, pattern: '^/' }
+        cwd: { type: string, pattern: '^/', maxLength: 4096, description: 'An absolute path (anything else, `~/…` included, is 400). Stored in canonical form: no `.`, `..`, doubled or trailing slashes.' }
         workspace_label: { type: [string, 'null'], minLength: 1, maxLength: 64 }
         enabled: { type: boolean, default: true }
         resume: { type: boolean, default: true }
@@ -1452,11 +1491,11 @@ components:
             person restarting it there wins). false: when its program ends while herdr runs and its node watches, the
             node retires it (`agent_retired` reason `exited`). A herdr stop, kill or restart, or an end the node did
             not watch, brings every agent back either way. Agents a node registers by itself are created with false.
-        tags: { type: array, items: { type: string, minLength: 1, maxLength: 64 }, default: [] }
+        tags: { type: array, maxItems: 64, items: { type: string, minLength: 1, maxLength: 64 }, default: [] }
         artifacts:
           $ref: '#/components/schemas/Artifacts'
-          description: Replaces the entire stored artifact list; `[]` clears it. Omitted on PATCH, unchanged; omitted on PUT, reset to `[]`.
-        notes: { type: string, default: '' }
+          description: Replaces the entire stored artifact list; `[]` clears it. Omitted on PATCH, unchanged; omitted on PUT, reset to `[]`. At most 65536 bytes as JSON.
+        notes: { type: string, default: '', maxLength: 16384, description: At most 16384 bytes as UTF-8. }
         reports_to:
           description: |
             An agent ref (id, or a name exactly one visible live agent has) or a person principal id; `null`
@@ -1587,10 +1626,10 @@ components:
         name: { type: string }
         owner_id: { type: string }
         ssh_target: { type: [string, 'null'], description: 'e.g. alice@workstation; contact commands for other computers start with ssh.' }
-        versions: { type: object, additionalProperties: { type: string }, description: 'From the node''s hello, e.g. `{node, herdr, plugin}`.' }
+        versions: { type: object, maxProperties: 16, additionalProperties: { type: string, maxLength: 64 }, description: 'From the node''s hello, e.g. `{node, herdr, plugin}`.' }
         plugins: { type: array, items: { type: string } }
         profiles: { type: array, items: { type: string } }
-        accepted_spaces: { type: array, items: { type: string }, description: Space slugs. }
+        accepted_spaces: { type: array, items: { type: string }, description: 'Space slugs: all of them for the node''s owner and holders of a grant on it, for anyone else only the spaces the caller can see.' }
         may_sleep: { type: boolean, description: 'From the node''s hello (node.toml `may_sleep`): while it is not online, /health does not count it stale or offline, nor its agents missing or node_offline.' }
         connected: { type: boolean }
         last_seen_at: { type: [string, 'null'] }
@@ -1652,8 +1691,8 @@ components:
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
             channel_gone, address_changed, links_changed, tokens_changed, inference_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
-            node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed]
-        data: { type: object, description: Type-specific. }
+            node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed, schedule_removed]
+        data: { type: object, description: 'Type-specific. Reduced for channel events when the caller may not contact the agent: see `GET /v1/events`.' }
       allOf:
         - if: { properties: { type: { const: inference_changed } }, required: [type] }
           then:
@@ -1670,7 +1709,7 @@ components:
                   old: { $ref: '#/components/schemas/Inference' }
                   new: { $ref: '#/components/schemas/Inference' }
                   pane_id: { type: string }
-        - if: { properties: { type: { enum: [schedule_created, schedule_changed] } }, required: [type] }
+        - if: { properties: { type: { enum: [schedule_created, schedule_changed, schedule_removed] } }, required: [type] }
           then:
             properties:
               space_id: { type: string }
@@ -1689,7 +1728,7 @@ components:
       required: [events, next]
       properties:
         events: { type: array, items: { $ref: '#/components/schemas/Event' } }
-        next: { type: integer, description: Last seq scanned; pass as `since` for the next page. }
+        next: { type: integer, description: 'Highest seq scanned (`since` when nothing was); pass as `since` for the next page, or with `order=desc` for what came after this one.' }
 
     # ---- usage
     UsageRole: { type: string, enum: [main, advisor, subagent, helper] }
@@ -1750,7 +1789,8 @@ components:
     UsageItem:
       description: |
         One bucket in `NodeReport.usage`: the FULL total for its key (agent_id, session, role, name, model, hour), never a
-        delta; a resend replaces the stored bucket. Items for other nodes' or retired agents, and malformed items, are dropped.
+        delta; a resend replaces the stored bucket. Items for other nodes' or retired agents, and malformed items
+        (a count above 2^40 included), are dropped.
       type: object
       required: [agent_id, session, role, name, model, hour, input, output, cache_read, cache_write, reasoning, cost]
       properties:
@@ -1760,11 +1800,11 @@ components:
         name: { type: [string, 'null'], description: 'Advisor or subagent name, helper purpose; null for main.' }
         model: { type: [string, 'null'] }
         hour: { type: string, description: 'UTC hour start, ISO (e.g. 2026-10-06T23:00:00Z); other times are dropped.' }
-        input: { type: integer, minimum: 0, description: Fresh input tokens (cache reads and writes excluded). }
-        output: { type: integer, minimum: 0 }
-        cache_read: { type: integer, minimum: 0 }
-        cache_write: { type: integer, minimum: 0 }
-        reasoning: { type: integer, minimum: 0 }
+        input: { type: integer, minimum: 0, maximum: 1099511627776, description: Fresh input tokens (cache reads and writes excluded). }
+        output: { type: integer, minimum: 0, maximum: 1099511627776 }
+        cache_read: { type: integer, minimum: 0, maximum: 1099511627776 }
+        cache_write: { type: integer, minimum: 0, maximum: 1099511627776 }
+        reasoning: { type: integer, minimum: 0, maximum: 1099511627776 }
         cost: { type: [number, 'null'], minimum: 0, description: USD; null when unknown. }
 
     # ---- ops
@@ -1839,19 +1879,24 @@ components:
       required: [type]
       properties:
         type: { const: hello }
-        versions: { type: object, additionalProperties: { type: string } }
+        versions: { type: object, additionalProperties: { type: string }, description: 'Stored: at most 16 entries whose name and value are strings of at most 64 characters; the rest is dropped.' }
         plugins: { type: array, items: { type: string }, description: Channel types the node has plug-ins for. }
         profiles: { type: array, items: { type: string } }
         accepted_spaces: { type: array, items: { type: string }, description: Space slugs. }
         may_sleep: { type: boolean, description: 'node.toml `may_sleep`; anything but true counts as false. Stored again on every hello.' }
         ssh_target: { type: [string, 'null'] }
-        last_revision: { type: [integer, 'null'] }
+        last_revision: { type: [integer, 'null'], description: Anything but an integer counts as null. }
     NodeReport:
       description: node → server, after every pass. The server applies only items about the node's own live agents.
       type: object
       required: [type]
       properties:
         type: { const: report }
+        report_id:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+          description: When supplied, echoed in a report_ack only after the report commits. Resend unacknowledged absolute totals after reconnect.
         revision:
           type: integer
           description: The `revision` of the desired state this report was built from. `register` items apply only when it is the node's current one.
@@ -1863,13 +1908,13 @@ components:
             required: [pane_id]
             properties:
               pane_id: { type: string }
-              address: { type: object }
+              address: { type: object, description: 'At most 16384 bytes as JSON; a larger one is stored as `{}`.' }
               workspace_label: { type: [string, 'null'] }
               cwd: { type: [string, 'null'] }
               kind: { type: [string, 'null'] }
               herdr_name: { type: [string, 'null'] }
               status: { $ref: '#/components/schemas/InstanceStatus' }
-              session_id: { type: [string, 'null'] }
+              session_id: { $ref: '#/components/schemas/ReportedSession' }
               agent_id: { type: [string, 'null'], description: The agent bound to this pane. }
               links:
                 $ref: '#/components/schemas/Links'
@@ -1916,7 +1961,7 @@ components:
             required: [agent_id, session_id]
             properties:
               agent_id: { type: string }
-              session_id: { type: string }
+              session_id: { $ref: '#/components/schemas/ReportedSession' }
         channel_changes:
           description: Channels attached or detached by hand in herdr.
           type: array
@@ -1940,7 +1985,8 @@ components:
             What the node registers and retires by itself (node.toml `[register]`, worktrees removed, panes closed by
             hand and programs ended in herdr), applied after `instances`. `register` creates an agent from an untracked
             pane (as adoption does; name `name`, else the first free `name-2`, `name-3`, … in the space, with
-            `relaunch_on_exit` false), bound to that pane, reporting to
+            `relaunch_on_exit` false; a `name` or `workspace_label` longer than 64 characters is cut so the result
+            fits, and `cwd` is stored in canonical form), bound to that pane, reporting to
             `reports_to` (an agent id, a live agent on this node in that space, for a worktree's agent) or to no one
             (null). It needs a report whose `revision` is the node's current desired revision, the pane unbound with
             that kind, the space accepted by this node with a live agent of this node in it, the profile one this node
@@ -1966,7 +2012,7 @@ components:
                   cwd: { type: string, pattern: '^/' }
                   profile: { type: string }
                   workspace_label: { type: [string, 'null'] }
-                  session_id: { type: [string, 'null'] }
+                  session_id: { $ref: '#/components/schemas/ReportedSession' }
                   reports_to: { type: [string, 'null'], description: 'Agent id of a worktree''s manager; null for none.' }
               - type: object
                 required: [op, agent_id, reports_to]
@@ -1997,11 +2043,25 @@ components:
               seq: { type: integer }
               agent_id: { type: [string, 'null'] }
               type: { type: string, enum: [launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited] }
-              detail: { type: object }
+              detail: { type: object, description: 'The event''s `data`. At most 16384 bytes as JSON; a larger one, or anything but an object, is recorded as `{}`.' }
         usage:
           description: Token usage buckets that changed since the last delivered report.
           type: array
           items: { $ref: '#/components/schemas/UsageItem' }
+    ReportedSession:
+      description: |
+        A session reference as a node reports it. It becomes one argument of the agent's command line on a
+        relaunch, so one that is empty, longer than 1024 characters, starts with `-` or holds a control
+        character counts as null: nothing is recorded.
+      type: [string, 'null']
+    NodeReportAck:
+      description: server → node, after a report with report_id has committed. Only then may the node clear the reported pending values.
+      type: object
+      additionalProperties: false
+      required: [type, report_id]
+      properties:
+        type: { const: report_ack }
+        report_id: { type: integer, minimum: 1, maximum: 9007199254740991 }
     NodeAck:
       description: node → server, after applying a desired state.
       type: object

@@ -35,22 +35,23 @@ test('spaces: server owner creates; others cannot; duplicate slug 409; bad slug 
   assert.ok(model.listSpaces(alice()).spaces.some((s) => s.id === space.id));
   assert.equal(codeOf(() => model.createSpace(alice(), { slug: 'robotics', name: 'R' })), 'conflict');
   assert.equal(codeOf(() => model.createSpace(alice(), { slug: 'Bad Slug', name: 'R' })), 'bad_request');
-  const laura = person('laura');
-  assert.equal(codeOf(() => model.createSpace(laura.caller(), { slug: 'mine', name: 'M' })), 'forbidden');
+  const carol = person('carol');
+  assert.equal(codeOf(() => model.createSpace(carol.caller(), { slug: 'mine', name: 'M' })), 'forbidden');
 });
 
 test('grants: viewer on a space makes it visible; revoke hides it; only admins issue', () => {
   const { model, alice, person, space } = setup();
-  const laura = person('laura');
-  assert.deepEqual(model.listSpaces(laura.caller()).spaces, []);
-  const { grant } = model.issueGrant(alice(), { subject_type: 'principal', subject: { principal: laura.id }, role: 'viewer', object_type: 'space', object: { space: 'personal' } });
+  const carol = person('carol');
+  assert.deepEqual(model.listSpaces(carol.caller()).spaces, []);
+  const { grant } = model.issueGrant(alice(), { subject_type: 'principal', subject: { principal: carol.id }, role: 'viewer', object_type: 'space', object: { space: 'personal' } });
   assert.deepEqual(grant.object, { space: space.personal });
-  assert.deepEqual(model.listSpaces(laura.caller()).spaces.map((s) => s.slug), ['personal']);
+  assert.deepEqual(model.listSpaces(carol.caller()).spaces.map((s) => s.slug), ['personal']);
   assert.equal(model.listGrants(alice(), 'space:personal').grants.length, 2);
-  assert.equal(codeOf(() => model.listGrants(laura.caller(), 'space:personal')), 'forbidden');
-  assert.equal(codeOf(() => model.issueGrant(laura.caller(), { subject_type: 'principal', subject: { principal: laura.id }, role: 'owner', object_type: 'space', object: { space: 'work' } })), 'forbidden');
+  assert.equal(codeOf(() => model.listGrants(carol.caller(), 'space:personal')), 'forbidden');
+  assert.equal(codeOf(() => model.issueGrant(carol.caller(), { subject_type: 'principal', subject: { principal: carol.id }, role: 'owner', object_type: 'space', object: { space: 'personal' } })), 'forbidden');
+  assert.equal(codeOf(() => model.issueGrant(carol.caller(), { subject_type: 'principal', subject: { principal: carol.id }, role: 'owner', object_type: 'space', object: { space: 'work' } })), 'not_found');
   model.revokeGrant(alice(), grant.id);
-  assert.deepEqual(model.listSpaces(laura.caller()).spaces, []);
+  assert.deepEqual(model.listSpaces(carol.caller()).spaces, []);
   assert.equal(codeOf(() => model.revokeGrant(alice(), grant.id)), 'not_found');
 });
 
@@ -77,16 +78,16 @@ test('tokens: service token with member scope; scope caps what it can do; scoped
 
 test('tokens: only for yourself, your nodes, or service principals as a space owner; revoke ends auth', () => {
   const { model, alice, person, as, addNode } = setup();
-  const laura = person('laura');
-  assert.equal(codeOf(() => model.createToken(laura.caller(), { principal: alice().principal.id })), 'forbidden');
-  const own = model.createToken(laura.caller(), {});
+  const carol = person('carol');
+  assert.equal(codeOf(() => model.createToken(carol.caller(), { principal: alice().principal.id })), 'forbidden');
+  const own = model.createToken(carol.caller(), {});
   assert.ok(as(own.token));
-  const nodeId = addNode('laura-laptop', laura.id);
-  assert.equal(model.createToken(laura.caller(), { principal: nodeId }).principal_id, nodeId);
+  const nodeId = addNode('carol-laptop', carol.id);
+  assert.equal(model.createToken(carol.caller(), { principal: nodeId }).principal_id, nodeId);
   assert.equal(codeOf(() => model.createToken(alice(), { principal: nodeId })), 'forbidden');
-  model.revokeToken(laura.caller(), own.id);
+  model.revokeToken(carol.caller(), own.id);
   assert.equal(as(own.token), null);
-  assert.equal(codeOf(() => model.revokeToken(laura.caller(), own.id)), 'not_found');
+  assert.equal(codeOf(() => model.revokeToken(carol.caller(), own.id)), 'not_found');
 });
 
 test('token scope caps node ownership too: a viewer-scoped token cannot enrol, mint node tokens, grant on its nodes or revoke wider tokens', () => {
@@ -112,12 +113,58 @@ test('token scope caps node ownership too: a viewer-scoped token cannot enrol, m
   assert.equal(model.createToken(owner, { principal: nodeId, scope: 'owner' }).principal_id, nodeId);
 });
 
+test('service tokens: a space owner mints one only for a service whose every grant they could issue themselves', () => {
+  const { model, alice, person } = setup();
+  const bob = person('bob', [{ role: 'owner', object_type: 'space', object: { space: 'personal' } }]);
+  const { principal: deployer } = model.createPrincipal(alice(), { type: 'service', name: 'deployer' });
+  model.issueGrant(alice(), { subject_type: 'principal', subject: { principal: deployer.id }, role: 'operator', object_type: 'space', object: { space: 'work' } });
+  assert.equal(codeOf(() => model.createToken(bob.caller(), { principal: deployer.id })), 'forbidden');
+  const { principal: bot, token } = model.createPrincipal(bob.caller(), { type: 'service', name: 'bobs-bot' });
+  model.issueGrant(bob.caller(), { subject_type: 'principal', subject: { principal: bot.id }, role: 'viewer', object_type: 'space', object: { space: 'personal' } });
+  assert.equal(model.createToken(bob.caller(), { principal: bot.id }).principal_id, bot.id);
+  assert.equal(codeOf(() => model.revokeToken(bob.caller(), model.createToken(alice(), { principal: deployer.id }).id)), 'forbidden');
+  model.revokeToken(bob.caller(), token.id);
+});
+
+test('the server owner revokes anyone\'s token; nobody else revokes a person\'s', () => {
+  const { model, alice, person, as } = setup();
+  const bob = person('bob', [{ role: 'owner', object_type: 'space', object: { space: 'work' } }]);
+  const carol = person('carol');
+  const leaked = model.createToken(carol.caller(), {});
+  assert.equal(codeOf(() => model.revokeToken(bob.caller(), leaked.id)), 'forbidden');
+  model.revokeToken(alice(), leaked.id);
+  assert.equal(as(leaked.token), null);
+});
+
+test('wrong-typed grant and token fields are bad requests, and an expiry must be a time', () => {
+  const { model, alice } = setup();
+  const ok = { role: 'viewer', subject_type: 'principal', subject: { principal: alice().principal.id }, object_type: 'space', object: { space: 'work' } };
+  for (const over of [{ subject: null }, { subject: { principal: {} } }, { object: null }, { object: { space: {} } },
+    { object_type: 'agent', object: { agent: {} } }, { object_type: 'node', object: { node: true } }, { expires_at: 0 }, { expires_at: 'soon' }]) {
+    assert.equal(codeOf(() => model.issueGrant(alice(), { ...ok, ...over })), 'bad_request', JSON.stringify(over));
+  }
+  assert.equal(codeOf(() => model.createToken(alice(), { principal: {} })), 'bad_request');
+  assert.equal(codeOf(() => model.createToken(alice(), { principal: true })), 'bad_request');
+});
+
+test('grants on an object the caller cannot see answer like an unknown object', () => {
+  const { model, alice, person } = setup();
+  const carol = person('carol');
+  assert.equal(codeOf(() => model.listGrants(carol.caller(), 'space:work')), 'not_found');
+  assert.equal(codeOf(() => model.listGrants(carol.caller(), 'space:nope')), 'not_found');
+  const { grant } = model.issueGrant(alice(), { subject_type: 'principal', subject: { principal: alice().principal.id }, role: 'viewer', object_type: 'space', object: { space: 'work' } });
+  assert.equal(codeOf(() => model.revokeGrant(carol.caller(), grant.id)), 'not_found');
+  model.issueGrant(alice(), { subject_type: 'principal', subject: { principal: carol.id }, role: 'viewer', object_type: 'space', object: { space: 'work' } });
+  assert.equal(codeOf(() => model.listGrants(carol.caller(), 'space:work')), 'forbidden');
+  assert.equal(codeOf(() => model.revokeGrant(carol.caller(), grant.id)), 'forbidden');
+});
+
 test('principals: only space owners create them; only the server owner gives one a tailscale login, once', () => {
   const { model, alice, person, space } = setup();
-  const { principal, token } = model.createPrincipal(alice(), { type: 'person', name: 'laura', tailscale_login: 'laura@example.com' });
+  const { principal, token } = model.createPrincipal(alice(), { type: 'person', name: 'carol', tailscale_login: 'carol@example.com' });
   assert.equal(principal.type, 'person');
   assert.match(token.token, /^rostr_/);
-  assert.equal(codeOf(() => model.createPrincipal(alice(), { type: 'person', name: 'x', tailscale_login: 'laura@example.com' })), 'conflict');
+  assert.equal(codeOf(() => model.createPrincipal(alice(), { type: 'person', name: 'x', tailscale_login: 'carol@example.com' })), 'conflict');
   assert.equal(codeOf(() => model.createPrincipal(alice(), { type: 'service', name: 'x', tailscale_login: 'ci@example.com' })), 'invalid');
   assert.equal(codeOf(() => model.createPrincipal(alice(), { type: 'node', name: 'x' })), 'bad_request');
   const bob = person('bob');

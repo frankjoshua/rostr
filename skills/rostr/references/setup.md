@@ -6,7 +6,7 @@ role, and none of them restarts herdr or touches agents already running.
 ## The CLI on a computer
 
 ```bash
-git clone <rostr repo> ~/rostr && cd ~/rostr && npm ci
+git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci
 ln -s ~/rostr/bin/rostr ~/.local/bin/rostr        # the CLI on PATH
 mkdir -p ~/.config/rostr && install -m 600 /dev/null ~/.config/rostr/cli.env
 ```
@@ -26,16 +26,17 @@ person. Check with `rostr me`.
 
 ## Add rostr to a computer's herdr
 
-You need herdr ≥ 0.8.2, Node.js 22, the server's URL and a person's token (any person may enrol a computer
-and owns it; placing agents on it needs `operator` on the space and ownership of, or `operator` on, the node).
+You need herdr ≥ 0.8.2, Node.js 22, the server's URL and a person's token, unscoped or scoped `owner` (any
+person may enrol a computer and owns it; placing agents on it needs `operator` on the space and ownership of,
+or `operator` on, the node).
 
-1. The client code: `git clone <rostr repo> ~/rostr && cd ~/rostr && npm ci`.
-2. Register the computer and write its config (the node token is printed once; the CLI has no command for
-   this, so use the API with your own token):
+1. The client code: `git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci`.
+2. Register the computer and write its config. The node token is shown this once; pipe it from one command
+   into the other, so it never sits on a command line (`ROSTR_URL` must be set in this shell):
    ```bash
-   curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
-     -d '{"name":"workstation","ssh_target":"alice@workstation"}' "$ROSTR_URL/v1/nodes"   # → {id, token}
-   bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>   # writes ~/.config/rostr/node.toml + node.token (0600)
+   bin/rostr node add --name workstation --ssh-target alice@workstation | {
+     read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id"
+   }   # enroll reads the token from standard input; writes ~/.config/rostr/node.toml + node.token (0600)
    ```
 3. Edit `~/.config/rostr/node.toml`: `accepted_spaces` (spaces this computer runs agents for; final,
    whatever the server says), one `[profiles.<name>]` per way of launching an agent (`argv`, optional
@@ -67,9 +68,9 @@ state. The plugin is linked once; its hook and actions start the node of the ses
 nothing in a session without a config file.
 
 ```bash
-curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"workstation-work2","ssh_target":"alice@workstation"}' "$ROSTR_URL/v1/nodes"
-bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --session work2   # node.work2.toml + node.work2.token
+bin/rostr node add --name workstation-work2 --ssh-target alice@workstation | {
+  read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id" --session work2
+}   # node.work2.toml + node.work2.token
 # set accepted_spaces and [profiles.*] in ~/.config/rostr/node.work2.toml, then:
 herdr --session work2 plugin action invoke reconcile --plugin rostr
 ```
@@ -89,24 +90,31 @@ with that tag) or a node (every agent on that computer). Roles add up; there are
 
 ```bash
 rostr me                                                              # your own grants
-rostr principal add --type service --name dashboard --scope viewer   # prints "<principal id> <token>" once
+rostr principal add --type service --name dashboard --scope viewer   # prints "<principal id> <token id> <token>" once
 rostr principal add --type person --name bob
 rostr grant add --principal <principal id> --role viewer --space work [--expires 2027-01-01T00:00:00Z]
 rostr grant add --principal <principal id> --role member --agent reviewer   # or --tag work:review, --node <id>
 rostr get '/v1/grants?object=space:work'                              # who has access (owner); also agent:<id>, tag:work:review, node:<id>
 rostr grant rm <grant id>                                             # takes effect at once
-rostr token create --scope viewer                                     # a token for yourself, capped at viewer
+rostr token create --scope viewer                                     # a token for yourself, capped at viewer; prints "<token id> <token>" once
+rostr token rm <token id>                                             # revoke a token (rostr me --json lists the ids of your own)
+rostr space add research --name Research                              # a new space (server owner only)
 ```
 
 Give the lowest role that works and an expiry for temporary access. Hand a token over through a file only
 its user can read (mode 0600), never in chat or a command line. Tag grants widen whenever an operator adds
-the tag, so use them only for tags reserved for access. Reports-to, links and tokens grant nothing.
+the tag, so use them only for tags reserved for access. Reports-to, links and tokens grant nothing. A
+token's scope also caps what its principal owns: enrolling a computer, minting a computer's token and granting
+on your own computers need an unscoped or `owner`-scoped token, and a scoped token revokes only itself and
+tokens no wider than itself.
 
 ## Sign in with Tailscale
 
-Optional; tokens keep working everywhere. The server opens a second listener (`ROSTR_TAILSCALE_PORT`, bound
-to the host's 127.0.0.1) where the `Tailscale-User-Login` header set by `tailscale serve` identifies the
-person; the main port ignores that header.
+Optional; tokens keep working everywhere. The server opens a second listener on `ROSTR_TAILSCALE_PORT` where
+the `Tailscale-User-Login` header set by `tailscale serve` identifies the person; the main port ignores that
+header. Whatever reaches that listener can claim any login, so it binds `ROSTR_TAILSCALE_HOST`, `127.0.0.1`
+by default; in Docker the image sets `0.0.0.0` inside the container and the compose file publishes the port
+on the host's `127.0.0.1` only. Never bind or publish it anywhere else.
 
 1. Run the server with `ROSTR_TAILSCALE_PORT=8788`, then on its host: `tailscale serve --bg 8788` (never
    `tailscale funnel`).

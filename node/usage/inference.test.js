@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { collectUsage, emptyState } = require('./index');
 const { collectInference, inferenceAgents, MAX_NODES } = require('./inference');
 const { buildReport } = require('../pass');
@@ -186,7 +187,7 @@ test('inference requires the live bound kind/session, never desired session or n
   assert.equal(report([{ ...pane, kind: 'claude' }]).instances[0].inference, null);
   assert.equal(report([{ ...pane, session_id: '/other.jsonl' }]).instances[0].inference, null);
   for (const observed of [[{ ...pane, session_id: null }], [{ ...pane, kind: 'claude' }], []]) {
-    assert.deepEqual(inferenceAgents(desired, bindings, observed), []);
+    assert.deepEqual(inferenceAgents(desired, bindings, observed).map((a) => [a.agent_id, a.session]), [['alice', null]]);
     assert.deepEqual(collectInference(inferenceAgents(desired, bindings, observed), state, { home }), {});
   }
   assert.deepEqual(inferenceAgents(desired, {}, [pane]), []);
@@ -245,4 +246,158 @@ test('usage and inference share one meter and metadata bootstrap cannot disturb 
   assert.equal(JSON.stringify({ files: state.files, keys: state.keys, dirty: state.dirty }), before);
   const complete = collectUsage([agent], state, { home });
   assert.equal(complete[0].input, 20);
+});
+
+// A selection and an effort at the root, a chain longer than the cache, then an abandoned selection:
+// an entry appended under `auto` has to find its model by walking the file backwards.
+function deepSession(file) {
+  const lines = [selection('root', null, 'p/default'), selection('temporary', 'root', 'p/original', 'temporary'), entry('auto', 'temporary', 'thinking_level_change', { configured: 'auto', thinkingLevel: 'high' })];
+  let parent = 'auto';
+  for (let i = 0; i < MAX_NODES + 30; i++) { lines.push(entry(`n${i}`, parent, 'message', { message: { role: 'user' } })); parent = `n${i}`; }
+  lines.push(selection('wrong', parent, 'p/abandoned'));
+  fs.writeFileSync(file, jsonl(...lines));
+  return jsonl(entry('branch', 'auto', 'message', { message: { role: 'user' } }));
+}
+
+test('a backwards read that starts on a newline does not hang the walk', (t) => {
+  const { file, home, agent, state, scan } = fixture(t);
+  const branch = deepSession(file);
+  assert.equal(scan().model.id, 'abandoned');
+  fs.appendFileSync(file, branch);
+  // The new line is read first; what is then left of the budget reaches back exactly to the newline before it.
+  const budget = 2 * Buffer.byteLength(branch) + 1;
+  // In a child process: the failure is an endless loop inside one pass, which only a kill can end.
+  const script = `const { collectInference } = require(${JSON.stringify(require.resolve('./inference'))});
+    const { state, agent, home, budget } = JSON.parse(process.argv[1]);
+    let value = null;
+    for (let pass = 0; pass < 2000 && !value; pass++) value = collectInference([agent], state, { home, budget }).alice?.inference;
+    console.log(value?.model.id);`;
+  const child = spawnSync(process.execPath, ['-e', script, JSON.stringify({ state, agent, home, budget })], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(child.signal, null, 'the walk never returned');
+  assert.equal(child.stdout.trim(), 'original', child.stderr);
+});
+
+test('the walk back goes on when every pass has less budget left than one line needs', (t) => {
+  const { file, scan } = fixture(t);
+  const branch = deepSession(file);
+  assert.equal(scan().model.id, 'abandoned');
+  fs.appendFileSync(file, branch);
+  let value = null;
+  for (let pass = 0; pass < 1000 && !value; pass++) value = scan({ budget: 512, meter: { left: 100 } }); // usage took the rest
+  assert.equal(value?.model.id, 'original');
+});
+
+test('an oversized record is skipped although the pass budget was partly used', (t) => {
+  const { file, scan, state } = fixture(t);
+  fs.writeFileSync(file, jsonl(selection('start', null, 'p/old'), { type: 'message', id: 'huge', parentId: 'start', message: { role: 'user', content: 's'.repeat(2000) } }, selection('after', null, 'p/after-large')));
+  let value = null;
+  for (let pass = 0; pass < 50 && !value; pass++) value = scan({ budget: 512, meter: { left: 511 } });
+  assert.equal(value?.model.id, 'after-large');
+  assert.ok(!JSON.stringify(state.inference).includes('sss'));
+});
+
+test('a Claude API-error line (model <synthetic>) does not become the reported model', (t) => {
+  const { file, scan } = fixture(t, 'claude');
+  fs.writeFileSync(file, jsonl({ type: 'assistant', timestamp: T, effort: 'medium', message: { model: 'claude-raw' } }));
+  assert.equal(scan().model.id, 'claude-raw');
+  fs.appendFileSync(file, jsonl({ type: 'assistant', timestamp: T, message: { model: '<synthetic>', content: [{ type: 'text', text: 'API Error' }] } }));
+  const value = scan();
+  assert.equal(value.model.id, 'claude-raw');
+  assert.equal(value.effort.level, 'medium');
+});
+
+test('a line still being written does not withdraw what was last reported', (t) => {
+  const { file, scan } = fixture(t);
+  fs.writeFileSync(file, jsonl(selection('m', null, 'p/first')));
+  assert.equal(scan().model.id, 'first');
+  const next = jsonl(selection('n', 'm', 'p/second'));
+  fs.appendFileSync(file, next.slice(0, 20));
+  assert.equal(scan().model.id, 'first');
+  fs.appendFileSync(file, next.slice(20));
+  assert.equal(scan().model.id, 'second');
+});
+
+test('a pass without a live session keeps the cursor for its return; an agent that left the list loses it', (t) => {
+  const { file, home, agent, state } = fixture(t);
+  fs.writeFileSync(file, jsonl(selection('m', null, 'p/model')));
+  const size = fs.statSync(file).size;
+  const pass = (agents) => { // → [reported model, bytes read]
+    const meter = { left: 1e6 };
+    const reported = collectInference(agents, state, { home, meter });
+    return [reported.alice?.inference.model.id ?? null, 1e6 - meter.left];
+  };
+  assert.deepEqual(pass([agent]), ['model', size]);
+  assert.deepEqual(pass([{ ...agent, session: null }]), [null, 0]); // the agent exited, or herdr is restarting
+  assert.deepEqual(pass([agent]), ['model', 0]);                     // the same session again: nothing is read twice
+  assert.deepEqual(pass([]), [null, 0]);                             // no longer this node's agent
+  assert.deepEqual(pass([agent]), ['model', size]);
+});
+
+test('a referenced session file that is not there is unknown, not an error logged every pass', (t) => {
+  const { home, agent, state } = fixture(t);
+  const logs = [];
+  for (let pass = 0; pass < 3; pass++) assert.deepEqual(collectInference([agent], state, { home, log: (m) => logs.push(m) }), {});
+  assert.deepEqual(logs, []);
+});
+
+test('a large session does not keep the agents after it waiting for their turn', (t) => {
+  const { file, home, agent, state } = fixture(t);
+  deepSession(file);
+  const small = path.join(home, 'small.jsonl');
+  fs.writeFileSync(small, jsonl(selection('m', null, 'p/small')));
+  const agents = [agent, { ...agent, agent_id: 'bob', pane_id: 'p2', session: small }];
+  let reported = {};
+  for (let pass = 0; pass < 3; pass++) reported = collectInference(agents, state, { home, budget: 512 });
+  assert.equal(reported.bob?.inference.model.id, 'small');
+  for (let pass = 3; pass < 300 && !reported.alice; pass++) reported = collectInference(agents, state, { home, budget: 512 });
+  assert.equal(reported.alice?.inference.model.id, 'abandoned');
+  assert.equal(reported.bob.inference.model.id, 'small');
+});
+
+test('the cache of recent entries stays small in usage.json', (t) => {
+  const { file, scan, state } = fixture(t);
+  const lines = [selection('root', null, 'p/model'), entry('auto', 'root', 'thinking_level_change', { configured: 'auto', thinkingLevel: 'high' })];
+  let parent = 'auto';
+  for (let i = 0; i < 2 * MAX_NODES; i++) { // a busy session: every second entry is a response with its own time
+    lines.push(i % 2 ? response(`n${i}`, parent, 'model', { timestamp: Date.parse(T) + i * 1000 }) : entry(`n${i}`, parent, 'message', { message: { role: 'user' } }));
+    parent = `n${i}`;
+  }
+  fs.writeFileSync(file, jsonl(...lines));
+  assert.equal(scan().model.source, 'omp-response');
+  assert.equal(scan().effort.level, 'high');
+  const bytes = JSON.stringify(state.inference.alice).length;
+  assert.ok(bytes < 32_000, `${bytes} bytes`); // a whole snapshot per cached entry was 140 KB
+});
+
+test('state written by the previous version keeps its cursor and its cached entries', (t) => {
+  const { file, home, agent, state, scan } = fixture(t);
+  fs.writeFileSync(file, jsonl(selection('root', null, 'p/base'), entry('auto', 'root', 'thinking_level_change', { configured: 'auto', thinkingLevel: 'medium' }), selection('wrong', 'auto', 'p/wrong')));
+  assert.equal(scan().model.id, 'wrong');
+  const f = state.inference.alice; // as version 1 wrote it: a whole snapshot per cached entry
+  const at = (i) => f.x.seen[i] ?? null;
+  f.x.nodes = f.x.nodes.map((n) => [n[0], n.length > 1 ? { model: at(n[1]), effort: at(n[2]), selection: at(n[3]) } : null]);
+  delete f.x.seen;
+  f.version = 1;
+  const old = JSON.parse(JSON.stringify(state));
+  const branch = jsonl(entry('branch', 'auto', 'message', { message: { role: 'user' } }));
+  fs.appendFileSync(file, branch);
+  const meter = { left: 1e6 };
+  const value = collectInference([agent], old, { home, meter }).alice.inference;
+  assert.equal(value.model.id, 'base');
+  assert.equal(value.effort.level, 'medium');
+  assert.equal(1e6 - meter.left, Buffer.byteLength(branch)); // only the new line: no reread, no walk back
+});
+
+test('a pass that reads nothing leaves usage.json as it was', (t) => {
+  const { file, home, agent, state } = fixture(t);
+  fs.writeFileSync(file, jsonl(selection('m', null, 'p/model'), response('r', 'm', 'model', { usage: { input: 7, output: 2 } })));
+  const pass = (now) => {
+    collectUsage([agent], state, { home, now });
+    collectInference([agent], state, { home, now });
+    return JSON.stringify(state);
+  };
+  const now = Date.now();
+  const written = pass(now);
+  assert.equal(pass(now + 10_000), written);
+  assert.equal(pass(now + 20_000), written);
 });

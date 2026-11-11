@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
 CREATE INDEX IF NOT EXISTS events_agent ON events(agent_id, seq);
+CREATE INDEX IF NOT EXISTS events_space ON events(space_id, seq);
 -- The highest result seq recorded per node: a node resends results it could not confirm, so a report's
 -- results are idempotent (spec §8.2).
 CREATE TABLE IF NOT EXISTS report_cursors (

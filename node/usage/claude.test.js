@@ -95,3 +95,25 @@ test('claude: CLAUDE_CONFIG_DIR from the profile env; no session → newest tran
 test('claude project folder: / _ . → -', () => {
   assert.equal(projectDir('/home/alice/.herdr/worktrees/my_app'), '-home-alice--herdr-worktrees-my-app');
 });
+
+test('claude: an absurd count in a line counts as 0', () => {
+  const { h, main } = setup();
+  fs.appendFileSync(main, jsonl(assistant('2026-10-06T23:48:00.000Z', 'msg_015', 'claude-sonnet-5-5', 1e20, 7, 0, 0)));
+  const k = byKey(collectUsage([{ agent_id: A, kind: 'claude', session: SID, cwd: null, env: {} }], emptyState(), { home: h, now: NOW }));
+  assert.deepEqual(nums(k['main/null/claude-sonnet-5-5']).slice(0, 2), [4, 707]);
+});
+
+test('claude: a transcript untouched for an hour no longer keeps its message ids in usage.json; its totals go on', () => {
+  const { h, main } = setup();
+  const agents = [{ agent_id: A, kind: 'claude', session: SID, cwd: null, env: {} }];
+  const state = emptyState();
+  const written = new Date(NOW - 2 * 3600_000);
+  for (const n of fs.readdirSync(h, { recursive: true })) if (n.endsWith('.jsonl')) fs.utimesSync(path.join(h, n), written, written);
+  collectUsage(agents, state, { home: h, now: NOW });
+  assert.ok(JSON.stringify(state.files).includes('msg_011')); // just read: a later line may still belong to it
+  assert.deepEqual(collectUsage(agents, state, { home: h, now: NOW + 10_000 }), []);
+  assert.ok(!JSON.stringify(state.files).includes('msg_'));
+  fs.appendFileSync(main, jsonl(assistant('2026-10-06T23:55:00.000Z', 'msg_040', 'claude-sonnet-5-5', 1, 9, 0, 0)));
+  const k = byKey(collectUsage(agents, state, { home: h, now: NOW + 20_000 }));
+  assert.deepEqual(nums(k['main/null/claude-sonnet-5-5']).slice(0, 2), [5, 709]);
+});

@@ -6,14 +6,13 @@
 // (the pane bound to an agent, reports_to set, the agent gone) and then is no longer produced.
 
 const path = require('node:path');
+const { cleanCwd } = require('../shared/clean');
 
 const KEEP_REMOVED_MS = 7 * 24 * 3600_000;
 const CONFIRM_MS = 3_000; // a watched end (pane missing, program ended) lasting this long, herdr answering throughout
 
 const under = (cwd, root) => typeof cwd === 'string' && (cwd === root || cwd.startsWith(`${root}/`));
 const removedRoot = (cwd, removed) => Object.keys(removed).find((root) => under(cwd, root)) ?? null;
-// An absolute path without `.`, `..`, doubled or trailing slashes; anything else → null.
-const normal = (p) => (typeof p === 'string' && p.startsWith('/') ? path.posix.normalize(p).replace(/(.)\/+$/, '$1') : null);
 
 // removed = {checkout_path: seen_at ms}. Agents (desired rows) whose cwd is in a removed worktree: the server
 // retires them on the next report; until then they are never launched. Returns {agent_id: checkout_path}.
@@ -98,9 +97,9 @@ function managerFor(pane, register, agents) {
     const found = agents.filter((a) => a.name.toLowerCase() === want);
     if (found.length === 1) return found[0];
   }
-  const root = register.repo ? normal(pane.repo_root) : null;
+  const root = register.repo ? cleanCwd(pane.repo_root) : null;
   if (!root) return null;
-  const found = agents.filter((a) => normal(a.cwd) === root);
+  const found = agents.filter((a) => cleanCwd(a.cwd) === root);
   return found.length === 1 ? found[0] : null;
 }
 

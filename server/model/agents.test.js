@@ -75,9 +75,9 @@ test('list: only agents the caller may see, with filters', () => {
   assert.deepEqual(w.model.listAgents(w.alice(), { node: 'laptop' }).agents.map((a) => a.name), ['rover-nav']);
   assert.deepEqual(w.model.listAgents(w.alice(), { tag: 'marketing' }).agents.map((a) => a.id), [cio.id]);
   assert.deepEqual(w.model.listAgents(w.alice(), { name: 'off' }).agents.map((a) => a.enabled), [false]);
-  const laura = w.person('laura', [{ role: 'viewer', object_type: 'tag', object: { space: 'work', tag: 'marketing' } }]);
-  assert.deepEqual(w.model.listAgents(laura.caller()).agents.map((a) => a.name), ['CIO']);
-  assert.deepEqual(w.model.listSpaces(laura.caller()).spaces.map((s) => s.slug), ['work']);
+  const carol = w.person('carol', [{ role: 'viewer', object_type: 'tag', object: { space: 'work', tag: 'marketing' } }]);
+  assert.deepEqual(w.model.listAgents(carol.caller()).agents.map((a) => a.name), ['CIO']);
+  assert.deepEqual(w.model.listSpaces(carol.caller()).spaces.map((s) => s.slug), ['work']);
   assert.deepEqual(w.model.listAgents(w.person('nobody').caller()).agents, []);
 });
 
@@ -419,4 +419,97 @@ test('reports_to: an agent target the caller cannot see is { hidden: true }; a p
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.reports_to.name, 'boss');
   w.model.updateAgent(w.alice(), a.id, { reports_to: w.boot.principal_id });
   assert.equal(w.model.getAgent(v.caller(), a.id).agent.reports_to.name, 'alice');
+});
+
+test('list: retired agents are left out unless status=retired, which lists only them, with the other filters', () => {
+  const w = world();
+  const old = w.create({ name: 'old', tags: ['x'] });
+  w.create({ tags: ['x'] });
+  w.create({ name: 'elsewhere', space: 'personal', node: w.laptop });
+  w.model.retireAgent(w.alice(), old.id);
+  w.model.retireAgent(w.alice(), 'elsewhere');
+  const names = (q) => w.model.listAgents(w.alice(), q).agents.map((a) => a.name);
+  assert.deepEqual(names({}), ['CIO']);
+  assert.deepEqual(names({ tag: 'x' }), ['CIO']);
+  assert.deepEqual(names({ status: 'retired' }), ['elsewhere', 'old']);
+  assert.deepEqual(names({ status: 'retired', space: 'work' }), ['old']);
+  assert.deepEqual(names({ status: 'node_offline' }), ['CIO']);
+  assert.deepEqual(w.model.listAgents(w.person('nobody').caller(), { status: 'retired' }).agents, []);
+});
+
+test('adopt: placement is checked before the pane is looked at, so panes and their agents cannot be probed', () => {
+  const w = world();
+  const bound = w.create();
+  const insert = w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, cwd, kind, status, agent_id, observed_at) VALUES (?, ?, '{}', '/x', 'claude', 'idle', ?, ?)`);
+  insert.run(w.office, 'w1:p1', bound.id, iso(T0));
+  insert.run(w.office, 'w1:p2', null, iso(T0));
+  const probe = (caller, pane) => { try { w.model.adoptAgent(caller, { node: w.office, pane_id: pane, space: 'work', name: 'n', profile: 'cl' }); } catch (e) { return e; } return null; };
+  const stranger = w.person('stranger');
+  const spaceOp = w.person('op', [{ role: 'operator', object_type: 'space', object: { space: 'work' } }]);
+  for (const who of [stranger, spaceOp]) {
+    const answers = ['w1:p1', 'w1:p2', 'w9:p9'].map((pane) => probe(who.caller(), pane));
+    assert.deepEqual(answers.map((e) => e.code), ['forbidden', 'forbidden', 'forbidden']);
+    assert.ok(answers.every((e) => !e.detail.includes(bound.id)));
+  }
+  assert.equal(probe(w.alice(), 'w1:p1').code, 'conflict');                // someone who may place agents there still learns why
+  assert.equal(probe(w.alice(), 'w9:p9').code, 'not_found');
+  assert.equal(probe(w.alice(), 'w1:p2'), null);
+});
+
+test('wrong-typed fields are bad requests, never an internal error', () => {
+  const w = world();
+  const a = w.create();
+  const c = (o) => codeOf(() => w.model.createAgent(w.alice(), w.body({ name: 'n', ...o })));
+  for (const bad of [{}, true, 7, ['work']]) {
+    assert.equal(c({ space: bad }), 'bad_request');
+    assert.equal(c({ node: bad }), 'bad_request');
+    assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { space: bad })), 'bad_request');
+    assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { node_id: bad })), 'bad_request');
+    const adopt = { node: w.office, pane_id: 'w1:p1', space: 'work', name: 'n', profile: 'cl' };
+    for (const k of ['node', 'pane_id', 'space']) assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...adopt, [k]: bad })), 'bad_request');
+  }
+  assert.equal(codeOf(() => w.model.addChannel(w.alice(), a.id, { type: ['buzz'], config: {} })), 'bad_request');
+  const ch = w.model.addChannel(w.alice(), a.id, { type: 'buzz', config: {} }).channel;
+  assert.equal(codeOf(() => w.model.updateChannel(w.alice(), a.id, ch.id, { type: ['slack'] })), 'bad_request');
+});
+
+test('size limits: notes 16 KB, artifacts 64 KB as JSON, 64 tags, cwd 4096 characters', () => {
+  const w = world();
+  const a = w.create();
+  const patch = (body) => codeOf(() => w.model.updateAgent(w.alice(), a.id, body));
+  assert.equal(patch({ notes: 'n'.repeat(16384) }), 'no error');
+  assert.equal(patch({ notes: 'n'.repeat(16385) }), 'bad_request');
+  assert.equal(patch({ notes: 'é'.repeat(8193) }), 'bad_request');           // bytes, not characters
+  const tags = (n) => Array.from({ length: n }, (_, i) => `t${i}`);
+  assert.equal(patch({ tags: tags(64) }), 'no error');
+  assert.equal(patch({ tags: tags(65) }), 'bad_request');
+  const artifact = (size) => ({ url: 'https://example.net/a', metadata: { blob: 'x'.repeat(size) } });
+  assert.equal(patch({ artifacts: [artifact(30_000), artifact(30_000)] }), 'no error');
+  assert.equal(patch({ artifacts: [artifact(30_000), artifact(30_000), artifact(6_000)] }), 'bad_request');
+  assert.equal(patch({ cwd: `/${'d'.repeat(4095)}` }), 'no error');
+  assert.equal(patch({ cwd: `/${'d'.repeat(4096)}` }), 'bad_request');
+  assert.equal(codeOf(() => w.model.createAgent(w.alice(), w.body({ name: 'big', notes: 'n'.repeat(16385) }))), 'bad_request');
+  const stored = w.model.getAgent(w.alice(), a.id).agent;
+  assert.deepEqual([stored.notes.length, stored.tags.length, stored.artifacts.length], [16384, 64, 2]);
+});
+
+test('cwd is stored as one canonical absolute folder on create, update and adopt; anything else is refused', () => {
+  const w = world();
+  const a = w.create({ cwd: '/home/alice//agents/./CIO/' });
+  assert.equal(a.cwd, '/home/alice/agents/CIO');
+  assert.equal(w.model.updateAgent(w.alice(), a.id, { cwd: '/home/alice/agents/x/../CIO/' }).agent.cwd, '/home/alice/agents/CIO');
+  assert.equal(w.events('agent_changed').length, 0);                          // the same folder spelled another way is no change
+  assert.equal(w.model.updateAgent(w.alice(), a.id, w.body({ cwd: '/srv/' }), { replace: true }).agent.cwd, '/srv');
+  for (const cwd of ['~/agents/CIO', 'agents/CIO', '', './x', '/a\0b', 7]) {
+    assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { cwd })), 'bad_request');
+    assert.equal(codeOf(() => w.model.createAgent(w.alice(), w.body({ name: 'n', cwd }))), 'bad_request');
+  }
+  const pane = w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, workspace_label, cwd, kind, status, session_id, observed_at) VALUES (?, ?, '{}', ?, ?, 'claude', 'idle', ?, ?)`);
+  pane.run(w.office, 'w3:p1', 'L'.repeat(80), '/home/alice/ops/', '--resume-all', iso(T0));
+  pane.run(w.office, 'w3:p2', null, 'ops', null, iso(T0));
+  const adopted = w.model.adoptAgent(w.alice(), { node: w.office, pane_id: 'w3:p1', space: 'work', name: 'ops', profile: 'cl' }).agent;
+  assert.equal(adopted.cwd, '/home/alice/ops');
+  assert.equal(adopted.workspace_label, 'L'.repeat(64));                      // an observed label longer than a label may be is cut
+  assert.equal(adopted.session_id, null);                                     // a session that would read as an option is not recorded
+  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { node: w.office, pane_id: 'w3:p2', space: 'work', name: 'rel', profile: 'cl' })), 'invalid');
 });

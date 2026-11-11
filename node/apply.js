@@ -23,6 +23,8 @@ const isFreeShell = (info) => info?.shell_pid != null && info.foreground_process
 
 // Execute reconcile actions in order. ctx: { cli, observed, workspaces, desired, bindings, backoff,
 // clock, sleep, waitMs, pollMs, holdMs, log }. observed/workspaces are this pass's snapshot (raw, not exit-adjusted).
+// backoff: {[agentId]: {until, fails, held?, pane_id?}}; pane_id is where a launch herdr never detected left its
+// program running.
 // Returns { bindings, backoff, sessions: [{agent_id, session_id}], results: [{agent_id, type, detail}] }.
 async function applyActions(actions, ctx) {
   const {
@@ -41,7 +43,7 @@ async function applyActions(actions, ctx) {
       if (a.type === 'unbind') delete out.bindings[a.id];
       else if (a.type === 'hold') {
         const b = out.backoff[a.id];
-        out.backoff[a.id] = { until: Math.max(b?.until || 0, clock() + holdMs), fails: b?.fails || 0, held: true };
+        out.backoff[a.id] = { ...b, until: Math.max(b?.until || 0, clock() + holdMs), fails: b?.fails || 0, held: true };
       } else if (a.type === 'release') delete out.backoff[a.id];
       else if (a.type === 'bind') out.bindings[a.id] = { pane_id: a.pane_id };
       else if (a.type === 'record_session') out.sessions.push({ agent_id: a.id, session_id: a.session_id });
@@ -62,6 +64,10 @@ async function applyActions(actions, ctx) {
 
   // spec §6.5: workspace → free shell pane (or split) → pane run → wait for detection → rename → bind → session.
   async function launch(a) {
+    // A launch herdr never detected (a wrapper it does not know, a kind that is not the profile's program) left
+    // its program running: starting it again on every retry would pile up copies.
+    const left = out.backoff[a.id]?.pane_id;
+    if (left && stillBusy(a.id, left)) return fail(a, left, `the program started in ${left} is still running, undetected by herdr`, true);
     const { workspace_id, pane_id } = placeFor(a);
     used.add(pane_id);
     const known = sessionOf.get(a.id) ?? null;
@@ -82,7 +88,7 @@ async function applyActions(actions, ctx) {
       agent = await run(pane_id, a.argv.slice(0, -tail.length), a);
     }
     if (agent === EXITED) return fail(a, pane_id, `${a.kind} exited before herdr detected it`);
-    if (!agent) return fail(a, pane_id, `no ${a.kind} agent detected within ${Math.round(waitMs / 1000)} s`);
+    if (!agent) return fail(a, pane_id, `no ${a.kind} agent detected within ${Math.round(waitMs / 1000)} s`, true);
     let herdr_name = null; // a refused rename must not undo a running agent; the next pass renames again
     try { herdr_name = rename(pane_id, a.name, a.id); } catch (e) { log(`rename ${a.id} failed: ${e.message}`); }
     out.bindings[a.id] = { pane_id };
@@ -103,6 +109,15 @@ async function applyActions(actions, ctx) {
     return waitForAgent(paneId, KINDS[a.kind].herdrKind);
   }
 
+  // Closed since → not busy. A pane herdr cannot answer for is taken as busy: the next retry looks again.
+  function stillBusy(agentId, paneId) {
+    if (Object.entries(out.bindings).some(([id, b]) => id !== agentId && b.pane_id === paneId)) return false;
+    if (!panes.some((p) => p.pane_id === paneId)) return false;
+    try { return !isFreeShell(cli(['pane', 'process-info', '--pane', paneId]).process_info); } catch { return true; }
+  }
+
+  // A free shell pane of the workspace in the agent's folder, else a new pane. Never a pane bound to another
+  // agent (one that quit there and is held): that agent would claim the pane, and with it this agent's session.
   function placeFor(a) {
     const ws = workspaces.find((w) => w.label === a.workspace_label);
     if (!ws) {
@@ -112,9 +127,10 @@ async function applyActions(actions, ctx) {
       panes.push({ pane_id: created.pane_id, workspace_id: created.workspace_id, cwd: a.cwd, kind: null });
       return created; // a new workspace's root pane is a fresh shell in cwd
     }
+    const taken = new Set(Object.entries(out.bindings).filter(([id]) => id !== a.id).map(([, b]) => b.pane_id));
     const inWs = panes.filter((p) => p.workspace_id === ws.workspace_id);
     for (const p of inWs) {
-      if (p.kind || p.cwd !== a.cwd || used.has(p.pane_id)) continue;
+      if (p.kind || p.cwd !== a.cwd || used.has(p.pane_id) || taken.has(p.pane_id)) continue;
       if (isFreeShell(cli(['pane', 'process-info', '--pane', p.pane_id]).process_info)) return { workspace_id: ws.workspace_id, pane_id: p.pane_id };
     }
     if (!inWs.length) throw new Error(`workspace ${ws.workspace_id} has no panes`);
@@ -149,10 +165,11 @@ async function applyActions(actions, ctx) {
     }
   }
 
-  function fail(a, pane_id, error) {
+  // running: the program was started in pane_id and may still run there.
+  function fail(a, pane_id, error, running = false) {
     const fails = (out.backoff[a.id]?.fails || 0) + 1;
     const until = clock() + Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (fails - 1));
-    out.backoff[a.id] = { until, fails };
+    out.backoff[a.id] = { until, fails, ...(running && { pane_id }) };
     delete out.bindings[a.id];
     result(a.id, 'launch_failed', { pane_id, error, retry_at: new Date(until).toISOString() });
   }

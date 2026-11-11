@@ -246,13 +246,13 @@ test('launch timeout → launch_failed, binding cleared, backoff 30 s doubling t
   });
   const ctx = { ...base, cli, waitMs: 0, bindings: { [ID]: { pane_id: 'gone' } } };
   let r = await applyActions([launchCio], ctx);
-  assert.deepEqual(r.backoff[ID], { until: 30_000, fails: 1 });
+  assert.deepEqual(r.backoff[ID], { until: 30_000, fails: 1, pane_id: 'w7:p1' }); // the pane its program may still run in
   assert.equal(r.bindings[ID], undefined);
   assert.deepEqual(r.results, [{ agent_id: ID, type: 'launch_failed', detail: { pane_id: 'w7:p1', error: 'no claude agent detected within 0 s', retry_at: '1970-01-01T00:00:30.000Z' } }]);
   r = await applyActions([launchCio], { ...ctx, backoff: { [ID]: { until: 0, fails: 1 } } });
   assert.equal(r.backoff[ID].until, 60_000);
   r = await applyActions([launchCio], { ...ctx, backoff: { [ID]: { until: 0, fails: 6 } } });
-  assert.deepEqual(r.backoff[ID], { until: 600_000, fails: 7 });
+  assert.deepEqual(r.backoff[ID], { until: 600_000, fails: 7, pane_id: 'w7:p1' });
 });
 
 test('launch error from herdr → launch_failed with backoff; later actions still run', async () => {
@@ -264,4 +264,73 @@ test('launch error from herdr → launch_failed with backoff; later actions stil
   assert.equal(r.results[0].detail.pane_id, null);
   assert.equal(r.backoff[ID].fails, 1);
   assert.equal(calls.at(-1), 'workspace rename w2 y');
+});
+
+test('launch never takes a pane bound to another agent (one held there after it quit); its own pane it reuses', async () => {
+  const OTHER = '0192f1c4-5a6b-7c8d-9e0f-0000000bb001';
+  const script = (args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'pane process-info') return SHELL;
+    if (c === 'pane split') return { pane: { pane_id: 'w1:p2' } };
+    if (c === 'agent list') return { agents: [{ pane_id: 'w1:p1', agent: 'claude' }, { pane_id: 'w1:p2', agent: 'claude' }] };
+  };
+  const world = { ...base, workspaces: [{ workspace_id: 'w1', label: 'cio' }], observed: [{ pane_id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: null }] };
+  const other = fakeHerdr(script);
+  const r = await applyActions([launchCio], { ...world, cli: other.cli, bindings: { [OTHER]: { pane_id: 'w1:p1' } } });
+  assert.deepEqual(other.calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p2 'cl'"]);
+  assert.deepEqual(r.bindings, { [OTHER]: { pane_id: 'w1:p1' }, [ID]: { pane_id: 'w1:p2' } });
+  const own = fakeHerdr(script);
+  await applyActions([launchCio], { ...world, cli: own.cli, bindings: { [ID]: { pane_id: 'w1:p1' } } });
+  assert.deepEqual(own.calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p1 'cl'"]);
+});
+
+test('a launch herdr never detected leaves its program running: no second copy while that pane is busy', async () => {
+  let busy = true;
+  const { cli, calls } = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (c === 'pane split') return { pane: { pane_id: 'w7:p2' } };
+    if (c === 'pane process-info') return busy ? BUSY : SHELL;
+    if (c === 'agent list') return { agents: [] };
+  });
+  const started = () => calls.filter((c) => c.startsWith('pane run')).length;
+  let r = await applyActions([launchCio], { ...base, cli, waitMs: 0 });
+  assert.deepEqual(r.backoff[ID], { until: 30_000, fails: 1, pane_id: 'w7:p1' });
+  assert.equal(started(), 1);
+  // the retries: herdr still shows the pane, and something other than its shell runs in it
+  const world = { ...base, cli, waitMs: 0, workspaces: [{ workspace_id: 'w7', label: 'cio' }], observed: [{ pane_id: 'w7:p1', workspace_id: 'w7', cwd: '/a', kind: null }] };
+  // A stale server binding makes the next pass hold this pane again; keep the failed launch's identity through it.
+  r = await applyActions([{ type: 'hold', id: ID }], { ...world, backoff: r.backoff, bindings: { [ID]: { pane_id: 'w7:p1' } } });
+  for (const fails of [2, 3]) {
+    r = await applyActions([launchCio], { ...world, backoff: r.backoff });
+    assert.equal(started(), 1, 'no second copy');
+    assert.deepEqual(r.backoff[ID], { until: 30_000 * 2 ** (fails - 1), fails, pane_id: 'w7:p1' });
+    assert.deepEqual(r.results, [{ agent_id: ID, type: 'launch_failed', detail: { pane_id: 'w7:p1', error: 'the program started in w7:p1 is still running, undetected by herdr', retry_at: new Date(r.backoff[ID].until).toISOString() } }]);
+  }
+  assert.ok(!calls.some((c) => c.startsWith('pane split')));
+  // the program ended (the pane is a free shell again), or the pane was closed: the launch is tried again
+  busy = false;
+  await applyActions([launchCio], { ...world, backoff: r.backoff });
+  assert.equal(started(), 2);
+  busy = true;
+  await applyActions([launchCio], { ...base, cli, waitMs: 0, backoff: r.backoff });
+  assert.equal(started(), 3);
+});
+
+test('a failed launch does not block its agent after another agent has taken its old pane', async () => {
+  const other = 'other-agent';
+  const { cli, calls } = fakeHerdr((args) => {
+    const cmd = args.slice(0, 2).join(' ');
+    if (cmd === 'pane process-info') return args[3] === 'w1:p1' ? BUSY : SHELL;
+    if (cmd === 'pane split') return { pane: { pane_id: 'w1:p2' } };
+    if (cmd === 'agent list') return { agents: [{ pane_id: 'w1:p2', agent: 'claude' }] };
+  });
+  const out = await applyActions([launchCio], { ...base, cli,
+    workspaces: [{ workspace_id: 'w1', label: 'cio' }],
+    observed: [{ pane_id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: 'claude' }],
+    bindings: { [other]: { pane_id: 'w1:p1' } },
+    backoff: { [ID]: { until: 0, fails: 1, pane_id: 'w1:p1' } } });
+  assert.deepEqual(calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p2 'cl'"]);
+  assert.deepEqual(out.bindings, { [other]: { pane_id: 'w1:p1' }, [ID]: { pane_id: 'w1:p2' } });
+  assert.equal(out.results[0].type, 'launched');
 });

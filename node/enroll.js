@@ -35,9 +35,10 @@ function setTopLevel(text, key, value) {
   return lines.join('\n');
 }
 
-// `rostr-node enroll <server-url> <node-id> <token> [--session <name>]`: write server + node_id into the session's
+// `rostr-node enroll <server-url> <node-id> [<token>] [--session <name>]`: write server + node_id into the session's
 // config file (node.toml, or node.<session>.toml; from the template when missing; herdr_session set for a named
-// session) and the token to its token_file with mode 0600.
+// session) and the token to its token_file with mode 0600. A config it creates is private too (directory 0700,
+// file 0600): profile environment lives in it.
 function enroll({ server, nodeId, token, session = 'default', file = configPath(session) }) {
   const url = new URL(server); // throws on a bad URL
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('server must be an http:// or https:// URL');
@@ -48,9 +49,10 @@ function enroll({ server, nodeId, token, session = 'default', file = configPath(
   try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; text = template(session); }
   text = setTopLevel(setTopLevel(text, 'server', server.replace(/\/+$/, '')), 'node_id', nodeId);
   if (session !== 'default') text = setTopLevel(text, 'herdr_session', session);
-  const parsed = TOML.parse(text); // never write a config we cannot read back
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, text);
+  let parsed; // never write a config we cannot read back
+  try { parsed = TOML.parse(text); } catch (e) { throw new Error(`${file}: ${e.message}`); }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, text, { mode: 0o600 }); // the mode applies only when the file is created
 
   const tokenFile = expandHome(parsed.token_file || tokenFileFor(session));
   fs.mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });

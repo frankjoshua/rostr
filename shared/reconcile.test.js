@@ -100,6 +100,19 @@ test('matched, workspace label differs → relabel', () => {
   assert.deepEqual(r.actions, [{ type: 'relabel', id: 'id-cio', workspace_id: 'w1', label: 'cio' }]);
 });
 
+test('two agents in one workspace: a label they agree on is applied; labels that differ leave the workspace as it is', () => {
+  const a = agent({ session_id: 'S1', workspace_label: 'app' });
+  const b = agent({ id: 'id-b', name: 'b', cwd: '/a/b', session_id: 'S2', workspace_label: 'tools' });
+  const bound = { 'id-cio': { pane_id: 'w1:p1' }, 'id-b': { pane_id: 'w1:p2' } };
+  const panes = (label) => [pane({ workspace_label: label }), pane({ pane_id: 'w1:p2', cwd: '/a/b', agent_name: 'b', session_id: 'S2', workspace_label: label })];
+  // each would rename the workspace back on its turn, whichever label it has now
+  for (const label of ['app', 'tools', 'other']) assert.deepEqual(run([a, b], panes(label), bound).actions, [], label);
+  assert.deepEqual(types(run([a, { ...b, workspace_label: 'app' }], panes('other'), bound)), ['relabel', 'relabel']);
+  // an agent in another workspace has no say
+  const far = [pane({ workspace_label: 'old' }), pane({ pane_id: 'w2:p1', workspace_id: 'w2', cwd: '/a/b', agent_name: 'b', session_id: 'S2', workspace_label: 'tools' })];
+  assert.deepEqual(run([a, b], far, { ...bound, 'id-b': { pane_id: 'w2:p1' } }).actions, [{ type: 'relabel', id: 'id-cio', workspace_id: 'w1', label: 'app' }]);
+});
+
 test('matched, session_id differs → record_session', () => {
   const r = run([agent({ session_id: 'OLD' })], [pane({ session_id: 'NEW' })], { 'id-cio': { pane_id: 'w1:p1' } });
   assert.deepEqual(r.actions, [{ type: 'record_session', id: 'id-cio', session_id: 'NEW' }]);

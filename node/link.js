@@ -12,12 +12,12 @@ function retryDelay(attempt, { minMs, maxMs } = RETRY, rand = Math.random) {
 }
 
 // The node's one connection to the server (spec §8.2), reconnecting until close() or a fatal answer.
-// hello() builds the first frame on every (re)connect. send(frame, onSent) writes now, or keeps the latest
-// frame of that type and writes it after the next hello; onSent fires once the frame is handed to the socket.
+// hello() builds the first frame on every (re)connect. send(frame, onSent) queues the latest frame of each type.
+// For reports, onSent fires only after the server confirms its commit; an unconfirmed report is resent on reconnect.
 // Fatal (no reconnect, onFatal(err)): HTTP 401/403 at upgrade, an `error` frame `revoked`, close 4000.
 function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () => {}, retry = RETRY, silenceMs = SILENCE_MS }) {
   const pending = new Map(); // type → { frame, onSent }
-  let ws = null, attempt = 0, retryTimer = null, silenceTimer = null, stopped = false;
+  let ws = null, attempt = 0, retryTimer = null, silenceTimer = null, stopped = false, reportId = 0, unconfirmed = null;
 
   function open() {
     ws = new WebSocket(url, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 10_000 });
@@ -38,6 +38,8 @@ function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () =>
     });
     sock.on('close', (code, reason) => {
       clearTimeout(silenceTimer);
+      if (unconfirmed && !pending.has('report')) pending.set('report', unconfirmed);
+      unconfirmed = null;
       if (stopped) return;
       if (code === REPLACED) return stop(new Error('replaced by a newer connection for this node'));
       const delay = retryDelay(attempt++, retry);
@@ -50,6 +52,11 @@ function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () =>
     let frame;
     try { frame = JSON.parse(data); } catch { return log('ignored a non-JSON frame'); }
     if (frame.type === 'desired') onDesired(frame);
+    else if (frame.type === 'report_ack' && unconfirmed?.frame.report_id === frame.report_id) {
+      const done = unconfirmed;
+      unconfirmed = null;
+      done.onSent?.();
+    }
     else if (frame.type === 'error') {
       log(`server error: ${frame.error}${frame.detail ? ` (${JSON.stringify(frame.detail)})` : ''}`);
       if (frame.error === 'revoked') stop(new Error('node token revoked'));
@@ -62,9 +69,13 @@ function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () =>
   }
 
   function write(sock, frame, onSent) {
+    if (frame.type === 'report' && onSent) {
+      frame = { ...frame, report_id: ++reportId };
+      unconfirmed = { frame, onSent };
+    }
     sock.send(JSON.stringify(frame), (err) => {
-      if (!err) onSent?.();
-      else if (!pending.has(frame.type) && frame.type !== 'hello') pending.set(frame.type, { frame, onSent });
+      if (!err && frame.report_id === undefined) onSent?.();
+      else if (err && !pending.has(frame.type) && frame.type !== 'hello') pending.set(frame.type, { frame, onSent });
     });
   }
 

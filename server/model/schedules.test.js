@@ -182,6 +182,27 @@ test('ambiguous target names reveal only visible candidates; repeated names and 
   w.model.retireAgent(w.alice(), b.id);
   assert.deepEqual(w.edit(s.id, { execution: { agent_ids: [a.id, b.id] } }).execution.agent_ids, [a.id, b.id]);
 });
+test('remove: operators on the space delete a record and its agent associations; safe event; the identity is free again', () => {
+  const w = world(), a = w.agent('reviewer'), s = w.create({ execution: { agent_ids: [a.id] } });
+  const viewer = w.person('viewer', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  const outsider = w.person('outsider', [{ role: 'operator', object_type: 'space', object: { space: 'personal' } }]);
+  const op = w.person('op', [{ role: 'operator', object_type: 'space', object: { space: 'work' } }]);
+  code(() => w.model.removeSchedule(viewer.caller(), s.id), 'forbidden');
+  code(() => w.model.removeSchedule(outsider.caller(), s.id), 'not_found');
+  code(() => w.model.removeSchedule(w.alice(), 'missing'), 'not_found');
+  assert.equal(w.get(s.id).id, s.id);
+  assert.equal(w.model.removeSchedule(op.caller(), s.id), undefined);
+  code(() => w.get(s.id), 'not_found');
+  code(() => w.model.removeSchedule(op.caller(), s.id), 'not_found');
+  assert.deepEqual(w.model.listSchedules(w.alice()).schedules, []);
+  assert.equal(w.db.prepare('SELECT COUNT(*) n FROM schedule_agents').get().n, 0);
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.name, 'reviewer');   // the agent itself is untouched
+  const event = w.events().at(-1);
+  assert.deepEqual([event.type, event.space_id, event.agent_id, event.node_id, event.actor_id, event.data],
+    ['schedule_removed', s.space_id, null, null, op.id, { schedule_id: s.id, name: s.name }]);
+  assert.deepEqual(w.model.visibleEvents(viewer.caller(), { limit: 1000 }).events.filter((e) => e.type === 'schedule_removed').map((e) => e.data.schedule_id), [s.id]);
+  assert.notEqual(w.create().id, s.id);                                      // the same native job can be registered again
+});
 test('new tables migrate an existing database and preserve records, associations and identity across reopen', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-schedules-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

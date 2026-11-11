@@ -3,11 +3,14 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { resolvePrincipal } = require('./auth');
+const { subjectFor } = require('./model/access');
 const { STATUS, RostrError, fail } = require('./model/errors');
 const { TOKENS } = require('./model/usage');
 
 const MAX_BODY = 1_000_000;
 const SSE_KEEPALIVE_MS = 25_000; // below the proxy read timeout (spec §11: ≥ 120 s)
+const SSE_REPLAY_PAGE = 500;     // events replayed per turn of the event loop
+const SSE_BUFFER_MAX = 4 << 20;  // bytes queued for a reader that is not reading, before it is cut off
 
 // [method, path, handler, success status]. Handlers get {caller, params, query, body} and return the JSON body.
 function routes(model) {
@@ -19,6 +22,7 @@ function routes(model) {
     ['POST', '/v1/schedules', ({ caller, body }) => model.createSchedule(caller, body), 201],
     ['GET', '/v1/schedules/:id', ({ caller, params }) => model.getSchedule(caller, params.id)],
     ['PATCH', '/v1/schedules/:id', ({ caller, params, body }) => model.updateSchedule(caller, params.id, body)],
+    ['DELETE', '/v1/schedules/:id', ({ caller, params }) => model.removeSchedule(caller, params.id), 204],
     ['GET', '/v1/agents', ({ caller, query }) => model.listAgents(caller, query)],
     ['POST', '/v1/agents', ({ caller, body }) => model.createAgent(caller, body), 201],
     ['POST', '/v1/agents/adopt', ({ caller, body }) => model.adoptAgent(caller, body), 201],
@@ -50,15 +54,20 @@ function routes(model) {
   });
 }
 
+// Past MAX_BODY the rest is read and dropped, so the 400 reaches the client; `closeAfter` then ends the connection.
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
-    const chunks = [];
+    let chunks = [];
     req.on('data', (c) => {
+      if (!chunks) return;
       size += c.length;
-      if (size > MAX_BODY) { reject(new RostrError('bad_request', 'body too large')); req.destroy(); } else chunks.push(c);
+      if (size <= MAX_BODY) return chunks.push(c);
+      chunks = null;
+      return reject(Object.assign(new RostrError('bad_request', 'body too large'), { closeAfter: true }));
     });
     req.on('end', () => {
+      if (!chunks) return;
       const text = Buffer.concat(chunks).toString('utf8');
       try { resolve(text ? JSON.parse(text) : {}); } catch { reject(new RostrError('bad_request', 'body is not JSON')); }
     });
@@ -97,34 +106,60 @@ function createApp({ db, model, opts = {} }) {
   function send(req, res, status, body) {
     const headers = corsHeaders(req);
     if (status === 204 || body === undefined) { res.writeHead(status, headers); return res.end(); }
-    res.writeHead(status, { ...headers, 'content-type': 'application/json' });
+    // no-store: answers carry tokens (once) and per-caller views.
+    res.writeHead(status, { ...headers, 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
     return res.end(JSON.stringify(body));
   }
 
-  // SSE of the event log, filtered per caller. ?since= (or Last-Event-ID) replays from that seq first.
+  // SSE of the event log as this caller may see it. ?since= (or Last-Event-ID) replays from that seq first.
   // Usage frames are live only: no id, never stored or replayed.
   function stream(req, res, caller, query) {
+    const from = query.since ?? req.headers['last-event-id'];
+    if (from != null && (!/^\d+$/.test(from) || !Number.isSafeInteger(Number(from)))) fail('bad_request', 'since must be an event seq');
     res.writeHead(200, { ...corsHeaders(req), 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     res.write(': rostr\n\n');
-    const write = (e) => res.write(`id: ${e.seq}\nevent: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
-    const from = query.since ?? req.headers['last-event-id'];
-    let since = Number(from) || 0;
-    if (from != null) {
-      for (;;) {
-        const page = model.visibleEvents(caller, { since, limit: 1000 });
-        page.events.forEach(write);
-        if (page.next === since) break;
-        since = page.next;
-      }
+    let who = caller;
+    let since = Number(from ?? 0);
+    let replaying = from != null;
+    let open = true;
+    const close = () => {
+      if (!open) return;
+      open = false;
+      unsubscribe(); unsubscribeUsage(); clearInterval(keepalive);
+      res.end();
+    };
+    // A reader that stopped reading is cut off, not buffered for: it reconnects with Last-Event-ID.
+    const write = (text) => {
+      if (!open) return;
+      if (res.writableLength > SSE_BUFFER_MAX) { close(); res.destroy(); } else res.write(text);
+    };
+    const event = (e) => write(`id: ${e.seq}\nevent: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+    // One page per turn of the event loop, waiting for the socket to drain: a long replay never stalls the server.
+    // Live events wait meanwhile; the replay reaches them, and ends at the first page that finds nothing new.
+    function replay() {
+      if (!open) return;
+      const page = model.visibleEvents(who, { since, limit: SSE_REPLAY_PAGE });
+      page.events.forEach(event);
+      if (page.next === since) { replaying = false; return; }
+      since = page.next;
+      if (res.writableNeedDrain) res.once('drain', replay); else setImmediate(replay);
     }
-    // ponytail: visibility uses the caller's grants as of connecting; reconnect to pick up new grants.
-    const unsubscribe = model.subscribe((e) => { if (e.seq > since && model.eventVisible(caller, e)) write(e); });
-    const unsubscribeUsage = model.subscribeUsage((frame) => {
-      const visible = model.usageFrameFor(caller, frame);
-      if (visible) res.write(`event: usage\ndata: ${JSON.stringify(visible)}\n\n`);
+    // Access follows grants and revocations as they happen, not as they were when the stream opened.
+    const unsubscribe = model.subscribe((e) => {
+      if (e.type === 'credential_revoked' && e.data?.credential_id === who.credential.id) return close();
+      if (e.type === 'grant_issued' || e.type === 'grant_revoked') who = { ...who, subject: subjectFor(db, who.principal.id, who.credential.scope) };
+      if (replaying || e.seq <= since) return undefined;
+      since = e.seq;
+      const seen = model.eventFor(who, e);
+      return seen && event(seen);
     });
-    const keepalive = setInterval(() => res.write(': ping\n\n'), SSE_KEEPALIVE_MS);
-    req.on('close', () => { unsubscribe(); unsubscribeUsage(); clearInterval(keepalive); });
+    const unsubscribeUsage = model.subscribeUsage((frame) => {
+      const visible = model.usageFrameFor(who, frame);
+      if (visible) write(`event: usage\ndata: ${JSON.stringify(visible)}\n\n`);
+    });
+    const keepalive = setInterval(() => (model.credentialValid(who.credential.id) ? write(': ping\n\n') : close()), SSE_KEEPALIVE_MS);
+    req.on('close', close);
+    if (replaying) replay();
   }
 
   // Static files read per request, so an edit shows without a restart; not_found when the image ships without them.
@@ -148,13 +183,15 @@ function createApp({ db, model, opts = {} }) {
   }
 
   async function handle(req, res) {
+    if (!URL.canParse(req.url, 'http://rostr')) fail('bad_request', 'malformed URL');
     const url = new URL(req.url, 'http://rostr');
     const query = Object.fromEntries(url.searchParams);
     if (req.method === 'OPTIONS') return send(req, res, 204);
     if (req.method === 'GET' && url.pathname === '/health') return send(req, res, 200, model.health({ detail: healthDetail }));
     if (req.method === 'GET' && url.pathname === '/metrics') {
+      const text = prometheus(model.metrics());   // before the header: a failure here must still answer 500
       res.writeHead(200, { ...corsHeaders(req), 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
-      return res.end(prometheus(model.metrics()));
+      return res.end(text);
     }
     if (req.method === 'GET' && url.pathname === '/') return statusPage(res);
     if (req.method === 'GET' && url.pathname === '/openapi.yaml') return openApi(req, res);
@@ -182,8 +219,10 @@ function createApp({ db, model, opts = {} }) {
 
   return http.createServer((req, res) => {
     handle(req, res).catch((e) => {
+      if (!(e instanceof RostrError)) console.error(e);
+      if (res.headersSent) return res.destroy();
+      if (e.closeAfter) { res.setHeader('connection', 'close'); res.once('finish', () => req.destroy()); }
       if (e instanceof RostrError) return send(req, res, STATUS[e.code] || 400, { error: e.code, detail: e.detail, ...e.extra });
-      console.error(e);
       return send(req, res, 500, { error: 'internal', detail: 'internal error' });
     });
   });

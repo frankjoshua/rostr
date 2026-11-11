@@ -1,11 +1,17 @@
 'use strict';
+// "Reconcile now" is SIGUSR1, and Node opens its debugger (a local port anyone on the computer can run code
+// through) on a SIGUSR1 nobody handles. So it is handled before anything else loads. One that arrives before the
+// loop is ready needs nothing more: the first pass is about to run.
+let onSignal = null;
+process.on('SIGUSR1', () => onSignal?.());
+
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
 const { reconcile } = require('../shared/reconcile');
 const { loadConfig, readToken, timings } = require('./config');
-const { readJson, writeJson, statePath, stateDir } = require('./state');
+const { readJson, writeJson, statePath, stateDir, lockLoop } = require('./state');
 const { makeHerdr, socketPathFor } = require('./herdr');
 const { observe } = require('./observe');
 const { applyActions } = require('./apply');
@@ -25,6 +31,7 @@ const sys = require('./sys');
 // `pane.exited` as {event: "pane_exited", data: {pane_id, workspace_id}} (the pane's process died; herdr removes the pane next).
 const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.closed', 'workspace.renamed', 'workspace.metadata_updated', 'worktree.removed'];
 const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 10_000;  // spec §6.3; herdr announces no session-wide status change, so this bounds status lag
+const DESIRED_WAIT_MS = 15_000; // how long the first pass waits for the server's desired state before using the cached one
 const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel']);
 
 const describe = (a) => `${a.type}:${a.name || a.label || a.pane_id || a.id}`;
@@ -33,9 +40,16 @@ function main() {
   const log = (...a) => console.log(new Date().toISOString(), ...a);
   const cfg = loadConfig();
   const knobs = timings(); // harness knobs; production sets none
-  const idlePassMs = knobs.idlePassMs ?? IDLE_PASS_MS;
+  const idlePassMs = knobs.idlePassMs ?? IDLE_PASS_MS, desiredWaitMs = knobs.desiredWaitMs ?? DESIRED_WAIT_MS;
+  const socketPath = path.resolve(socketPathFor(cfg.herdr_session));
+  lockLoop(socketPath); // one loop per session; loop.pid identifies its holder
+  process.on('exit', () => {
+    try { if (readJson('loop.pid', null)?.pid === process.pid) fs.unlinkSync(statePath('loop.pid')); } catch { /* best effort */ }
+  });
+  // What this loop starts (a channel's bridge) finds herdr through the environment: this node's herdr, also when
+  // `rostr-node run --session` was started from a terminal or from a pane of another session.
+  process.env.HERDR_SOCKET_PATH = socketPath;
   const token = readToken(cfg);
-  const socketPath = socketPathFor(cfg.herdr_session);
   const herdr = makeHerdr({ socketPath });
   const versions = {
     node: require('../package.json').version,
@@ -43,16 +57,12 @@ function main() {
     plugin: TOML.parse(fs.readFileSync(path.join(__dirname, '../herdr-plugin/herdr-plugin.toml'), 'utf8')).version,
   };
 
-  writeJson('loop.pid', { pid: process.pid, socket: socketPath, since: new Date().toISOString() });
-  process.on('exit', () => {
-    try { if (readJson('loop.pid', null)?.pid === process.pid) fs.unlinkSync(statePath('loop.pid')); } catch { /* best effort */ }
-  });
-
   let desired = readJson('desired.json', { revision: 0, agents: [], bindings: {} });
   let bindings = readJson('bindings.json', {});
   let backoff = readJson('backoff.json', {});
   const pending = readJson('report.json', { sessions: {}, results: [], usage: {} });
   const usage = readJson('usage.json', emptyState());
+  let savedUsage = null; // usage.json as last written by this run
   let attachments = readJson('attachments.json', {});
   let turnedOff = readJson('turned-off.json', {});
   // Worktrees seen removed in herdr ({checkout_path: seen_at ms}): their agents are retired, never relaunched
@@ -83,6 +93,20 @@ function main() {
   let running = false, again = null, debounceTimer = null, idleTimer = null, confirmTimer = null;
 
   function stop(code, why) { log(`${why}; exiting`); link.close(); process.exit(code); }
+  // A state file written from a socket or WebSocket handler, outside a pass: a full disk there must not end the
+  // loop (nothing would start it again). The value stays in memory and the next write tries again.
+  function save(name, value) {
+    try { writeJson(name, value); } catch (e) { log(`could not write ${name}: ${e.message}`); }
+  }
+
+  // Nothing is decided from the cached desired state until the server has sent the current one: an agent retired
+  // or moved to another computer while this one was off would be launched from the cache and left running. When
+  // the server does not answer in time (it is down, or unreachable) the cache is all there is, and it is used.
+  let awaitingDesired = setTimeout(() => {
+    log(`no desired state from the server after ${Math.round(desiredWaitMs / 1000)} s: using the cached one (revision ${desired.revision})`);
+    begin('startup');
+  }, desiredWaitMs);
+  function begin(why) { clearTimeout(awaitingDesired); awaitingDesired = null; request(why); }
 
   const link = connect({
     url: cfg.ws_url, token, log,
@@ -90,9 +114,9 @@ function main() {
     onDesired: (frame) => {
       // always the full set; revision may go down (an agent moved away), so never compare
       desired = { revision: frame.revision, agents: frame.agents, bindings: frame.bindings || {} };
-      writeJson('desired.json', desired);
+      save('desired.json', desired);
       toAck = frame.revision;
-      request('desired');
+      begin('desired');
     },
     onFatal: (e) => stop(1, `server link stopped: ${e.message}`),
   });
@@ -101,23 +125,23 @@ function main() {
     const gonePath = ev.event === 'worktree_removed' ? ev.data?.worktree?.path ?? ev.data?.workspace?.worktree?.checkout_path : null;
     if (typeof gonePath === 'string' && gonePath.startsWith('/')) {
       removed = { ...removed, [gonePath]: Date.now() };
-      writeJson('removed-worktrees.json', removed);
+      save('removed-worktrees.json', removed);
       log(`worktree removed in herdr: ${gonePath}`);
     }
     if (ev.event === 'pane_exited' && typeof ev.data?.pane_id === 'string') exitedPanes.add(ev.data.pane_id);
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => request(ev.event), DEBOUNCE_MS);
   }, (err) => stop(err ? 1 : 0, err ? `herdr subscription failed: ${err.message}` : 'herdr socket closed'));
-  process.on('SIGUSR1', () => request('signal'));
+  onSignal = () => request('signal');
   process.on('SIGTERM', () => stop(0, 'SIGTERM'));
   process.on('SIGINT', () => stop(0, 'SIGINT'));
 
   log(`rostr-node up: node=${cfg.node_id} server=${cfg.server} herdr=${socketPath} session=${cfg.herdr_session} state=${stateDir()}`);
   if (Object.values(knobs).some((v) => v !== undefined)) log(`timings from the environment: ${JSON.stringify(knobs)}`);
-  request('startup');
 
-  // One pass at a time; requests during a pass coalesce into one more pass.
+  // One pass at a time; requests during a pass coalesce into one more pass. None before the first one (begin).
   async function request(why) {
+    if (awaitingDesired) return;
     if (running) { again = why; return; }
     running = true;
     clearTimeout(idleTimer);
@@ -236,7 +260,10 @@ function main() {
       queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log, meter }));
       const inference = collectInference(inferenceAgents(input.desired, bindings, after), usage, { log, meter });
       writeJson('report.json', pending);
-      writeJson('usage.json', usage);
+      // usage.json is the one large state file and most passes change nothing in it: written without indentation,
+      // and only when it differs from what is on disk.
+      const usageText = JSON.stringify(usage);
+      if (usageText !== savedUsage) { writeJson('usage.json', usage, { compact: true }); savedUsage = usageText; }
       // watch the bound panes for hand closes and ends; one bound at the start of the pass and gone since stays watched
       const afterById = new Map(after.map((p) => [p.pane_id, p]));
       const watching = new Map([...seen].filter(([id]) => gone.has(id)));
@@ -248,7 +275,7 @@ function main() {
       seen = watching;
       const step = attachStep(after, bindings, refused);
       const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, links: cfg.links, inference, ...step, agentChanges: work.changes });
-      link.send(frame, () => { markSent(pending, frame); writeJson('report.json', pending); });
+      link.send(frame, () => { markSent(pending, frame); save('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
     } catch (e) {
       log(`pass (${why}) failed: ${e.message}`);

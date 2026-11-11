@@ -53,6 +53,7 @@ test('bearer token, hello first, desired delivered to onDesired', async () => {
 test('frames sent while disconnected are queued (latest per type) and flushed after hello', async () => {
   const s = await server((req, n) => (n === 1 ? 503 : true)); // first attempt refused, second accepted
   const sent = [];
+  s.onFrame = (f, ws) => { if (f.type === 'report') ws.send(JSON.stringify({ type: 'report_ack', report_id: f.report_id })); };
   const link = connect({ url: s.url, token: 't', hello, onDesired: () => {}, retry: FAST });
   link.send({ type: 'report', n: 1 }, () => sent.push(1));
   link.send({ type: 'report', n: 2 }, () => sent.push(2));
@@ -103,4 +104,29 @@ test('a silent server (no frames, no pings) is dropped and redialled', async () 
   const link = connect({ url: s.url, token: 't', hello, onDesired: () => {}, retry: FAST, silenceMs: 50 });
   await until(() => s.attempts >= 2);
   link.close(); await s.close();
+});
+
+test('a report lost before the server commits is resent after reconnect, and cleared only by its matching acknowledgement', async (t) => {
+  const s = await server();
+  t.after(() => s.close());
+  const delivered = [];
+  let desired = 0;
+  const link = connect({ url: s.url, token: 't', hello, onDesired: () => desired++, retry: FAST });
+  t.after(() => link.close());
+  s.onFrame = (f, ws) => {
+    if (f.type === 'report' && s.attempts === 1) ws.terminate(); // bytes reached the socket, but no commit
+  };
+  link.send({ type: 'report', usage: [{ input: 42 }] }, () => delivered.push(42));
+  await until(() => s.frames.filter((f) => f.type === 'report').length === 2);
+  assert.deepEqual(delivered, []);
+  const last = s.frames.filter((f) => f.type === 'report').at(-1);
+  assert.deepEqual(last.usage, [{ input: 42 }]);
+  const ws = s.sockets.at(-1);
+  ws.send(JSON.stringify({ type: 'report_ack', report_id: last.report_id - 1 }));
+  ws.send(JSON.stringify({ type: 'desired', revision: 2, agents: [], bindings: {} }));
+  await until(() => desired === 1);
+  assert.deepEqual(delivered, []);
+  ws.send(JSON.stringify({ type: 'report_ack', report_id: last.report_id }));
+  await until(() => delivered.length === 1);
+  assert.deepEqual(delivered, [42]);
 });

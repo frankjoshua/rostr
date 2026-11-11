@@ -13,9 +13,17 @@ function reconcile(desired, observed, bindings, { now, backoff = {} }) {
   m.actions.push(...m.bindActions);
 
   const conflicted = new Set(m.conflicts.map((c) => c.id));
+  // A workspace shared by agents that want different labels keeps the label it has: each would rename it back on
+  // its turn, pass after pass.
+  const labels = new Map();
+  for (const agent of desired) {
+    const ws = m.byPane.get(m.matches[agent.id])?.workspace_id;
+    if (ws !== undefined) labels.set(ws, (labels.get(ws) || new Set()).add(agent.workspace_label));
+  }
   for (const agent of desired) {
     if (conflicted.has(agent.id)) continue;
-    m.actions.push(...actionsFor(agent, m.byPane.get(m.matches[agent.id]), backoff[agent.id], now));
+    const pane = m.byPane.get(m.matches[agent.id]);
+    m.actions.push(...actionsFor(agent, pane, backoff[agent.id], now, labels.get(pane?.workspace_id)?.size === 1));
   }
   const untracked = observed.filter((p) => p.kind && !m.claimed.has(p.pane_id))
     .map((p) => ({ pane_id: p.pane_id, kind: p.kind, agent_name: p.agent_name, cwd: p.cwd }));
@@ -52,12 +60,13 @@ function matchByCwd(m, agent, observed, desired) {
   else if (panes.length > 1 || (panes.length === 1 && rivals.length > 0)) conflict(m, agent, panes);
 }
 
-// The spec's action table for one desired agent and its matched pane (or none).
-function actionsFor(agent, pane, backoff, now) {
+// The spec's action table for one desired agent and its matched pane (or none). relabel: the agents matched in
+// the pane's workspace agree on its label.
+function actionsFor(agent, pane, backoff, now, relabel) {
   const actions = [];
   if (pane) {
     if (pane.agent_name !== agent.name) actions.push({ type: 'rename', id: agent.id, pane_id: pane.pane_id, name: agent.name });
-    if (pane.workspace_label !== agent.workspace_label) actions.push({ type: 'relabel', id: agent.id, workspace_id: pane.workspace_id, label: agent.workspace_label });
+    if (relabel && pane.workspace_label !== agent.workspace_label) actions.push({ type: 'relabel', id: agent.id, workspace_id: pane.workspace_id, label: agent.workspace_label });
     if (pane.session_id && pane.session_id !== agent.session_id) actions.push({ type: 'record_session', id: agent.id, session_id: pane.session_id });
     if (pane.agent_status === 'exited') {
       if (agent.enabled) actions.push(...afterHold(agent, backoff, now));

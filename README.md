@@ -33,14 +33,19 @@ flowchart LR
   relabels or relaunches. It resumes the recorded session, or continues the newest session in the
   folder when none was recorded. An agent that quits in a pane left open is relaunched there after
   20 s, so you can restart it by hand first; an agent with `relaunch_on_exit` false is retired instead.
-  Conflicts (one agent in two panes) are reported, never resolved for you.
+  Conflicts (one agent in two panes) are reported, never resolved for you. A starting client waits for the
+  server's current state (up to 15 s, then uses its cached copy), so an agent retired or moved while the computer
+  was off is not launched. A launch herdr never detects (a wrapper it does not know, a `kind` that is not the
+  profile's program) is reported `launch_failed` and not started again while its pane is still busy. A workspace
+  shared by agents whose labels differ keeps its label. One client runs per herdr session (`loop.lock` holds a
+  process lock, `loop.pid` names it); `loop.log` is set aside as `loop.log.1` when a client starts and the log is over 5 MiB.
 - **Registers what you start.** With `[register]` in the client's config, every coding agent it sees running
   in herdr that rostr does not know yet is registered as an agent on that computer (a worktree's agent
   reporting to the agent the worktree belongs to). It comes back after herdr restarts like any other, but
   quitting it (or its pane dying) retires it: it was yours to start, so it is yours to end.
 - **Address book.** `GET /v1/agents/:ref/contact` returns every channel of an agent with its state
-  and, for herdr panes, runnable commands (`herdr agent prompt …`, prefixed with `ssh` for other
-  computers).
+  and, for herdr panes, runnable commands (`herdr agent prompt …`; for another computer the whole command
+  is one quoted argument of `ssh <target>`).
 - **Channels.** A channel type is a plug-in on the client. `herdr-pane` is observed (the agent's
   current pane). `buzz` is configured: the node runs a [herdr-buzz](https://github.com/frankjoshua/herdr-buzz)
   bridge on the agent's pane, keeps it attached across restarts and relaunches, and reports its state. It
@@ -65,6 +70,10 @@ flowchart LR
   computers, copyable herdr commands, each agent's full `GET /v1/agents/:id` record as copyable JSON and the live event stream.
   The **Schedules** view groups records by definition location, with scheduler/location/search/attention filters,
   evidence-aware state labels and copyable details. Paste a token, or open through `tailscale serve` to sign in.
+  A link ending in `#token=<token>` signs in with that token: the fragment is never sent to the server, the page
+  removes it from the address bar at once and asks before replacing a different token stored in the browser.
+  The page calls the API relative to its own address, so it also works under a path prefix behind a proxy (open
+  it with the trailing slash, e.g. `https://example.net/rostr/`).
 
 ## Set up
 
@@ -74,14 +83,17 @@ runs agents. The server can run anywhere the computers can reach; one computer c
 ### 1. Run the server (once)
 
 ```bash
-git clone <this repo> rostr && cd rostr
+git clone https://github.com/frankjoshua/rostr.git rostr && cd rostr
 ROSTR_SPACES="personal:Personal,work:Work" docker compose -f deploy/docker-compose.yml up -d --build
 docker exec rostr node server/index.js init --owner alice     # prints the owner token once: keep it
 ```
 
-Without Docker: `npm ci`, then `ROSTR_DB=rostr.db node server/index.js init --owner alice` and
-`ROSTR_DB=rostr.db node server/index.js`. If computers connect from elsewhere, put it behind a TLS proxy
-with WebSocket support and a read timeout above 20 s. Check: `curl -s https://rostr.example.net/health`.
+Without Docker: `npm ci`, then `ROSTR_DB=rostr.db ROSTR_SPACES="personal:Personal,work:Work" node server/index.js init --owner alice`
+(`init` refuses to run without at least one space) and `ROSTR_DB=rostr.db node server/index.js`. If computers
+connect from elsewhere, put it behind a TLS proxy with WebSocket support and a read timeout above 25 s, the
+interval of the event stream's keepalive; 120 s is a good value. The compose file publishes the main port on
+every address of the host: set `ROSTR_BIND=127.0.0.1` when a proxy on the same host fronts it. Check:
+`curl -s https://rostr.example.net/health`.
 
 #### Sign in with Tailscale (optional)
 
@@ -90,10 +102,11 @@ People can use the status page and the API with their Tailscale identity instead
 needs it; tokens keep working everywhere.
 
 1. Set `ROSTR_TAILSCALE_PORT` (e.g. `8788`) for the server. It then opens a second listener on that port,
-   where the `Tailscale-User-Login` header identifies the caller; the main port ignores the header. The compose
-   file publishes this port on the host's `127.0.0.1` only:
-   `ROSTR_TAILSCALE_PORT=8788 docker compose -f deploy/docker-compose.yml up -d`. Without Docker, run the
-   server with `HOST=127.0.0.1` or firewall the port: nothing but `tailscale serve` may reach it.
+   where the `Tailscale-User-Login` header identifies the caller; the main port ignores the header. Nothing
+   but `tailscale serve` on the same host may reach that listener, so it binds `ROSTR_TAILSCALE_HOST`, by
+   default `127.0.0.1`: without Docker there is nothing more to set. With Docker the image sets
+   `ROSTR_TAILSCALE_HOST=0.0.0.0` inside the container and the compose file publishes the port on the host's
+   `127.0.0.1` only: `ROSTR_TAILSCALE_PORT=8788 docker compose -f deploy/docker-compose.yml up -d`.
 2. On the same host (on the tailnet): `tailscale serve --bg 8788`, which serves
    `https://<host>.<tailnet>.ts.net/` from `http://127.0.0.1:8788` (`--https=8443` puts it on another port if
    443 is taken; `tailscale serve status` shows it). Never use `tailscale funnel` for it.
@@ -104,19 +117,21 @@ Check: `curl -s https://<host>.<tailnet>.ts.net/v1/me` from a tailnet device sho
 
 ### 2. Add rostr to each computer's herdr
 
-Run these on the computer, with `ROSTR_URL` and an owner token in `ROSTR_TOKEN`. Nothing here restarts
-herdr or touches the agents already running in it.
+Run these on the computer, with `ROSTR_URL` and a person's token in `ROSTR_TOKEN` (unscoped, or scoped
+`owner`: a narrower token cannot enrol a computer). Nothing here restarts herdr or touches the agents already
+running in it.
 
 1. **Get the client.**
    ```bash
-   git clone <this repo> ~/rostr && cd ~/rostr && npm ci
+   git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci
    ln -s ~/rostr/bin/rostr ~/.local/bin/rostr      # optional: the CLI on PATH
    ```
-2. **Register the computer** and write its config (the node token is printed once):
+2. **Register the computer** and write its config. The node token is shown this once; it goes from one
+   command to the other through a pipe, never onto a command line:
    ```bash
-   curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
-     -d '{"name":"workstation","ssh_target":"alice@workstation"}' "$ROSTR_URL/v1/nodes"   # → {id, token}
-   bin/rostr-node enroll "$ROSTR_URL" <node id> <node token>   # writes ~/.config/rostr/node.toml + node.token
+   bin/rostr node add --name workstation --ssh-target alice@workstation | {
+     read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id"
+   }   # enroll reads the token from standard input; writes ~/.config/rostr/node.toml + node.token (0600)
    ```
 3. **Say what it runs.** In `~/.config/rostr/node.toml`, set `accepted_spaces` and add one
    `[profiles.<name>]` per way you launch an agent, and `[register]` if the client should register the agents
@@ -137,7 +152,7 @@ herdr or touches the agents already running in it.
    herdr plugin action invoke reconcile --plugin rostr
    ```
 7. **Check.** `~/.local/state/herdr/plugins/rostr/loop.log` shows `connected to …` and passes, and the
-   computer's `state` is `online` in `curl -s -H "authorization: Bearer $ROSTR_TOKEN" $ROSTR_URL/v1/nodes`.
+   computer's `state` is `online` in `bin/rostr get /v1/nodes`.
 
 To remove rostr from a computer: `herdr plugin unlink rostr`, then stop the client with `kill $(jq -r .pid
 ~/.local/state/herdr/plugins/rostr/loop.pid)` (and each other session's `sessions/<name>/loop.pid` there). Its
@@ -150,9 +165,9 @@ and state. The plugin is linked once for all sessions; its startup hook and acti
 session they run in, and do nothing in a session without a config file. To add one for session `work2`:
 
 ```bash
-curl -s -X POST -H "authorization: Bearer $ROSTR_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"workstation-work2","ssh_target":"alice@workstation"}' "$ROSTR_URL/v1/nodes"   # → {id, token}
-bin/rostr-node enroll "$ROSTR_URL" <node id> <node token> --session work2   # writes node.work2.toml + node.work2.token
+bin/rostr node add --name workstation-work2 --ssh-target alice@workstation | {
+  read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id" --session work2
+}   # writes node.work2.toml + node.work2.token
 # set accepted_spaces and [profiles.*] in ~/.config/rostr/node.work2.toml, then start it without a restart:
 herdr --session work2 plugin action invoke reconcile --plugin rostr
 ```
@@ -175,6 +190,11 @@ Agents already running in herdr can be adopted instead: `rostr adopt --node <id>
 this by itself for every agent it sees running, once you have placed one agent of the target space on that
 computer.
 
+An agent's `--cwd` is an absolute path (the server refuses `~/…`; let your shell expand it) and is stored without
+`.`, `..`, doubled or trailing slashes, so it compares equal to the folder herdr reports. Limits per agent: notes
+16 KB, artifacts 64 KB as JSON, 64 tags, a folder of 4096 characters. A name or workspace label observed in
+herdr that is longer than 64 characters is cut to 64.
+
 ### Agent skill
 
 [`skills/rostr/`](skills/rostr/SKILL.md) teaches coding agents (omp, Claude Code, Codex) to use rostr: who they
@@ -189,11 +209,13 @@ npx skills add ~/rostr --skill rostr -g -y
 ## CLI
 
 `bin/rostr` is a thin client of the REST API: `me`, `get`, `contact`, `agents`, `usage`, `schedules`,
-`agent show|add|edit|retire`, `schedule show|add|edit`, `adopt`, `channel add|rm`, `principal add|tailscale`, `token create`, `grant add|rm`.
+`agent show|add|edit|retire`, `schedule show|add|edit|rm`, `adopt`, `channel add|rm`, `space add`, `node add`,
+`principal add|tailscale`, `token create|rm`, `grant add|rm`.
 It takes `ROSTR_URL` and `ROSTR_TOKEN` from the environment; when `ROSTR_URL` is unset, from `KEY=VALUE` lines in
 `~/.config/rostr/cli.env` (`$XDG_CONFIG_HOME/rostr/cli.env`; only those two keys, quotes stripped, the
-environment wins per key), so scripts and agents need no exported secret. The token may be left out where the
-server identifies you otherwise: through `tailscale serve`, your Tailscale login does.
+environment wins per key), so scripts and agents need no exported secret. The file holds a token, so create it
+readable by you alone: `install -m 600 /dev/null ~/.config/rostr/cli.env`, then add the two lines. The token may
+be left out where the server identifies you otherwise: through `tailscale serve`, your Tailscale login does.
 `rostr me` prints who you are (principal, Tailscale login) and your grants (`--json`: `GET /v1/me`).
 `rostr get <path>` prints any JSON `GET` (`/health`, `/v1/nodes`, `'/v1/events?agent=reviewer'`) with those credentials.
 `rostr agents` and `rostr agent show` include the last-reported raw model/provider and effort; show also includes provenance and report timestamps alongside the existing activity, tokens, links, artifacts and channels.
@@ -202,7 +224,16 @@ server identifies you otherwise: through `tailscale serve`, your Tailscale login
 id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
 `rostr agent add|edit … --artifacts '<json array>'` stores artifact pointers with flexible metadata; `[]` clears the list.
 `rostr schedules` lists inventory; `rostr schedule show <id>` shows one record. `schedule add|edit --config '<json object>'`
-registers or updates rostr's record only, not a cron entry or timer. See [Schedules](#schedules).
+registers or updates rostr's record only, not a cron entry or timer, and `schedule rm <id>` removes only that
+record. See [Schedules](#schedules).
+`rostr space add <slug> --name <name>` creates a space (server owner only).
+`rostr node add --name <name> [--ssh-target <target>]` enrols a computer and prints `<node id> <node token>`, once (see
+[step 2](#2-add-rostr-to-each-computers-herdr)). `rostr principal add` prints `<principal id> <token id> <token>`
+and `rostr token create` prints `<token id> <token>`, once; `rostr token rm <token id>` revokes a token.
+Without `--json` the output is text for people: control characters in names, notes and other API strings are
+shown as `\xNN`, never sent to the terminal. With `--json` every command prints the API's answer unchanged;
+those whose answer has no body (`… rm`, `principal tailscale <id> none`) print
+`{"removed"|"revoked"|"unlinked": "<id>"}`.
 `bin/rostr --help` lists the options. Exit codes: 0 ok, 1 not found / conflict / error, 2 forbidden,
 64 usage (also: no `ROSTR_URL` in the environment or `cli.env`).
 
@@ -218,9 +249,9 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
-| `GET/POST /v1/schedules`, `GET/PATCH /v1/schedules/:id` | independent schedule inventory; registry writes only, never native scheduler control |
+| `GET/POST /v1/schedules`, `GET/PATCH/DELETE /v1/schedules/:id` | independent schedule inventory; registry writes only, never native scheduler control |
 | `POST /v1/principals`, `PUT/DELETE /v1/principals/:id/tailscale`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, Tailscale logins, tokens, grants |
-| `GET /v1/events`, `GET /v1/stream` | the event log; Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
+| `GET /v1/events[?since=&space=&agent=&limit=&order=desc]`, `GET /v1/stream[?since=]` | the event log (oldest first from `since`; `order=desc`: newest first); Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
 | `GET /v1/usage[?from=&to=&space=&agent=&node=&by=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
 | `GET /v1/node` | the nodes' WebSocket (node tokens only) |
 | `GET /health`, `GET /metrics`, `GET /`, `GET /openapi.yaml` | health, Prometheus metrics, status page, this contract (no token) |
@@ -294,8 +325,10 @@ replaced with the collector's current time.
 Inference requires an exact live session reference; the newest file in a folder and launch/global defaults
 are not evidence. A pane/kind/session change cannot inherit another session's metadata. Separate incremental
 cursors under `usage.json.inference` bootstrap existing idle sessions without resetting or recounting usage;
-catch-up shares the bounded usage-read budget and may temporarily report null. Partial/oversized/corrupt data
-or unreadable/missing session files remain unknown. OMP ancestry recovery is bounded; an in-memory-only
+catch-up shares the bounded usage-read budget and may temporarily report null. A last line still being written
+leaves the last reported value in place; oversized or corrupt data and unreadable or missing session files
+remain unknown. Claude Code API-error lines (model `<synthetic>`) are ignored. A pass without a live session
+reference reports null but keeps the read position for that session's return. OMP ancestry recovery is bounded; an in-memory-only
 idle tree-pointer move is invisible until a journal entry is appended. No message content or paths enter
 the inference payload. `inference_changed` reports semantic changes; timestamps alone do not emit events.
 The dashboard refreshes on those events and normal polling. Inference is observed state, not a writable
@@ -329,6 +362,18 @@ rostr agent edit reviewer --artifacts '[]'
 `worktree` (a worktree's agent, with its manager); `agent_retired` with `pane_closed` (its pane closed by hand,
 with `pane_id`), `exited` (its program ended in `pane_id`, `relaunch_on_exit` false) or `worktree_removed` (with
 `checkout_path`).
+
+`GET /v1/events` pages forward from `since`, oldest first; repeat with `since=<next>` until `next` stops
+changing. `order=desc` returns the newest first instead (`next` is still the highest seq returned, or `since`
+when nothing matched); `limit` is 1 to 1000 (default 500). `GET /v1/stream?since=` must be a number (400
+otherwise); the replay is sent in pages without blocking the server, and a reader that stops reading is
+disconnected (it reconnects with `Last-Event-ID`). A credential's `last_used_at` is refreshed at most once a minute.
+
+Who sees an event follows who may read the same thing through the API. Channel events (`channel_*`,
+`address_changed`) reach everyone who may see the agent, so clients know to refetch, but carry their config,
+addresses and reasons only for callers who may contact it; others get `channel_id`, `type`, `from`, `to`, `by`.
+`untracked_seen` reaches only the node's owner and holders of a grant on the node. `grant_issued` and
+`grant_revoked` reach only callers with `admin` on the grant's object and the principal the grant names.
 
 ### Schedules
 
@@ -367,11 +412,13 @@ rostr schedules --agent reviewer --json
 rostr schedule show <schedule id> --json
 rostr schedule add --config '{"space":"work","name":"Hourly check","source":{"kind":"cron","key":"alice:hourly-check","location":{"kind":"external","label":"workstation","ref":"workstation:user:alice"}},"enabled":true,"definition":{"native":"0 * * * *","timezone":"UTC","summary":"Runs an existing check"}}'
 rostr schedule edit <schedule id> --config '{"metadata":{"purpose":"Local maintenance"}}'
+rostr schedule rm <schedule id>
 ```
 
 `GET /v1/schedules` filters by `space`, `source` (kind), `location` (definition node id/label/ref), visible
 `agent` ref and `freshness`. The CLI has the same flags. `GET /v1/schedules/:id` returns the full safe record.
-Changes publish `schedule_created`/`schedule_changed` with id/name and changed field names only: no raw
+`DELETE /v1/schedules/:id` (`rostr schedule rm`, operators of the space) removes rostr's record and nothing else.
+Changes publish `schedule_created`/`schedule_changed`/`schedule_removed` with id/name and changed field names only: no raw
 configurations, metadata or target identities in events. Moving spaces refreshes both audiences without
 disclosing the new name to the old audience. Schedule records are not sent to nodes as desired state and do
 not affect `/health` or metrics. Collection and execution are separate from this inventory feature; an empty
@@ -386,18 +433,18 @@ or a node. A principal can do nothing until a **grant** gives it a **role** on a
 |---|---|---|
 | `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, links, channel types and states (not their settings); read events and usage; a space grant also reads its schedule inventory |
 | `member` | `contact` | read an agent's channels and the commands to reach it |
-| `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels; a space grant also registers or edits schedule records (not native scheduler configuration) |
+| `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels; a space grant also registers, edits or removes schedule records (not native scheduler configuration) |
 | `owner` | `admin` | issue and revoke grants on the object; owners of a **space** also create people, services and service tokens (only the server owner links Tailscale logins) |
 
 The object is a **space** (its agents and schedule inventory), one **agent**, a **tag** in a space (every agent in that
 space carrying the tag) or a **node** (every agent placed on that computer). Agent/tag/node grants do not cover schedules. Roles add up across
 grants; there are no deny rules. Grants can expire. The server's first owner (from `init`) owns every
-space it creates; only that owner creates spaces.
+space it creates; only that owner creates spaces (`rostr space add <slug> --name <name>`).
 
 **Give a service read access to one space** (for example a dashboard):
 
 ```bash
-rostr principal add --type service --name dashboard --scope viewer   # prints its id and first token, once
+rostr principal add --type service --name dashboard --scope viewer   # prints its id, its first token's id and the token, once
 rostr grant add --principal <principal id> --role viewer --space work [--expires 2027-01-01T00:00:00Z]
 ```
 
@@ -421,14 +468,16 @@ linked logins only: a Tailscale login nobody linked gets 401.
 
 **Check and revoke.** A principal sees its own grants with `GET /v1/me`. An object's owner lists its grants
 with `GET /v1/grants?object=space:work` (also `agent:<agent id>`, `tag:<space>:<tag>`, `node:<id>`) and removes
-one with `rostr grant rm <grant id>`; the effect is immediate. A token is revoked with
-`DELETE /v1/tokens/<id>`. Every issue and revoke is in the event log (`grant_issued`, `grant_revoked`,
-`credential_added`, `credential_revoked`).
+one with `rostr grant rm <grant id>`; the effect is immediate. A token is revoked with `rostr token rm <token id>`
+(`DELETE /v1/tokens/<id>`; the id is printed when the token is made, and `rostr me --json` lists the ids of your
+own). Every issue and revoke is in the event log (`grant_issued`, `grant_revoked`, `credential_added`,
+`credential_revoked`).
 
 **Tokens and scope.** `rostr token create [--principal <id>] [--scope viewer|member|operator|owner]` makes
 a token for yourself, for a service (space owners) or for one of your nodes. A token's **scope** caps it
 below the principal's grants: an owner can carry a `viewer`-scoped token in a dashboard, and a scoped
-token can only create tokens of its scope or lower.
+token can only create tokens of its scope or lower. The scope also caps what the principal owns; see
+[Security model](#security-model).
 
 ## Security model
 
@@ -436,18 +485,23 @@ token can only create tokens of its scope or lower.
 
 - Every `/v1` endpoint needs a credential: a bearer token, or the `Tailscale-User-Login` header on the
   Tailscale listener only. Tokens are random (`rostr_` + 32 bytes), shown once, and stored only as SHA-256
-  hashes.
+  hashes. The server creates its SQLite database readable by its owner only (0600).
 - **The Tailscale header is trusted on one port only.** With `ROSTR_TAILSCALE_PORT` set, the server opens a
   second listener where a request without a bearer token is the person whose linked login is in
   `Tailscale-User-Login`; the main port ignores that header completely, so a public reverse proxy in front
-  of it can never pass one through. The compose file publishes the Tailscale port on the host's `127.0.0.1`
-  only, for `tailscale serve` on the same host, which sets the header from the tailnet identity and removes
+  of it can never pass one through. The listener binds `ROSTR_TAILSCALE_HOST`, `127.0.0.1` by default; the
+  container image sets `0.0.0.0` and the compose file publishes the port on the host's `127.0.0.1` only. It is
+  there for `tailscale serve` on the same host, which sets the header from the tailnet identity and removes
   copies sent by the client ([Tailscale Serve: identity
   headers](https://tailscale.com/docs/features/tailscale-serve#identity-headers)). Whatever else can reach that
   port can claim any login: do not publish it elsewhere, remember that containers on a Docker network the
   rostr container shares can reach it too (the compose file's own network holds only rostr), and never put
-  `tailscale funnel` in front of it. Tagged devices get no identity from Tailscale and need a token. Only the
-  server owner links logins to people.
+  `tailscale funnel` in front of it. The listener identifies a caller only when the request's `Host` is a
+  `.ts.net` name or a loopback name (`localhost`, `127.0.0.1`, `[::1]`): `tailscale serve` arrives under the
+  computer's `.ts.net` name, so a web page in a browser on the server's own computer cannot reach the listener
+  under a name of its own (DNS rebinding) and claim a login. Login and claim values keep their exact case,
+  including existing credentials: link the login exactly as Tailscale reports it. Tagged devices get no
+  identity from Tailscale and need a token. Only the server owner links logins to people.
 - A Tailscale identity rides on every request the browser sends through `tailscale serve`, so a page on
   another site could try to post as that person: their `POST`s must be `content-type: application/json`
   (other methods and JSON need a CORS preflight that only `ROSTR_CORS_ORIGINS` pass), and the status page
@@ -456,8 +510,19 @@ token can only create tokens of its scope or lower.
   caller, whose object covers the agent, space or node, and whose role includes the verb, capped by the
   token's scope. Lists and the event stream return only what the caller may `see`; addresses only to
   `contact`.
+- **A token's scope also caps what its principal owns.** A scoped token cannot enrol computers, mint a
+  computer's token or grant on its computers unless it is scoped `owner`; it can revoke only itself and
+  tokens no wider than itself. The server owner can revoke any token. A space owner can create or revoke a
+  service's token only when they hold `owner` on every object that service has a grant on (a service acts
+  with all its grants).
 - Things you cannot see are not revealed: an agent that reports to an agent in a hidden space shows
-  `{hidden: true}`, and unknown and invisible targets get the same "not found".
+  `{hidden: true}`, and unknown and invisible targets get the same "not found"; `GET /v1/grants` and issuing
+  or revoking a grant answer 404, not 403, for an object you cannot see. Event data about channels and
+  addresses is reduced for callers without `contact`, and grant and untracked-pane events reach only those
+  who could read them through the API.
+- **An open stream follows access as it changes**: on `GET /v1/stream`, grants issued or revoked apply to
+  the next event, and revoking the stream's token ends the stream; a revoked node token loses its WebSocket
+  at once.
 - **Reports-to and tags describe; they never grant** — with one exception you control: a tag grant
   (`--tag work:review`) covers every agent carrying that tag, so anyone with `operator` who adds the tag
   widens that grant. Use tag grants only for tags you reserve for access.
@@ -496,6 +561,9 @@ monitoring. Browsers may call the API only from origins in `ROSTR_CORS_ORIGINS`.
 tokens with mode 0600), give services the lowest role and a scoped token, prefer expiring grants for
 temporary access, and revoke what you no longer use. Run the server behind TLS.
 
+**Reporting a vulnerability.** Report it privately through the repository's Security tab on GitHub ("Report a
+vulnerability"), not in a public issue.
+
 ## Monitoring
 
 rostr sends no alerts. Point your monitoring at `GET /health`, which answers HTTP 200 with
@@ -514,17 +582,29 @@ online every rule applies to it as usual.
 
 `GET /metrics` serves `rostr_agent_up`, `rostr_node_connected`, `rostr_node_last_seen_seconds`,
 `rostr_conflicts`, `rostr_untracked`, `rostr_channels`, `rostr_usage_tokens_total{space,agent,role,type}` and
-`rostr_usage_cost_usd_total{space,agent,role}` (over the retained usage buckets) in Prometheus text format. Both endpoints
-are unauthenticated: expose them only where your monitoring needs them.
+`rostr_usage_cost_usd_total{space,agent,role}` (over the retained usage buckets; read at most once a minute, so
+up to a minute old) in Prometheus text format. Both endpoints are unauthenticated: expose them only where your
+monitoring needs them. `GET /v1/usage` returns at most 10000 rows (a 400 beyond that: narrow the window, filter,
+or group by fewer keys).
 
 ## Configuration
 
-**Server** (environment): `ROSTR_DB` (SQLite file), `PORT` (8787), `HOST`, `ROSTR_SPACES`
-(`slug:Name,…`, read by `init`), `ROSTR_CORS_ORIGINS`, `ROSTR_TAILSCALE_PORT` (unset: off; a port for the
-Tailscale listener, on the same `HOST`, where `Tailscale-User-Login` identifies callers; reachable only by
-`tailscale serve` on the host, see [Sign in with Tailscale](#sign-in-with-tailscale-optional)),
-`ROSTR_HEALTH_DETAIL` (`0` hides agent names and attach errors in `/health`), `ROSTR_EVENT_RETENTION_DAYS` (90),
-`ROSTR_USAGE_RETENTION_DAYS` (400).
+**Server** (environment): `ROSTR_DB` (SQLite file), `PORT` (8787), `HOST` (bind address of the main port,
+`0.0.0.0`), `ROSTR_SPACES` (`slug:Name,…`, read by `init`, which requires at least one space),
+`ROSTR_CORS_ORIGINS`, `ROSTR_TAILSCALE_PORT` (unset: off; a port for the Tailscale listener, where
+`Tailscale-User-Login` identifies callers; reachable only by `tailscale serve` on the host, see
+[Sign in with Tailscale](#sign-in-with-tailscale-optional)), `ROSTR_TAILSCALE_HOST` (bind address of that
+listener, `127.0.0.1`; the container image sets `0.0.0.0` and the compose file publishes the port on the host's
+loopback only), `ROSTR_HEALTH_DETAIL` (`0` hides agent names and attach errors in `/health`),
+`ROSTR_EVENT_RETENTION_DAYS` (90) and `ROSTR_USAGE_RETENTION_DAYS` (400), both numbers above 0 (the server
+refuses to start otherwise). Node reports larger than 8 MiB are refused (the node sends usage in bounded
+batches).
+
+With the compose file (`deploy/docker-compose.yml`), set these in the environment of `docker compose`:
+`ROSTR_PORT` (host port of the main port, 8787), `ROSTR_BIND` (host address it is published on, default
+`0.0.0.0`; set `127.0.0.1` when a proxy on the same host fronts it), and `ROSTR_SPACES`, `ROSTR_CORS_ORIGINS`, `ROSTR_TAILSCALE_PORT`,
+`ROSTR_HEALTH_DETAIL`, `ROSTR_EVENT_RETENTION_DAYS` and `ROSTR_USAGE_RETENTION_DAYS`, which pass through to
+the server.
 
 **Node** (`~/.config/rostr/node.toml`, or `node.<session>.toml` for a named herdr session, written by `rostr-node
 enroll`; launch profiles and channel settings never leave the computer):
@@ -568,8 +648,18 @@ Token usage: every 10 s pass the node reads the new lines of each bound agent's 
 `CLAUDE_CONFIG_DIR` or `~/.claude`; Codex: `sessions/` in `CODEX_HOME` or `~/.codex`) and reports only
 numbers: tokens and cost per session, role, model and hour. omp records its own cost; Claude Code and
 Codex are priced from `[usage.prices]`, and a model without a price has an unknown cost. Read
-positions live in `usage.json` in the node's state directory; deleting it rereads the files to the
-same totals.
+positions live in `usage.json` in the node's state directory (written compactly only when its state changes); deleting
+it rereads the files to the same totals. A session file is counted for one agent on the node: the agent whose
+session it is, or, when no agent reports it, the first agent that finds it the newest in its folder; an agent
+with no session reported gets no usage while the newest file in its folder is another agent's. A count above
+2^40 in a log line is ignored.
+
+Before downgrading a client to a release with the older usage cursor format, stop its loop and remove that
+session's `usage.json`; the older reader must rebuild its own cursors rather than mix the two formats.
+
+Reports carrying pending usage, sessions or results are confirmed only after the server commits them.
+A connection lost before that acknowledgement resends the report; absolute usage totals and result sequence
+numbers keep those retries from counting twice.
 
 Links: `[links]` holds up to 8 `name = "template"` entries (names match `^[a-z][a-z0-9_-]{0,31}$`, templates start
 `https://` or `http://`). For every pane with an agent the node fills `{pane_id}`, `{herdr_name}` (empty when the
@@ -625,10 +715,12 @@ test/harness/run --shell     # a sandbox with its own herdr, rostr server and no
 The harness bind-mounts this computer's `herdr` binary and runs each scenario in its own container
 with fake agents and a fake Buzz bridge; it touches nothing else on the machine. Each scenario's
 output goes to its own log; the runner prints a line per scenario as it finishes and the whole log of
-each failure. The harness shortens the node's timings through three environment variables the node
+each failure. The harness shortens the node's timings through four environment variables the node
 reads once at start (unset in production, which keeps the defaults): `ROSTR_IDLE_PASS_MS` (the idle
 pass, 10000), `ROSTR_HOLD_MS` (the hold before relaunching an agent that quit in a pane left open,
-20000) and `ROSTR_DETECT_POLL_MS` (how often a launch checks whether herdr detected the agent, 3000).
+20000), `ROSTR_DETECT_POLL_MS` (how often a launch checks whether herdr detected the agent, 3000) and
+`ROSTR_DESIRED_WAIT_MS` (how long a starting client waits for the server's state before it uses its cached
+copy, 15000).
 `test/harness/trial up|check|down` runs real agents (your `omp` and `claude` logins) in a separate
 herdr session and checks they survive a herdr kill. GitHub Actions runs the unit tests and the
 harness on every push and pull request.
@@ -675,3 +767,7 @@ page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
 | **report** | What the client sends the server after each pass: instances, sessions, results, usage, changes it saw. |
 | **event** | One line in the append-only log of what happened (`launched`, `grant_issued`, …). |
 | **usage role** | Where tokens were spent: `main` (the agent), `advisor`, `subagent` (omp's in-process helpers), `helper`. |
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

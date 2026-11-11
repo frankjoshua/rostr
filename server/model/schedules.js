@@ -220,6 +220,16 @@ function schedulesModel({ db, m, now, clock }) {
     });
     return { schedule: view(caller, select.get(id)) };
   }
+  // The record only: nothing on a native scheduler changes. The event carries what the other schedule events do.
+  function removeSchedule(caller, id) {
+    const row = resolve(caller, id);
+    requireManage(caller, row.space_id);
+    m.tx(() => {
+      db.prepare('DELETE FROM schedule_agents WHERE schedule_id = ?').run(id);
+      db.prepare('DELETE FROM schedules WHERE id = ?').run(id);
+      m.append({ type: 'schedule_removed', space_id: row.space_id, actor_id: caller.principal.id, data: { schedule_id: id, name: row.name } });
+    });
+  }
   function listSchedules(caller, q = {}) {
     if (q.freshness !== undefined && !['fresh', 'stale', 'unknown'].includes(q.freshness)) fail('bad_request', 'freshness must be fresh, stale or unknown');
     const agent = q.agent === undefined ? null : target(caller, q.agent);
@@ -231,6 +241,6 @@ function schedulesModel({ db, m, now, clock }) {
         && (q.freshness === undefined || s.freshness === q.freshness));
     return { schedules };
   }
-  return { createSchedule, updateSchedule, listSchedules, getSchedule: (caller, id) => ({ schedule: view(caller, resolve(caller, id)) }) };
+  return { createSchedule, updateSchedule, removeSchedule, listSchedules, getSchedule: (caller, id) => ({ schedule: view(caller, resolve(caller, id)) }) };
 }
 module.exports = { schedulesModel };

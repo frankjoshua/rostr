@@ -46,11 +46,15 @@ function eventsModel({ db, now, clock }) {
 
   const rowToEvent = (r) => ({ ...r, data: JSON.parse(r.data) });
 
-  // Raw page of the log in seq order; visibility is applied by the caller (nodes.visibleEvents).
-  function eventsAfter(since = 0, { space_id = null, agent_id = null, limit = 500 } = {}) {
-    return db.prepare(`SELECT * FROM events WHERE seq > ?
-      AND (? IS NULL OR space_id = ?) AND (? IS NULL OR agent_id = ?) ORDER BY seq LIMIT ?`)
-      .all(since, space_id, space_id, agent_id, agent_id, limit).map(rowToEvent);
+  // Raw page of the log after `since`, oldest first (newest first with `desc`); visibility is applied by the caller
+  // (nodes.visibleEvents). Only the filters that are set reach the SQL: `(? IS NULL OR …)` would hide their indexes.
+  function eventsAfter(since = 0, { space_id = null, agent_id = null, limit = 500, desc = false } = {}) {
+    const where = ['seq > ?'];
+    const args = [since];
+    if (space_id != null) { where.push('space_id = ?'); args.push(space_id); }
+    if (agent_id != null) { where.push('agent_id = ?'); args.push(agent_id); }
+    return db.prepare(`SELECT * FROM events WHERE ${where.join(' AND ')} ORDER BY seq${desc ? ' DESC' : ''} LIMIT ?`)
+      .all(...args, limit).map(rowToEvent);
   }
 
   // Retention: drop events older than `days` (ROSTR_EVENT_RETENTION_DAYS). Returns rows deleted.

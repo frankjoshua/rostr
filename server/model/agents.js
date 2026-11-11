@@ -1,6 +1,7 @@
 'use strict';
 const { isKind } = require('../../shared/kinds');
 const { can } = require('../../shared/access');
+const { cleanCwd, cleanSession } = require('../../shared/clean');
 const { uuidv7, UUID_RE } = require('../ids');
 const { fail } = require('./errors');
 const { requireName, subjectFor } = require('./access');
@@ -9,7 +10,14 @@ const { requireName, subjectFor } = require('./access');
 const CHANNEL_TYPE_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const MAX_CONFIG_BYTES = 16384;
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isChannelType = (v) => typeof v === 'string' && CHANNEL_TYPE_RE.test(v);
 const isConfig = (v) => isObject(v) && Buffer.byteLength(JSON.stringify(v)) <= MAX_CONFIG_BYTES;
+// What one agent record may carry, in line with a channel's config: every list and every agent_changed event repeats it.
+const MAX_NOTES_BYTES = 16384;
+const MAX_ARTIFACTS_BYTES = 65536;
+const MAX_TAGS = 64;
+const MAX_CWD = 4096;
+const MAX_LABEL = 64;
 
 const ONLINE_MS = 90_000;
 const STALE_MS = 600_000;
@@ -108,7 +116,7 @@ function agentsModel(ctx) {
     if (!principalId) return null;
     const p = m.principalRow(principalId);
     if (p?.type === 'person') return { type: 'person', principal_id: p.id, name: p.name };
-    const a = db.prepare('SELECT * FROM agents WHERE principal_id = ?').get(principalId);
+    const a = agentRow(principalId); // an agent's id is its principal's
     if (!a || !visible(caller, a)) return { hidden: true };
     return { type: 'agent', principal_id: a.principal_id, agent_id: a.id, name: a.name, space: m.spaceRow(a.space_id).slug, retired: !!a.retired_at };
   }
@@ -116,7 +124,7 @@ function agentsModel(ctx) {
   // Whether following reports_to from `principalId` reaches `agentPrincipalId` (a loop if that agent pointed there).
   function reportsLoop(agentPrincipalId, principalId) {
     const seen = new Set();
-    for (let p = principalId; p && !seen.has(p); p = db.prepare('SELECT reports_to FROM agents WHERE principal_id = ?').get(p)?.reports_to) {
+    for (let p = principalId; p && !seen.has(p); p = agentRow(p)?.reports_to) {
       if (p === agentPrincipalId) return true;
       seen.add(p);
     }
@@ -155,9 +163,9 @@ function agentsModel(ctx) {
   }
 
   function listAgents(caller, q = {}) {
-    const rows = db.prepare('SELECT * FROM agents ORDER BY name, id').all().filter((row) =>
-      (q.status === 'retired' ? !!row.retired_at : !row.retired_at)
-      && (!q.space || row.space_id === m.spaceRow(q.space)?.id)
+    // Retired rows only grow (every agent a node registered and saw end stays as one), so SQL leaves them out.
+    const rows = db.prepare(`SELECT * FROM agents WHERE retired_at IS ${q.status === 'retired' ? 'NOT NULL' : 'NULL'} ORDER BY name, id`).all().filter((row) =>
+      (!q.space || row.space_id === m.spaceRow(q.space)?.id)
       && (!q.node || row.node_id === q.node || m.nodeRow(row.node_id).name === q.node)
       && (!q.tag || parse(row.tags).includes(q.tag))
       && (!q.name || row.name === q.name)
@@ -192,22 +200,33 @@ function agentsModel(ctx) {
       const key = ALIASES[rawKey] || rawKey;
       if (READ_ONLY.has(key)) continue;
       switch (key) {
-        case 'space': { const s = m.spaceRow(v); if (!s) fail('not_found', `unknown space ${v}`); out.space_id = s.id; break; }
-        case 'node': { if (!m.nodeRow(v)) fail('not_found', `unknown node ${v}`); out.node_id = v; break; }
+        case 'space': {
+          if (typeof v !== 'string') fail('bad_request', 'space must be an id or slug');
+          const s = m.spaceRow(v); if (!s) fail('not_found', `unknown space ${v}`); out.space_id = s.id; break;
+        }
+        case 'node': {
+          if (typeof v !== 'string') fail('bad_request', 'node must be an id');
+          if (!m.nodeRow(v)) fail('not_found', `unknown node ${v}`); out.node_id = v; break;
+        }
         case 'name': out.name = requireName(v); break;
         case 'kind': if (!isKind(v)) fail('invalid', `unknown kind ${v}`); out.kind = v; break;
         case 'profile':
           if (typeof v !== 'string' || !v || v.length > 64) fail('bad_request', 'profile must be 1..64 characters');
           out.profile = v; break;
-        case 'cwd': if (typeof v !== 'string' || !v.startsWith('/')) fail('bad_request', 'cwd must be an absolute path'); out.cwd = v; break;
+        case 'cwd': // stored in the one spelling the node compares with what herdr reports
+          out.cwd = cleanCwd(v);
+          if (!out.cwd || out.cwd.length > MAX_CWD) fail('bad_request', `cwd must be an absolute path of at most ${MAX_CWD} characters`);
+          break;
         case 'workspace_label':
-          if (v !== null && (typeof v !== 'string' || !v || v.length > 64)) fail('bad_request', 'workspace_label must be null or 1..64 characters');
+          if (v !== null && (typeof v !== 'string' || !v || v.length > MAX_LABEL)) fail('bad_request', `workspace_label must be null or 1..${MAX_LABEL} characters`);
           out.workspace_label = v; break;
         case 'enabled': case 'resume': case 'relaunch_on_exit':
           if (typeof v !== 'boolean') fail('bad_request', `${key} must be true or false`);
           out[key] = v ? 1 : 0; break;
         case 'tags':
-          if (!Array.isArray(v) || !v.every((t) => typeof t === 'string' && t && t.length <= 64)) fail('bad_request', 'tags must be an array of strings');
+          if (!Array.isArray(v) || v.length > MAX_TAGS || !v.every((t) => typeof t === 'string' && t && t.length <= 64)) {
+            fail('bad_request', `tags must be an array of at most ${MAX_TAGS} strings of 1..64 characters`);
+          }
           out.tags = JSON.stringify([...new Set(v)]); break;
         case 'artifacts':
           if (!Array.isArray(v)) fail('bad_request', 'artifacts must be an array of {url, metadata} records');
@@ -221,8 +240,12 @@ function agentsModel(ctx) {
             }
             if (!isObject(metadata)) fail('bad_request', 'artifact metadata must be a JSON object');
             return { url, metadata };
-          })); break;
-        case 'notes': if (typeof v !== 'string') fail('bad_request', 'notes must be a string'); out.notes = v; break;
+          }));
+          if (Buffer.byteLength(out.artifacts) > MAX_ARTIFACTS_BYTES) fail('bad_request', `artifacts must be at most ${MAX_ARTIFACTS_BYTES} bytes as JSON`);
+          break;
+        case 'notes':
+          if (typeof v !== 'string' || Buffer.byteLength(v) > MAX_NOTES_BYTES) fail('bad_request', `notes must be a string of at most ${MAX_NOTES_BYTES} bytes`);
+          out.notes = v; break;
         case 'reports_to': // a ref, resolved by reportsToTarget; the object GET returns is an echo and ignored
           if (v === null || typeof v === 'string') out.reports_to = v;
           else if (!isObject(v)) fail('bad_request', 'reports_to must be an agent ref, a person principal id or null');
@@ -309,18 +332,22 @@ function agentsModel(ctx) {
     return agentRow(row.id);
   }
 
+  // A workspace label as herdr reported it, as an agent's: herdr sets no length limit, so a longer one is cut.
+  const observedLabel = (label) => (typeof label === 'string' && label ? label.slice(0, MAX_LABEL) : null);
+
   // Build a record from an untracked instance the node reported, and bind that instance to it.
   function adoptAgent(caller, body = {}) {
     for (const k of ['node', 'pane_id', 'space', 'name', 'profile']) if (body[k] == null) fail('bad_request', `missing ${k}`);
-    if (!m.nodeRow(body.node)) fail('not_found', `unknown node ${body.node}`);
-    const inst = db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(body.node, body.pane_id);
+    if (typeof body.pane_id !== 'string') fail('bad_request', 'pane_id must be a string');
+    // Placement first: a caller who may not place agents on this node learns nothing about its panes or their agents.
+    const place = normalize({ space: body.space, node: body.node });
+    requirePlacement(caller, place.space_id, place.node_id);
+    const inst = db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(place.node_id, body.pane_id);
     if (!inst || !inst.kind) fail('not_found', `no observed agent in pane ${body.pane_id}`);
     if (inst.agent_id) fail('conflict', `pane ${body.pane_id} is already bound to ${inst.agent_id}`);
-    if (!inst.cwd || !inst.cwd.startsWith('/')) fail('invalid', 'observed pane has no absolute cwd');
-    const cols = normalize({ space: body.space, node: body.node, name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd,
-      workspace_label: inst.workspace_label || null });
-    requirePlacement(caller, cols.space_id, cols.node_id);
-    const row = m.tx(() => adoptInstance(caller, inst, { ...cols, session_id: inst.session_id }));
+    if (!cleanCwd(inst.cwd)) fail('invalid', 'observed pane has no absolute cwd');
+    const cols = normalize({ name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd, workspace_label: observedLabel(inst.workspace_label) });
+    const row = m.tx(() => adoptInstance(caller, inst, { ...place, ...cols, session_id: cleanSession(inst.session_id) }));
     return { agent: view(caller, row, { detail: true }) };
   }
 
@@ -336,7 +363,7 @@ function agentsModel(ctx) {
   function channelBody(body, { partial }) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) fail('bad_request', 'body must be an object');
     for (const k of Object.keys(body)) if (!['type', 'config', 'ord'].includes(k)) fail('bad_request', `unknown field ${k}`);
-    if (!(partial && body.type === undefined) && !CHANNEL_TYPE_RE.test(body.type ?? '')) fail('bad_request', 'type must match ^[a-z][a-z0-9-]{0,31}$');
+    if (!(partial && body.type === undefined) && !isChannelType(body.type)) fail('bad_request', 'type must match ^[a-z][a-z0-9-]{0,31}$');
     if (!(partial && body.config === undefined) && !isConfig(body.config)) fail('bad_request', `config must be a JSON object of at most ${MAX_CONFIG_BYTES} bytes`);
     if (body.ord !== undefined && !Number.isInteger(body.ord)) fail('bad_request', 'ord must be an integer');
     return body;
@@ -398,8 +425,8 @@ function agentsModel(ctx) {
   return {
     agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, boundInstance, resolveRef, listAgents, getAgent,
     createAgent, updateAgent, retireAgent, adoptAgent, addChannel, updateChannel, removeChannel,
-    normalize, adoptInstance, retireRow, reportsLoop, setReportsTo,
+    normalize, adoptInstance, observedLabel, retireRow, reportsLoop, setReportsTo,
   };
 }
 
-module.exports = { agentsModel, nodeState, agentStatus, CHANNEL_TYPE_RE, isConfig, isObject };
+module.exports = { agentsModel, nodeState, agentStatus, isChannelType, isConfig, isObject };

@@ -12,7 +12,7 @@
 :root{
   --bg:#f3f5f2;--surface:#fbfcfa;--sunk:#eaeee8;--ink:#17201b;--muted:#5b6960;--line:#d9dfd8;
   --accent:#0d6b66;--accent-ink:#ffffff;
-  --ok:#2a7d45;--ok-bg:#e1f1e5;--work:#2459b8;--work-bg:#e2eafa;--warn:#9a5b00;--warn-bg:#fbeed6;
+  --ok:#226e3a;--ok-bg:#e1f1e5;--work:#2459b8;--work-bg:#e2eafa;--warn:#9a5b00;--warn-bg:#fbeed6;
   --bad:#b3261e;--bad-bg:#f9e1df;--idle:#5b6960;--idle-bg:#e6eae5;
   --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
   --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
@@ -45,6 +45,10 @@ input[type=search],input[type=password]{background:var(--surface);border:1px sol
 .pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:600;white-space:nowrap;background:var(--idle-bg);color:var(--idle)}
 .pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .pill.plain::before{display:none}
+button.pill:not(:hover){border-color:transparent}
+.issues{list-style:none;margin:12px 0 0;padding:8px 12px;font-size:12.5px;display:grid;gap:4px;overflow-wrap:anywhere}
+#problem{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-top:12px;padding:10px 12px}
+#problem p{margin:0;flex:1 1 260px;overflow-wrap:anywhere}
 .s-idle,.s-ok,.s-online,.s-attached{background:var(--ok-bg);color:var(--ok)}
 .s-working{background:var(--work-bg);color:var(--work)}
 .s-blocked,.s-degraded,.s-stale,.s-pending,.s-detached,.s-reconnecting{background:var(--warn-bg);color:var(--warn)}
@@ -64,8 +68,9 @@ section h2{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:va
 .rows li{display:grid;grid-template-columns:96px minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.4fr);gap:10px;align-items:center;padding:9px 12px;border-top:1px solid var(--line);cursor:pointer}
 .rows li:first-child{border-top:0}
 .rows li:hover{background:var(--sunk)}
-.rows li[aria-selected=true]{background:var(--sunk);box-shadow:inset 3px 0 0 var(--accent)}
+.rows li.selected{background:var(--sunk);box-shadow:inset 3px 0 0 var(--accent)}
 .name{font:600 13px var(--mono);overflow-wrap:anywhere}
+.rows button.name{display:block;max-width:100%;background:none;border:0;border-radius:3px;padding:0;text-align:left}
 .meta{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .chips{display:flex;gap:4px;flex-wrap:wrap}
 .chip{font:11px var(--mono);border:1px solid var(--line);border-radius:4px;padding:1px 6px;color:var(--muted)}
@@ -141,17 +146,22 @@ pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/
 <header>
   <div class="brand">rostr<small id="origin"></small></div>
   <div class="right">
-    <span id="health" class="pill">health …</span>
+    <button id="health" class="pill" type="button" aria-expanded="false" aria-controls="health-issues" title="Show or hide health issues">health …</button>
     <span id="live" class="pill">offline</span>
     <span id="me" class="meta"></span>
     <button id="theme" type="button" title="Switch light / dark">Theme</button>
     <button id="signout" type="button" hidden>Forget token</button>
   </div>
 </header>
+<ul id="health-issues" class="panel issues" aria-label="Health issues" hidden></ul>
+<div id="problem" class="panel" role="status" hidden>
+  <p id="problem-text" class="error"></p>
+  <button id="retry" type="button">Retry now</button>
+</div>
 
 <div id="signin" class="panel" hidden>
   <h2 style="margin:0;font-size:16px">Sign in with a rostr token</h2>
-  <p>Paste a token (<code>rostr_…</code>, e.g. <code>ROSTR_TOKEN</code> from <code>~/.config/rostr/owner.env</code>). It stays in this browser and is sent only to this server.</p>
+  <p>Paste a token (<code>rostr_…</code>, e.g. <code>ROSTR_TOKEN</code> from <code>~/.config/rostr/cli.env</code>). It stays in this browser and is sent only to this server.</p>
   <form id="signin-form">
     <input id="token" type="password" autocomplete="off" placeholder="rostr_…" aria-label="rostr token" required>
     <button class="primary" type="submit">Sign in</button>
@@ -207,7 +217,9 @@ const $ = (id) => document.getElementById(id);
 const KEY = 'rostr.token';
 // token null + tailscale true: the server knows the caller by its Tailscale login; requests carry no credential.
 const state = { token: null, tailscale: false, agents: [], nodes: [], selected: null, schedules: [], selectedSchedule: null, view: 'agents', lastSeq: null, stream: null };
-let refreshGeneration = 0, scheduleDetailGeneration = 0;
+// `run` is the signed-in session; the generations drop answers that arrive after something newer was asked for.
+let run = 0, refreshGeneration = 0, detailGeneration = 0, scheduleDetailGeneration = 0;
+let pollTimer = null, refreshTimer = null, refreshDeadline = 0, retryTimer = null, retryDelay = 2000;
 
 // Build DOM without innerHTML: every value from the API is text.
 function h(tag, attrs, ...kids) {
@@ -240,21 +252,41 @@ function effortText(effort) {
 }
 const inferenceWhen = (iso) => iso ? `${iso} · ${ago(iso)}` : 'Not reported';
 
+// API URLs are relative to the page, so it also works behind a proxy that serves it under a path prefix (…/rostr/).
+const at = (path) => `.${path}`;
 class AuthError extends Error {}
 const authHeaders = () => (state.token ? { authorization: `Bearer ${state.token}` } : {});
+// Only 401 says the credential is not accepted; 403 is a missing role on one thing. Errors read
+// "HTTP <status>: <the server's detail>".
 async function api(path) {
-  const r = await fetch(path, { headers: authHeaders() });
-  if (r.status === 401 || r.status === 403) throw new AuthError(`HTTP ${r.status}`);
-  if (!r.ok) throw Object.assign(new Error(`${path}: HTTP ${r.status}`), { status: r.status });
-  return r.json();
+  let r;
+  try { r = await fetch(at(path), { headers: authHeaders() }); } catch { throw new Error('the server did not answer'); }
+  const body = await r.json().catch(() => null);
+  if (r.ok && body !== null) return body;
+  if (r.ok) throw new Error('the answer was not JSON');
+  const text = `HTTP ${r.status}${typeof body?.detail === 'string' ? `: ${body.detail.slice(0, 200)}` : ''}`;
+  if (r.status === 401) throw new AuthError(text);
+  throw Object.assign(new Error(text), { status: r.status });
 }
 
+// Ends the session's polling, pending refreshes and stream: nothing calls the API while the sign-in form shows,
+// and signing in again starts from nothing instead of adding a second timer and stream.
+function stop() {
+  ++run; ++refreshGeneration; ++detailGeneration; ++scheduleDetailGeneration;
+  clearInterval(pollTimer); clearTimeout(refreshTimer); clearTimeout(retryTimer);
+  pollTimer = refreshTimer = retryTimer = null;
+  state.stream?.abort(); state.stream = null;
+  setLive('offline', 'off');
+}
+function showProblem(text) { $('problem-text').textContent = text; $('problem').hidden = false; }
 function showSignin(message) {
-  ++refreshGeneration; ++scheduleDetailGeneration;
-  $('app').hidden = true; $('signout').hidden = true; $('signin').hidden = false;
+  stop();
+  $('app').hidden = true; $('problem').hidden = true; $('signout').hidden = true; $('signin').hidden = false;
+  $('me').textContent = '';
   $('signin-error').hidden = !message; $('signin-error').textContent = message || '';
   $('token').focus();
 }
+const refused = () => showSignin(state.tailscale ? 'Your Tailscale login was refused. Paste a token instead.' : 'This token was refused. Paste a current one.');
 $('signin-form').addEventListener('submit', (e) => {
   e.preventDefault();
   state.token = $('token').value.trim();
@@ -262,7 +294,13 @@ $('signin-form').addEventListener('submit', (e) => {
   localStorage.setItem(KEY, state.token);
   start();
 });
-$('signout').addEventListener('click', () => { localStorage.removeItem(KEY); state.stream?.abort(); location.reload(); });
+$('signout').addEventListener('click', () => { localStorage.removeItem(KEY); stop(); location.reload(); });
+$('retry').addEventListener('click', () => ($('app').hidden ? start() : update()));
+$('health').addEventListener('click', () => {
+  const open = $('health-issues').hidden;
+  $('health-issues').hidden = !open;
+  $('health').setAttribute('aria-expanded', String(open));
+});
 $('theme').addEventListener('click', () => {
   const dark = matchMedia('(prefers-color-scheme: dark)').matches;
   const cur = document.documentElement.dataset.theme || (dark ? 'dark' : 'light');
@@ -271,54 +309,79 @@ $('theme').addEventListener('click', () => {
 
 async function refresh() {
   const generation = ++refreshGeneration;
-  const [{ agents }, { nodes }, inventory] = await Promise.all([
-    api('/v1/agents'), api('/v1/nodes'),
-    api('/v1/schedules').catch((e) => { if (e instanceof AuthError) throw e; return { error: e.message }; }),
-  ]);
+  let loaded;
+  try {
+    loaded = await Promise.all([
+      api('/v1/agents'), api('/v1/nodes'),
+      api('/v1/schedules').catch((e) => { if (e instanceof AuthError) throw e; return { error: e.message }; }),
+    ]);
+  } catch (e) {
+    if (generation === refreshGeneration) throw e; // nobody waits for a superseded refresh, so its failure is not news
+    return;
+  }
   if (generation !== refreshGeneration) return;
+  const [{ agents }, { nodes }, inventory] = loaded;
   state.agents = agents.filter((a) => !a.retired_at);
   state.nodes = nodes;
   $('schedule-error').hidden = !inventory.error;
-  $('schedule-error').textContent = inventory.error ? `Could not refresh schedules. ${inventory.error} Retrying on the next update.` : '';
+  $('schedule-error').textContent = inventory.error ? `Could not refresh schedules: ${inventory.error}. Retrying on the next update.` : '';
   if (!inventory.error) state.schedules = inventory.schedules;
   renderSummary(); renderAgents();
-  renderScheduleFilters(); renderSchedules();
   if (state.selected) renderDetail();
-  if (state.view === 'schedules' && state.selectedSchedule) renderScheduleDetail();
-}
-// The event log pages forward from a seq; an agent's log is short, so read it to the end for its latest events.
-async function agentEvents(id) {
-  let next = 0, events = [];
-  for (let i = 0; i < 20; i++) {
-    const page = await api(`/v1/events?agent=${id}&since=${next}&limit=1000`);
-    events = [...events, ...page.events].slice(-50);
-    if (page.next === next || !page.events.length) break;
-    next = page.next;
+  // the schedule view is rebuilt when it is shown (setView); while hidden only its data is kept current
+  if (state.view === 'schedules') {
+    renderScheduleFilters(); renderSchedules();
+    if (state.selectedSchedule) renderScheduleDetail();
   }
-  return { events };
 }
-async function refreshHealth() {
+// Every refresh goes through here: a failure keeps what was last loaded on screen, says so, and the next one retries.
+async function update() {
+  const mine = run;
+  refreshHealth();
   try {
-    const r = await fetch('/health');
-    const hlt = r.ok ? await r.json() : null;
-    const el = $('health');
-    el.className = `pill s-${hlt ? hlt.status : 'unreachable'}`;
-    el.textContent = hlt ? `health ${hlt.status}${hlt.issues.length ? ` · ${hlt.issues.length} issue${hlt.issues.length > 1 ? 's' : ''}` : ''}` : 'health n/a';
-    el.title = hlt ? hlt.issues.map((i) => `${i.reason}${i.agent ? ` ${i.agent}` : ''}${i.node ? ` on ${i.node}` : ''}`).join('\n') : '/health answers only on the LAN and tailnet';
-  } catch { $('health').className = 'pill s-unreachable'; $('health').textContent = 'health n/a'; }
+    await refresh();
+    if (mine === run) $('problem').hidden = true;
+  } catch (e) {
+    if (e instanceof AuthError) return refused();
+    showProblem(`Could not refresh: ${e.message}. Showing what was last loaded; retrying on the next update.`);
+  }
 }
-let refreshTimer = null;
-const refreshSoon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => { refresh().catch(fatal); refreshHealth(); }, 400); };
+// /health needs no credential. Its issues are listed under the header when the pill is pressed, so reading them
+// needs no hover.
+async function refreshHealth() {
+  let health = null;
+  try {
+    const r = await fetch(at('/health'));
+    if (r.ok) health = await r.json();
+  } catch { /* shown as n/a */ }
+  const issues = Array.isArray(health?.issues) ? health.issues : [];
+  const el = $('health');
+  el.className = `pill s-${health ? health.status : 'unreachable'}`;
+  el.textContent = health ? `health ${health.status}${issues.length ? ` · ${issues.length} issue${issues.length > 1 ? 's' : ''}` : ''}` : 'health n/a';
+  $('health-issues').replaceChildren(...(!health ? [h('li', {}, '/health did not answer.')] : !issues.length ? [h('li', {}, 'No issues.')] :
+    issues.map((i) => h('li', {}, `${i.reason}${i.agent ? ` ${i.agent}` : ''}${i.node ? ` on ${i.node}` : ''}${i.detail_reason ? `: ${i.detail_reason}` : ''}`))));
+}
+// A burst of events gets one refresh: 400 ms after the last event, and at most 2 s after the first.
+function refreshSoon() {
+  const now = Date.now();
+  if (refreshTimer === null) refreshDeadline = now + 2000;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => { refreshTimer = null; update(); }, Math.max(0, Math.min(400, refreshDeadline - now)));
+}
 
-// /v1/stream is SSE; fetch, not EventSource, so the token can go in a header
+// /v1/stream is SSE; fetch, not EventSource, so the token can go in a header. One loop per session: stop() ends it,
+// and each attempt's response is released before the next one starts.
 async function follow() {
+  const mine = run;
   let delay = 1000;
-  for (;;) {
+  while (mine === run) {
     const ctl = new AbortController(); state.stream = ctl;
     try {
-      const since = state.lastSeq ?? '';
-      const r = await fetch(`/v1/stream${since !== '' ? `?since=${since}` : ''}`, { headers: authHeaders(), signal: ctl.signal });
-      if (r.status === 401 || r.status === 403) return showSignin(state.tailscale ? 'The server no longer accepts your Tailscale login.' : 'The server no longer accepts this token.');
+      const r = await fetch(at(`/v1/stream${state.lastSeq != null ? `?since=${state.lastSeq}` : ''}`), { headers: authHeaders(), signal: ctl.signal });
+      if (r.status === 401) {
+        if (mine === run) showSignin(state.tailscale ? 'The server no longer accepts your Tailscale login.' : 'The server no longer accepts this token.');
+        return;
+      }
       if (!r.ok || !r.body) throw new Error(`stream HTTP ${r.status}`);
       setLive('live', 'ok');
       delay = 1000;
@@ -330,14 +393,11 @@ async function follow() {
         buf += value;
         let i;
         while ((i = buf.indexOf('\n\n')) >= 0) {
-          const block = buf.slice(0, i); buf = buf.slice(i + 2);
-          const data = block.split('\n').filter((l) => l.startsWith('data: ')).map((l) => l.slice(6)).join('\n');
-          if (data) onEvent(JSON.parse(data));
+          onFrame(buf.slice(0, i)); buf = buf.slice(i + 2);
         }
       }
-    } catch (e) {
-      if (ctl.signal.aborted) return;
-    }
+    } catch { /* dropped, or aborted by stop(): the check below tells which */ } finally { ctl.abort(); }
+    if (mine !== run) return;
     setLive('reconnecting', 'reconnecting');
     await new Promise((r) => setTimeout(r, delay));
     delay = Math.min(delay * 2, 30000);
@@ -350,6 +410,21 @@ function onEvent(e) {
   state.lastSeq = e.seq;
   addEvent(e, true);
   if (AGENT_EVENTS.test(e.type) || e.type.startsWith('node_') || e.type.startsWith('schedule_')) refreshSoon();
+}
+// One SSE frame. Log events carry their type in `event:` and a seq; `usage` frames are live token deltas with neither,
+// which this page does not show. A frame that is not a log event is skipped, never taken for a dropped connection.
+function onFrame(block) {
+  let event = 'message';
+  const data = [];
+  for (const line of block.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+  }
+  if (event === 'usage' || !data.length) return;
+  try {
+    const e = JSON.parse(data.join('\n'));
+    if (Number.isInteger(e?.seq) && typeof e.type === 'string') onEvent(e);
+  } catch (err) { console.error(err); }
 }
 
 function renderSummary() {
@@ -375,7 +450,7 @@ function setView(view) {
   $('agent-inventory').hidden = $('agent-selection').hidden = $('summary').hidden = view !== 'agents';
   $('schedule-inventory').hidden = $('schedule-selection').hidden = $('schedule-summary').hidden = view !== 'schedules';
   if (view === 'schedules') {
-    renderSchedules();
+    renderScheduleFilters(); renderSchedules();
     if (state.selectedSchedule) renderScheduleDetail();
   }
 }
@@ -565,11 +640,11 @@ async function renderScheduleDetail() {
     if (keep) [pre.scrollTop, pre.scrollLeft] = keep;
   } catch (e) {
     if (generation !== scheduleDetailGeneration || state.selectedSchedule !== id || state.view !== 'schedules') return;
-    if (e instanceof AuthError) return fatal(e);
+    if (e instanceof AuthError) return refused();
     if (e.status === 404) {
       state.schedules = state.schedules.filter((s) => s.id !== id);
       clearScheduleSelection(); renderSchedules(); refreshSoon();
-    } else panel.replaceChildren(h('div', { class: 'empty error' }, `Could not load this schedule. ${e.message} Retrying on the next update.`));
+    } else panel.replaceChildren(h('div', { class: 'empty error' }, `Could not load this schedule: ${e.message}. Retrying on the next update.`));
   }
 }
 
@@ -585,16 +660,18 @@ function renderAgents() {
   const sorted = [...shown].sort((a, b) => recent(a.last_active_at, b.last_active_at) || a.name.localeCompare(b.name));
   const spaces = [...new Set(sorted.map((a) => a.space_slug))].map((sp) => [sp, sorted.filter((a) => a.space_slug === sp)])
     .sort(([sa, [a]], [sb, [b]]) => recent(a.last_active_at, b.last_active_at) || sa.localeCompare(sb));
+  // the rows are rebuilt on every refresh: remember which control had the keyboard focus and give it back
+  const active = $('agents').contains(document.activeElement) ? document.activeElement : null;
+  const focus = active && { agent: active.closest('li')?.dataset.agent, href: active.getAttribute('href') };
   $('agents').replaceChildren(...spaces.map(([sp, rows]) => {
     return h('div', { class: 'space' },
       h('h2', {}, sp, h('span', { class: 'meta', style: 'text-transform:none;letter-spacing:0;font-weight:400' }, `${rows.length}`)),
-      h('ul', { class: 'rows panel' }, rows.map((a) => h('li', {
-        tabindex: '0', role: 'button', 'aria-selected': String(state.selected === a.id),
-        onclick: () => select(a.id), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(a.id); } },
-      },
+      // A click anywhere on a row selects it; for the keyboard and screen readers the name is the button, and the
+      // row's links stay outside it.
+      h('ul', { class: 'rows panel' }, rows.map((a) => h('li', { 'data-agent': a.id, class: state.selected === a.id ? 'selected' : null, onclick: () => select(a.id) },
       h('div', {}, pill(a.status.replace('_', ' '), a.status),
         a.status === 'working' ? h('div', { class: 'meta' }, 'active now') : a.last_active_at ? h('div', { class: 'meta', title: a.last_active_at }, ago(a.last_active_at)) : null),
-      h('div', {}, h('div', { class: 'name' }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`,
+      h('div', {}, h('button', { class: 'name', type: 'button', 'aria-pressed': String(state.selected === a.id) }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`,
         a.reports_to ? h('br') : null, a.reports_to ? `reports to ${reportsTo(a.reports_to)}` : null),
         h('div', { class: 'meta' }, `Last reported: ${modelText(a)}`),
         h('div', { class: 'meta' }, `Effort (last reported): ${effortText(a.inference?.effort)}`)),
@@ -602,29 +679,37 @@ function renderAgents() {
       h('div', { class: 'chips' }, (a.channels || []).map((c) => h('span', { class: `chip s-${c.state}`, title: `${c.source} ${c.type}: ${c.state}` }, `${c.type} ${c.state}`)),
         // the agent's links (from its node's [links]); a click opens the link, not the agent's detail
         Object.entries(a.links || {}).map(([name, url]) => h('a', { class: 'chip', href: url, target: '_blank', rel: 'noopener noreferrer', title: url,
-          onclick: (e) => e.stopPropagation(), onkeydown: (e) => e.stopPropagation() }, `${name} ↗`)),
+          onclick: (e) => e.stopPropagation() }, `${name} ↗`)),
         // herdr's display-only workspace tokens, as plain text (icon-font glyphs as they are)
         (a.tokens || []).map((t) => h('span', { class: 'meta', title: `${t.source} ${t.name}` }, t.text)))))));
   }));
+  if (focus) {
+    const row = [...$('agents').querySelectorAll('li')].find((li) => li.dataset.agent === focus.agent);
+    const link = focus.href && row && [...row.querySelectorAll('a')].find((el) => el.getAttribute('href') === focus.href);
+    (link || row?.querySelector('button'))?.focus({ preventScroll: true });
+  }
 }
 
 function select(id) {
   state.selected = id;
   renderAgents();
   renderDetail();
-  if (matchMedia('(max-width: 900px)').matches) $('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (matchMedia('(max-width: 900px)').matches) $('detail').scrollIntoView({
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start',
+  });
 }
 
 async function renderDetail() {
+  const generation = ++detailGeneration;
   const a = state.agents.find((x) => x.id === state.selected);
   if (!a) return $('detail').replaceChildren(h('div', { class: 'empty' }, 'That agent is gone (retired?).'));
   const [contact, ev, full] = await Promise.all([
-    // 409 no_channel: not running and no configured channel, shown as such below
-    api(`/v1/agents/${a.id}/contact`).catch((e) => (e.status === 409 ? { channels: [] } : { channels: [], error: e.message })),
-    agentEvents(a.id).catch(() => ({ events: [] })),
+    // 409 no_channel: not running and no configured channel; 403: the caller may see the agent but not contact it
+    api(`/v1/agents/${a.id}/contact`).catch((e) => (e.status === 409 ? { channels: [] } : e.status === 403 ? { channels: [], forbidden: true } : { channels: [], error: e.message })),
+    api(`/v1/events?agent=${a.id}&order=desc&limit=12`).catch((e) => ({ events: [], error: e.message })), // newest first
     api(`/v1/agents/${a.id}`).catch((e) => ({ error: e.message })),
   ]);
-  if (state.selected !== a.id) return;
+  if (generation !== detailGeneration) return; // a newer request for this panel is under way or has answered
   // keep the JSON block's scroll position across refreshes of the same agent
   const old = $('detail').querySelector('.json pre');
   const keep = old && old.dataset.id === a.id ? [old.scrollTop, old.scrollLeft] : null;
@@ -657,10 +742,12 @@ async function renderDetail() {
     ),
     h('h2', {}, 'How to reach it'),
     contact.error ? h('div', { class: 'error' }, contact.error) : null,
+    contact.forbidden ? h('div', { class: 'meta' }, 'Channels and the commands to reach this agent need the member role; your access lets you see it only.') : null,
     (contact.channels || []).map((c) => channelView(c)),
-    !contact.error && !(contact.channels || []).length ? h('div', { class: 'meta' }, 'No channel: the agent is not running and has no configured channel.') : null,
+    !contact.error && !contact.forbidden && !(contact.channels || []).length ? h('div', { class: 'meta' }, 'No channel: the agent is not running and has no configured channel.') : null,
     h('h2', { style: 'margin-top:12px' }, 'Recent events'),
-    h('ul', { class: 'events panel' }, ev.events.slice(-12).reverse().map((e) => eventRow(e))),
+    ev.error ? h('div', { class: 'error' }, ev.error) : null,
+    h('ul', { class: 'events panel' }, ev.events.map((e) => eventRow(e))),
     h('div', { class: 'json' },
       h('div', { class: 'head' }, h('h2', { id: 'json-h' }, 'Full record (GET /v1/agents/:id → agent)'),
         json == null ? null : h('button', { type: 'button', onclick: (e) => copyText(json, e.target, 'Copy') }, 'Copy')),
@@ -672,16 +759,17 @@ async function renderDetail() {
 
 // clipboard API needs a secure context; plain-http pages (Tailscale hostnames) fall back to execCommand
 async function copyText(text, btn, label) {
+  let copied = true;
   try { await navigator.clipboard.writeText(text); } catch {
     const ta = h('textarea', { readonly: '', style: 'position:fixed;top:0;left:0;opacity:0' });
     ta.value = text;
     document.body.append(ta);
     ta.select();
-    document.execCommand('copy');
+    copied = document.execCommand('copy');
     ta.remove();
     btn.focus();
   }
-  btn.textContent = 'Copied';
+  btn.textContent = copied ? 'Copied' : 'Not copied';
   setTimeout(() => { btn.textContent = label; }, 1200);
 }
 
@@ -692,17 +780,26 @@ function reportsTo(r, detail = false) {
   return r.type === 'person' ? `${r.name} (person)` : `${r.name} (${r.space}${r.retired ? ', retired' : ''})`;
 }
 
+const shell = (argv) => argv.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(' ');
+const isArgv = (v) => Array.isArray(v) && v.length > 0 && v.every((w) => typeof w === 'string');
+// The commands a node described for a channel, as lines to paste into a shell (as bin/rostr prints them). Behind a
+// remote prefix (ssh <target>) the whole command is one quoted argument: ssh joins its arguments with spaces and the
+// remote shell parses the result again. Entries that are not a list of words are skipped; with an unusable prefix
+// nothing is shown, since without it a remote command would read as a local one.
+function commandLines(commands) {
+  if (commands === null || typeof commands !== 'object' || Array.isArray(commands)) return [];
+  const { remote_prefix: prefix, ...named } = commands;
+  if (prefix !== undefined && !isArgv(prefix)) return [];
+  return Object.entries(named).filter(([, argv]) => isArgv(argv))
+    .map(([k, argv]) => [k, prefix ? shell([...prefix, shell(argv)]) : shell(argv)]);
+}
 function channelView(c) {
-  const cmds = c.display?.commands || {};
-  const prefix = cmds.remote_prefix ? `${cmds.remote_prefix.join(' ')} ` : '';
-  const shell = (argv) => argv.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(' ');
-  const lines = Object.entries(cmds).filter(([k]) => k !== 'remote_prefix').map(([k, argv]) => [k, prefix + shell(argv)]);
   return h('div', { class: 'channel' },
     h('div', { class: 'head' }, h('b', { class: 'name' }, c.type), pill(c.state, c.state), h('span', { class: 'meta' }, `${c.source} · checked ${ago(c.verified_at)}`)),
     h('div', { class: 'meta' }, c.display?.text || JSON.stringify(c.config)),
     c.reason ? h('div', { class: 'error' }, c.reason) : null,
-    lines.map(([k, line]) => h('div', { class: 'cmd' }, h('pre', { title: k }, line),
-      h('button', { type: 'button', onclick: (e) => { navigator.clipboard?.writeText(line); e.target.textContent = 'Copied'; setTimeout(() => { e.target.textContent = k; }, 1200); } }, k))),
+    commandLines(c.display?.commands).map(([k, line]) => h('div', { class: 'cmd' }, h('pre', { title: k }, line),
+      h('button', { type: 'button', onclick: (e) => copyText(line, e.currentTarget, k) }, k))),
   );
 }
 
@@ -742,27 +839,35 @@ function addEvent(e, fresh) {
   while (list.children.length > 100) list.lastElementChild.remove();
 }
 
-function fatal(e) {
-  if (e instanceof AuthError) return showSignin(state.tailscale ? 'Your Tailscale login was refused. Paste a token instead.' : 'This token was refused. Paste a current one.');
-  console.error(e);
-}
-
+// One session at a time: stop() ends the previous one's timers and stream. A server that does not answer is shown
+// with a retry (2 s, doubling to 30 s), never a blank page; polling and the stream start whatever the first refresh does.
 async function start(me) {
+  stop();
+  const mine = run;
+  $('signin').hidden = true; $('signout').hidden = state.tailscale;
   try {
     me = me || await api('/v1/me');
-    $('me').textContent = `signed in as ${me.principal.name}${state.tailscale ? ` (Tailscale ${me.tailscale_login})` : ''}`;
-    $('signin').hidden = true; $('app').hidden = false; $('signout').hidden = state.tailscale;
-    await refresh();
-    refreshHealth();
-    follow();
-    setInterval(() => { refresh().catch(fatal); refreshHealth(); }, 10000); // fresh last_seen_at; re-renders "… ago" times
-  } catch (e) { fatal(e); }
+  } catch (e) {
+    if (mine !== run) return;
+    if (e instanceof AuthError || e.status === 403) return refused();
+    showProblem(`Could not load rostr: ${e.message}. Retrying in ${retryDelay / 1000} s.`);
+    retryTimer = setTimeout(start, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 30000);
+    return;
+  }
+  if (mine !== run) return;
+  retryDelay = 2000;
+  $('me').textContent = `signed in as ${me.principal.name}${state.tailscale ? ` (Tailscale ${me.tailscale_login})` : ''}`;
+  $('problem').hidden = true; $('app').hidden = false;
+  update();
+  follow();
+  pollTimer = setInterval(update, 10000); // fresh last_seen_at; re-renders "… ago" times
 }
 
 // Through `tailscale serve`, the server knows who this is without a token: no prompt, nothing stored.
 async function tailscaleMe() {
   try {
-    const r = await fetch('/v1/me');
+    const r = await fetch(at('/v1/me'));
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }
@@ -774,8 +879,14 @@ $('view-schedules').addEventListener('click', () => setView('schedules'));
 for (const id of ['schedule-search', 'schedule-source', 'schedule-location', 'schedule-attention']) {
   $(id).addEventListener(id === 'schedule-search' ? 'input' : 'change', renderSchedules);
 }
+// A link may carry a token in its fragment (#token=rostr_…; a fragment is never sent to a server). It leaves the
+// address bar at once, and replaces a different stored token only when the user agrees.
 const fromHash = new URLSearchParams(location.hash.slice(1)).get('token');
-if (fromHash) { localStorage.setItem(KEY, fromHash); history.replaceState(null, '', location.pathname); }
+if (fromHash) {
+  history.replaceState(null, '', location.pathname + location.search);
+  const stored = localStorage.getItem(KEY);
+  if (!stored || stored === fromHash || confirm('This link carries a rostr token that differs from the one stored in this browser. Replace the stored token with it?')) localStorage.setItem(KEY, fromHash);
+}
 (async () => {
   const me = fromHash ? null : await tailscaleMe();
   if (me) { state.tailscale = true; return start(me); }

@@ -173,10 +173,17 @@ test('readToken trims the token file and explains a missing one', () => {
   assert.equal(readToken({ token_file: tokenFile }), 'rostr_abc');
 });
 
-test('timings: the harness knobs ROSTR_IDLE_PASS_MS, ROSTR_HOLD_MS, ROSTR_DETECT_POLL_MS; unset leaves the default; a non-positive or non-integer value is an error', () => {
-  assert.deepEqual(timings({}), { idlePassMs: undefined, holdMs: undefined, detectPollMs: undefined });
-  assert.deepEqual(timings({ ROSTR_IDLE_PASS_MS: '5000', ROSTR_HOLD_MS: '5000', ROSTR_DETECT_POLL_MS: '500' }), { idlePassMs: 5000, holdMs: 5000, detectPollMs: 500 });
-  assert.deepEqual(timings({ ROSTR_HOLD_MS: '' }), { idlePassMs: undefined, holdMs: undefined, detectPollMs: undefined });
-  assert.throws(() => timings({ ROSTR_IDLE_PASS_MS: '0', ROSTR_HOLD_MS: '5s', ROSTR_DETECT_POLL_MS: '1.5' }),
-    /ROSTR_IDLE_PASS_MS must be a positive whole number of milliseconds, ROSTR_HOLD_MS must be .*, ROSTR_DETECT_POLL_MS must be/);
+test('timings: the harness knobs ROSTR_IDLE_PASS_MS, ROSTR_HOLD_MS, ROSTR_DETECT_POLL_MS, ROSTR_DESIRED_WAIT_MS; unset leaves the default; a non-positive or non-integer value is an error', () => {
+  const unset = { idlePassMs: undefined, holdMs: undefined, detectPollMs: undefined, desiredWaitMs: undefined };
+  assert.deepEqual(timings({}), unset);
+  assert.deepEqual(timings({ ROSTR_IDLE_PASS_MS: '5000', ROSTR_HOLD_MS: '5000', ROSTR_DETECT_POLL_MS: '500', ROSTR_DESIRED_WAIT_MS: '3000' }),
+    { idlePassMs: 5000, holdMs: 5000, detectPollMs: 500, desiredWaitMs: 3000 });
+  assert.deepEqual(timings({ ROSTR_HOLD_MS: '' }), unset);
+  assert.throws(() => timings({ ROSTR_IDLE_PASS_MS: '0', ROSTR_HOLD_MS: '5s', ROSTR_DETECT_POLL_MS: '1.5', ROSTR_DESIRED_WAIT_MS: '-1' }),
+    /ROSTR_IDLE_PASS_MS must be a positive whole number of milliseconds, ROSTR_HOLD_MS must be .*, ROSTR_DETECT_POLL_MS must be .*, ROSTR_DESIRED_WAIT_MS must be/);
+});
+
+test('a TOML syntax error names the file it is in', () => {
+  const file = write('server = "https://rostr.example.net"\nnode_id = \n');
+  assert.throws(() => loadConfig(file), (e) => e.message.startsWith(`${file}: `) && /TOML/.test(e.message));
 });

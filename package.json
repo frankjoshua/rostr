@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "Agent registry, reconciler and address book for herdr-hosted coding agents",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/frankjoshua/rostr.git" },
+  "engines": { "node": ">=22" },
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",

@@ -15,9 +15,12 @@ function reject(socket, status, text) {
   socket.destroy();
 }
 
+// A report of a few hundred agents is well under 1 MiB; ws's own default would let one node make the server parse 100 MiB.
+const MAX_FRAME = 8 << 20;
+
 // The node connection (spec §8.2). auth(req) → resolvePrincipal result or null.
 function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME });
   const conns = new Map(); // nodeId → ws (the current connection only)
 
   function push(nodeId) {
@@ -33,6 +36,10 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
     queueMicrotask(() => { due.delete(nodeId); push(nodeId); });
   }
   const unsubscribe = model.subscribe((e) => {
+    // A revoked node token loses its connection at once, not at its next frame.
+    if (e.type === 'credential_revoked') {
+      for (const ws of conns.values()) if (ws.credentialId === e.data?.credential_id) closeWith(ws, 'revoked', 'token revoked or principal disabled');
+    }
     if (!PUSH_TYPES.has(e.type)) return;
     schedule(e.node_id);
     schedule(e.data?.changes?.node_id?.old);
@@ -53,7 +60,11 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
         model.nodeConnected(nodeId, frame);
         ws.helloDone = true;
         return push(nodeId);
-      case 'report': return model.applyReport(nodeId, frame);
+      case 'report':
+        if (frame.report_id != null && (!Number.isSafeInteger(frame.report_id) || frame.report_id < 1)) return closeWith(ws, 'bad_frame', 'invalid report_id');
+        model.applyReport(nodeId, frame);
+        if (frame.report_id != null) ws.send(JSON.stringify({ type: 'report_ack', report_id: frame.report_id }));
+        return undefined;
       case 'ack': return model.touchNode(nodeId);
       default: return closeWith(ws, 'bad_frame', `unknown frame type ${frame?.type}`);
     }
@@ -64,12 +75,16 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
     const previous = conns.get(nodeId);
     conns.set(nodeId, ws);
     if (previous) previous.close(CLOSE_REPLACED, 'replaced');
+    ws.credentialId = who.credential.id;
     ws.lastPong = Date.now();
     ws.on('pong', () => { ws.lastPong = Date.now(); });
+    // ws reports protocol violations and oversized frames here and then closes; unheard, the event would end the server.
+    ws.on('error', (e) => console.error(`node ${nodeId} socket error: ${e.message}`));
     ws.on('message', (raw) => {
+      if (conns.get(nodeId) !== ws) return; // replaced: its late frames are not this node's word any more
       try { onFrame(ws, nodeId, who.credential.id, raw.toString()); } catch (e) {
         console.error('node frame failed', e);
-        closeWith(ws, 'bad_frame', e.message);
+        closeWith(ws, 'bad_frame', 'the frame could not be applied');
       }
     });
     ws.on('close', () => {
@@ -80,10 +95,18 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
   }
 
   httpServer.on('upgrade', (req, socket, head) => {
-    if (new URL(req.url, 'http://rostr').pathname !== '/v1/node') return reject(socket, 404, 'Not Found');
-    const who = auth(req);
-    if (!who || who.principal.type !== 'node') return reject(socket, 401, 'Unauthorized');
-    return wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, who));
+    socket.on('error', () => {});
+    try {
+      if (!URL.canParse(req.url, 'http://rostr')) return reject(socket, 400, 'Bad Request');
+      if (new URL(req.url, 'http://rostr').pathname !== '/v1/node') return reject(socket, 404, 'Not Found');
+      const who = auth(req);
+      if (!who || who.principal.type !== 'node') return reject(socket, 401, 'Unauthorized');
+      if (!model.scopeAllows(who, 'manage')) return reject(socket, 403, 'Forbidden');
+      return wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, who));
+    } catch (e) {
+      console.error('node upgrade failed', e);
+      return reject(socket, 500, 'Internal Server Error');
+    }
   });
 
   // Ping every interval; a connection that has not answered for two intervals is dropped.

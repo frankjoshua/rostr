@@ -3,6 +3,8 @@
 // state to reconcile input, report frames and the unsent buffer. No I/O; node/loop.js composes them with
 // herdr, the server link and the state files.
 const { assignHerdrNames } = require('../shared/names');
+const { isKind } = require('../shared/kinds');
+const { cleanCwd, cleanSession } = require('../shared/clean');
 const { CHANNEL_TYPES, getChannelType } = require('./channels');
 const { keyOf } = require('./usage');
 const { fillLink } = require('../shared/links');
@@ -10,16 +12,22 @@ const { cleanInference } = require('../shared/inference');
 
 const REFUSAL_REPEAT_MS = 30 * 60_000;             // keeps /health's "launch_refused in the last hour" true while it lasts
 const MAX_PENDING_RESULTS = 500;                   // bound the unsent buffer while the server is unreachable
+// Usage items one report carries (about 300 bytes each): the server closes a frame over 8 MiB, and a report that
+// big would be sent again on every reconnect. The rest stay pending and go with the following reports.
+const MAX_REPORT_USAGE = 2000;
 
 // spec §6.3 step 2. desiredFrame = the cached `desired` frame; cfg = loadConfig(); localBindings = bindings.json.
 // Returns reconcile's input plus the refusals to report. Refused agents are left out of reconcile entirely:
-// this computer never acts for a space it did not accept or a profile it does not have.
+// this computer never acts for a space it did not accept, a profile it does not have or a kind it does not know
+// (a newer server's). Folders and session references are cleaned as herdr's are (node/observe.js), so the two
+// compare equal however the server spelled them, and a session never reads as an option of the agent's command.
 function buildInput(desiredFrame, cfg, observed, localBindings) {
   const accepted = new Set(cfg.accepted_spaces);
   const runnable = [], refused = [];
   for (const a of desiredFrame.agents) {
     const why = !accepted.has(a.space_slug) ? { reason: 'space_not_accepted', space: a.space_slug }
-      : !Object.hasOwn(cfg.profiles, a.profile) ? { reason: 'unknown_profile', profile: a.profile } : null;
+      : !Object.hasOwn(cfg.profiles, a.profile) ? { reason: 'unknown_profile', profile: a.profile }
+      : !isKind(a.kind) ? { reason: 'unknown_kind', kind: a.kind } : null;
     if (!why) runnable.push(a);
     else if (a.enabled) refused.push({ agent_id: a.id, type: 'launch_refused', detail: why });
   }
@@ -37,8 +45,8 @@ function buildInput(desiredFrame, cfg, observed, localBindings) {
     const name = names.get(a.id);
     const profile = cfg.profiles[a.profile];
     return {
-      id: a.id, name, kind: a.kind, cwd: a.cwd, workspace_label: a.workspace_label || name,
-      session_id: a.session_id ?? null, resume: a.resume, enabled: a.enabled,
+      id: a.id, name, kind: a.kind, cwd: cleanCwd(a.cwd) ?? a.cwd, workspace_label: a.workspace_label || name,
+      session_id: cleanSession(a.session_id), resume: a.resume, enabled: a.enabled,
       launch: profile.argv, env: profile.env,
     };
   });
@@ -127,7 +135,7 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, revi
     channel_changes: channelChanges,
     agent_changes: agentChanges,
     results: pending.results.slice(),
-    usage: Object.values(pending.usage || {}),
+    usage: Object.values(pending.usage || {}).slice(0, MAX_REPORT_USAGE),
   };
 }
 
@@ -167,4 +175,4 @@ function helloFrame(cfg, versions, lastRevision) {
   };
 }
 
-module.exports = { buildInput, markExited, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame };
+module.exports = { buildInput, markExited, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame, MAX_REPORT_USAGE };

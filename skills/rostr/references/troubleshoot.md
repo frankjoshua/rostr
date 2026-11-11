@@ -14,10 +14,12 @@ One client loop runs per herdr session that has a node config. Its state directo
 
 (`$XDG_STATE_HOME` replaces `~/.local/state` when set.) In it:
 
-- `loop.log`: what the loop did (`connected to …`, passes, launches, errors). Read it first.
-- `loop.pid`: `{pid, socket, since}` of the running loop.
+- `loop.log`: what the loop did (`connected to …`, passes, launches, errors). Read it first. An older part
+  is in `loop.log.1` (set aside when a loop starts and the log is over 5 MiB).
+- `loop.pid`: `{pid, socket, since}` of the running loop; `loop.lock` holds the SQLite process lock that prevents two starters from taking over a stale pidfile together.
 - `desired.json` (what the server wants here), `bindings.json` (agent → pane), `backoff.json` (launch
-  retries and 20 s holds), `report.json` (results not yet sent), `usage.json` (read positions in session files).
+  retries, 20 s holds and the pane of a launch herdr never detected), `report.json` (results not yet sent),
+  `usage.json` (read positions in session files).
 - `closed-panes.json` and `exited-agents.json`: hand closes and ended programs waiting for the server to
   confirm the retire; `released-panes.json`, `removed-worktrees.json`, `attachments.json`, `turned-off.json`.
 
@@ -56,7 +58,7 @@ foreground for debugging, and refuses when one already runs.
 | `conflict` | one agent in two panes | `rostr get /v1/nodes/<id>` → `conflicts`; tell the user, do not close panes |
 | `node_stale` | a node disconnected or silent for 90 s | that computer's `loop.log`; is its loop running? |
 | `node_offline` | a node silent for 10 min with enabled agents (`critical`) | the computer, its herdr, its loop |
-| `launch_refused` | the computer does not accept the agent's space | `accepted_spaces` in its `node.toml` |
+| `launch_refused` | the computer does not accept the agent's space, has no such profile, or does not know its kind (`reason` in the event: `space_not_accepted`, `unknown_profile`, `unknown_kind`) | `accepted_spaces` and `[profiles.*]` in its `node.toml`; an older client for a new kind |
 | `channel_not_attached` | a configured channel of a running agent not attached for > 5 min, or failed | `detail_reason`; Buzz below |
 
 A node with `may_sleep = true` (a laptop) is not counted stale or offline, nor its agents missing, while it
@@ -64,11 +66,13 @@ is away.
 
 ## `launch_failed`
 
-`rostr get '/v1/events?agent=X&limit=1000'` shows `launch_failed` with `data.error` and `data.retry_at`.
+`rostr get '/v1/events?agent=X&order=desc&limit=50'` (newest first) shows `launch_failed` with `data.error` and `data.retry_at`.
 The client retries with backoff: 30 s, doubling up to 10 min, kept across loop restarts in `backoff.json`;
 a forced pass does not skip the wait. Usual causes: a profile name not in this computer's `node.toml`, a
 folder that does not exist, the agent not detected by herdr within 90 s (is herdr's integration for that
-kind installed?). Fix the cause; the next attempt at `retry_at` picks it up.
+kind installed? does the agent's `kind` match the program its profile starts?). A program herdr never detected
+stays in its pane and is not started a second time while that pane is busy: quit it or close the pane. Fix
+the cause; the next attempt at `retry_at` picks it up.
 
 ## Buzz channels
 

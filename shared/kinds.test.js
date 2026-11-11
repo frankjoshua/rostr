@@ -9,8 +9,6 @@ test('kinds table has claude, codex, pi, omp with resume args', () => {
   assert.deepEqual(KINDS.omp.resumeArgs('x'), ['--resume=x']);
   assert.equal(KINDS.claude.herdrKind, 'claude');
   assert.equal(KINDS.omp.herdrKind, 'omp');
-  assert.equal(KINDS.claude.sessionSource, 'herdr:claude');
-  assert.equal(KINDS.omp.sessionSource, 'herdr:omp');
 });
 
 test('isKind accepts table rows only', () => {

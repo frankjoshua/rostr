@@ -3,12 +3,16 @@ const { fail } = require('./errors');
 
 const ROLES = new Set(['main', 'advisor', 'subagent', 'helper']);
 const TOKENS = ['input', 'output', 'cache_read', 'cache_write', 'reasoning'];
-// Grouping keys of GET /v1/usage and the usage column each reads (agent and space come from the agent row).
-const BY = { agent: null, space: null, node: 'node_id', role: 'role', name: 'name', model: 'model', hour: 'hour', session: 'session' };
+// Grouping keys of GET /v1/usage and the column each groups by (u: the bucket, a: its agent).
+const BY = { agent: 'u.agent_id', space: 'a.space_id', node: 'u.node_id', role: 'u.role', name: 'u.name', model: 'u.model', hour: 'u.hour', session: 'u.session' };
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
+const MAX_GROUPS = 10_000;
+const METRICS_REUSE_MS = 60_000;
+// No bucket holds more tokens than this, so SQLite's 64-bit SUM over any number of buckets a server can hold stays exact.
+const MAX_COUNT = 2 ** 40;
 const isoHour = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
-const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
+const isCount = (v) => Number.isSafeInteger(v) && v >= 0 && v <= MAX_COUNT;
 const isCost = (v) => v == null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
 const isLabel = (v) => v == null || typeof v === 'string';
 
@@ -36,6 +40,8 @@ function compareKeys(a, b) {
 function usageModel(ctx) {
   const { db, now, clock, m } = ctx;
   const listeners = new Set();
+  let totals = [];
+  let totalsAt = -Infinity;
   const KEY = 'agent_id = @agent_id AND session = @session AND role = @role AND name = @name AND model = @model AND hour = @hour';
 
   // Inside applyReport's transaction. Upserts the items of the node's own live agents (`agents`: id → row)
@@ -96,40 +102,39 @@ function usageModel(ctx) {
     if (!by.length || by.some((k) => !Object.hasOwn(BY, k))) fail('bad_request', `by must be a comma list of ${Object.keys(BY).join(', ')}`);
     const spaceId = q.space ? m.spaceRow(q.space)?.id ?? fail('not_found', `unknown space ${q.space}`) : null;
     const agentId = q.agent ? m.resolveRef(caller, q.agent).id : null;
-    const cols = by.map((k) => BY[k]).filter(Boolean);
-    const rows = db.prepare(`SELECT u.agent_id ${cols.map((c) => `, u.${c}`).join('')},
+    // Only the buckets of agents the caller may see are summed, so hidden agents neither show nor count towards the cap.
+    // `+u.agent_id` keeps the search on the hour index: the window, not an agent's whole history, bounds what is read.
+    const agents = new Map(db.prepare(`SELECT * FROM agents a WHERE (@space IS NULL OR a.space_id = @space) AND (@agent IS NULL OR a.id = @agent)
+      AND EXISTS (SELECT 1 FROM usage u WHERE u.agent_id = a.id)`).all({ space: spaceId, agent: agentId })
+      .filter((a) => m.canDo(caller, 'see', m.agentTarget(a))).map((a) => [a.id, a]));
+    const rows = db.prepare(`SELECT ${by.map((k, i) => `${BY[k]} k${i}`).join(', ')},
       ${TOKENS.map((k) => `SUM(u.${k}) ${k}`).join(', ')}, TOTAL(u.cost) cost, SUM(u.cost IS NULL) unpriced
       FROM usage u JOIN agents a ON a.id = u.agent_id
-      WHERE u.hour >= @from AND u.hour < @to AND (@space IS NULL OR a.space_id = @space) AND (@agent IS NULL OR u.agent_id = @agent)
+      WHERE u.hour >= @from AND u.hour < @to AND +u.agent_id IN (SELECT value FROM json_each(@agents))
         AND (@node IS NULL OR u.node_id = @node OR u.node_id IN (SELECT id FROM nodes WHERE name = @node))
-      GROUP BY u.agent_id ${cols.map((c) => `, u.${c}`).join('')}`)
-      .all({ from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), space: spaceId, agent: agentId, node: q.node || null });
-
-    const agentOf = new Map();
-    const agent = (id) => {
-      if (!agentOf.has(id)) { const a = m.agentRow(id); agentOf.set(id, m.canDo(caller, 'see', m.agentTarget(a)) ? a : null); }
-      return agentOf.get(id);
-    };
-    const groups = new Map();
-    for (const r of rows) {
-      const a = agent(r.agent_id);
-      if (!a) continue;
+      GROUP BY ${by.map((_, i) => `k${i}`).join(', ')} LIMIT ${MAX_GROUPS + 1}`)
+      .all({ from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), agents: JSON.stringify([...agents.keys()]), node: q.node || null });
+    if (rows.length > MAX_GROUPS) {
+      fail('bad_request', `more than ${MAX_GROUPS} groups: narrow from and to, filter by space, agent or node, or group by fewer keys`);
+    }
+    // Names for the ids the rows carry, read once for the page.
+    const named = (table, column) => new Map(db.prepare(`SELECT id, ${column} name FROM ${table}`).all().map((r) => [r.id, r.name]));
+    const spaces = by.includes('space') ? named('spaces', 'slug') : null;
+    const nodes = by.includes('node') ? named('nodes', 'name') : null;
+    const out = rows.map((r) => {
       const keys = {};
       const order = [];
-      for (const k of by) {
-        if (k === 'agent') { keys.agent_id = a.id; keys.agent = a.name; order.push(a.name, a.id); }
-        else if (k === 'space') { keys.space = m.spaceRow(a.space_id).slug; order.push(keys.space); }
-        else if (k === 'node') { keys.node_id = r.node_id; keys.node = m.nodeRow(r.node_id).name; order.push(keys.node, r.node_id); }
-        else { keys[k] = r[BY[k]] === '' ? null : r[BY[k]]; order.push(r[BY[k]]); }
-      }
-      const id = JSON.stringify(order);
-      const g = groups.get(id) || { order, row: { ...keys, input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, cost: 0, cost_complete: true } };
-      for (const k of TOKENS) g.row[k] += r[k];
-      g.row.cost += r.cost;
-      if (r.unpriced) g.row.cost_complete = false;
-      groups.set(id, g);
-    }
-    const out = [...groups.values()].sort((x, y) => compareKeys(x.order, y.order)).map((g) => g.row);
+      by.forEach((k, i) => {
+        const v = r[`k${i}`];
+        if (k === 'agent') { keys.agent_id = v; keys.agent = agents.get(v).name; order.push(keys.agent, v); }
+        else if (k === 'space') { keys.space = spaces.get(v); order.push(keys.space); }
+        else if (k === 'node') { keys.node_id = v; keys.node = nodes.get(v); order.push(keys.node, v); }
+        else { keys[k] = v === '' ? null : v; order.push(v); }
+      });
+      const row = { ...keys };
+      for (const k of TOKENS) row[k] = r[k];
+      return { order, row: Object.assign(row, { cost: r.cost, cost_complete: !r.unpriced }) };
+    }).sort((x, y) => compareKeys(x.order, y.order)).map((g) => g.row);
     return { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), by, rows: out };
   }
 
@@ -138,9 +143,17 @@ function usageModel(ctx) {
     return db.prepare('DELETE FROM usage WHERE hour < ?').run(new Date(clock() - days * DAY_MS).toISOString()).changes;
   }
 
-  // GET /metrics figures: totals over every retained row per space, agent name and role.
-  const usageMetrics = () => db.prepare(`SELECT s.slug space, a.name agent, u.role, ${TOKENS.map((k) => `SUM(u.${k}) ${k}`).join(', ')}, TOTAL(u.cost) cost
-    FROM usage u JOIN agents a ON a.id = u.agent_id JOIN spaces s ON s.id = a.space_id GROUP BY s.slug, a.name, u.role ORDER BY 1, 2, 3`).all();
+  // GET /metrics figures: totals over every retained row per space, agent name and role. /metrics needs no credential
+  // and this sums the whole table, so the totals are read once a minute at most: a scrape may show them up to a minute
+  // old. An empty result is not kept (an empty table costs nothing to sum), so the first usage shows at once.
+  function usageMetrics() {
+    if (!totals.length || clock() - totalsAt >= METRICS_REUSE_MS) {
+      totals = db.prepare(`SELECT s.slug space, a.name agent, u.role, ${TOKENS.map((k) => `SUM(u.${k}) ${k}`).join(', ')}, TOTAL(u.cost) cost
+        FROM usage u JOIN agents a ON a.id = u.agent_id JOIN spaces s ON s.id = a.space_id GROUP BY s.slug, a.name, u.role ORDER BY 1, 2, 3`).all();
+      totalsAt = clock();
+    }
+    return totals;
+  }
 
   return { recordUsage, publishUsage, subscribeUsage, usageFrameFor, listUsage, pruneUsage, usageMetrics };
 }

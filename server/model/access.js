@@ -218,9 +218,12 @@ function accessModel(ctx) {
 
   const rank = (role) => ROLES.indexOf(role);
 
+  // A service acts with every grant it holds, so its tokens are for those who could have issued all of them.
+  const serviceGrants = (id) => db.prepare(`SELECT * FROM grants WHERE revoked_at IS NULL AND subject_type = 'principal'
+    AND json_extract(subject, '$.principal') = ?`).all(id).map(rowToGrant);
   function tokenAllowed(caller, target) {
     if (target.id === callerId(caller)) return true;
-    if (target.type === 'service') return isAnySpaceOwner(caller);
+    if (target.type === 'service') return isAnySpaceOwner(caller) && serviceGrants(target.id).every((g) => hasAdmin(caller, g.object_type, g.object));
     if (target.type === 'node') return isNodeOwner(caller, target.id);
     return false;
   }
@@ -230,6 +233,7 @@ function accessModel(ctx) {
     if (scope !== null && !ROLES.includes(scope)) fail('bad_request', 'scope must be viewer, member, operator or owner');
     const capped = caller.subject.scope;
     if (capped != null && (scope === null || rank(scope) > rank(capped))) fail('forbidden', `a ${capped}-scoped token can only create tokens scoped ${capped} or lower`);
+    if (body.principal != null && typeof body.principal !== 'string') fail('bad_request', 'principal must be a principal id');
     const target = principalRow(body.principal || callerId(caller));
     if (!target) fail('not_found', 'unknown principal');
     if (!tokenAllowed(caller, target)) fail('forbidden', 'tokens only for yourself, your nodes, or (space owners) service principals');
@@ -239,7 +243,8 @@ function accessModel(ctx) {
   function revokeToken(caller, id) {
     const cred = db.prepare("SELECT * FROM credentials WHERE id = ? AND provider = 'token'").get(id);
     if (!cred || cred.revoked_at) fail('not_found', 'unknown token');
-    if (!tokenAllowed(caller, principalRow(cred.principal_id))) fail('forbidden', 'not your token');
+    // The server owner can end any token (a leaked one, someone who left); everyone else only the ones they could mint.
+    if (!isServerOwner(caller) && !tokenAllowed(caller, principalRow(cred.principal_id))) fail('forbidden', 'not your token');
     // A scoped token ends itself or tokens no wider than it; never the ones it was scoped below.
     const capped = caller.subject.scope;
     if (capped != null && id !== caller.credential.id && (cred.scope == null || rank(cred.scope) > rank(capped))) {
@@ -279,20 +284,22 @@ function accessModel(ctx) {
   }
 
   // Grant objects are stored with a fixed key order so they compare as JSON text.
-  function normalizeObject(type, obj = {}) {
+  function normalizeObject(type, obj) {
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) fail('bad_request', 'object must be a JSON object');
+    const id = (key) => (typeof obj[key] === 'string' ? obj[key] : fail('bad_request', `object.${key} must be a string`));
     if (type === 'space' || type === 'tag') {
-      const s = spaceRow(obj.space);
+      const s = spaceRow(id('space'));
       if (!s) fail('not_found', 'unknown space');
       if (type === 'space') return { space: s.id };
       if (typeof obj.tag !== 'string' || !obj.tag) fail('bad_request', 'tag required');
       return { space: s.id, tag: obj.tag };
     }
     if (type === 'agent') {
-      if (!db.prepare('SELECT 1 FROM agents WHERE id = ?').get(obj.agent)) fail('not_found', 'unknown agent');
+      if (!db.prepare('SELECT 1 FROM agents WHERE id = ?').get(id('agent'))) fail('not_found', 'unknown agent');
       return { agent: obj.agent };
     }
     if (type === 'node') {
-      if (!nodeRow(obj.node)) fail('not_found', 'unknown node');
+      if (!nodeRow(id('node'))) fail('not_found', 'unknown node');
       return { node: obj.node };
     }
     return fail('bad_request', 'object_type must be space, agent, tag or node');
@@ -300,17 +307,19 @@ function accessModel(ctx) {
 
   // "space:<id|slug>" · "agent:<id>" · "node:<id>" · "tag:<space>:<tag>"
   function parseObjectQuery(q) {
-    const [type, a, ...rest] = String(q || '').split(':');
+    const [type, a = '', ...rest] = String(q || '').split(':');
     const raw = type === 'tag' ? { space: a, tag: rest.join(':') } : { [type]: a };
     return { object_type: type, object: normalizeObject(type, raw) };
   }
 
-  function requireAdmin(caller, type, obj) {
-    const ok = type === 'agent'
-      ? canDo(caller, 'admin', agentTarget(db.prepare('SELECT * FROM agents WHERE id = ?').get(obj.agent)))
-      : type === 'node' ? isNodeOwner(caller, obj.node) || canDo(caller, 'admin', { node: obj.node })
-      : canDo(caller, 'admin', { space: obj.space });
-    if (!ok) fail('forbidden', 'admin on the object required');
+  const objectTarget = (type, obj) => (type === 'agent' ? agentTarget(db.prepare('SELECT * FROM agents WHERE id = ?').get(obj.agent))
+    : type === 'node' ? { node: obj.node } : { space: obj.space });
+  const hasAdmin = (caller, type, obj) => (type === 'node' && isNodeOwner(caller, obj.node)) || canDo(caller, 'admin', objectTarget(type, obj));
+  // An object the caller cannot even see answers like one that does not exist (`unknown`: the not_found detail).
+  function requireAdmin(caller, type, obj, unknown = `unknown ${type === 'tag' ? 'space' : type}`) {
+    if (hasAdmin(caller, type, obj)) return;
+    const seen = (type === 'node' && isNodeOwner(caller, obj.node, 'see')) || canDo(caller, 'see', objectTarget(type, obj));
+    fail(seen ? 'forbidden' : 'not_found', seen ? 'admin on the object required' : unknown);
   }
 
   function checkJoinRules(type, obj, subject) {
@@ -321,8 +330,10 @@ function accessModel(ctx) {
     if (!allowed) fail('invalid', `space join_rules do not admit ${subject.provider} ${subject.claim}=${subject.value}`);
   }
 
-  function normalizeSubject(type, subject = {}) {
+  function normalizeSubject(type, subject) {
+    if (subject === null || typeof subject !== 'object' || Array.isArray(subject)) fail('bad_request', 'subject must be a JSON object');
     if (type === 'principal') {
+      if (typeof subject.principal !== 'string') fail('bad_request', 'subject.principal must be a principal id');
       if (!principalRow(subject.principal)) fail('not_found', 'unknown principal');
       return { principal: subject.principal };
     }
@@ -335,7 +346,7 @@ function accessModel(ctx) {
 
   function issueGrant(caller, body) {
     if (!ROLES.includes(body.role)) fail('bad_request', 'role must be viewer, member, operator or owner');
-    if (body.expires_at != null && Number.isNaN(Date.parse(body.expires_at))) fail('bad_request', 'expires_at must be an ISO time');
+    if (body.expires_at != null && (typeof body.expires_at !== 'string' || Number.isNaN(Date.parse(body.expires_at)))) fail('bad_request', 'expires_at must be an ISO time');
     const subject = normalizeSubject(body.subject_type, body.subject);
     const object = normalizeObject(body.object_type, body.object);
     requireAdmin(caller, body.object_type, object);
@@ -356,7 +367,7 @@ function accessModel(ctx) {
     const row = db.prepare('SELECT * FROM grants WHERE id = ? AND revoked_at IS NULL').get(id);
     if (!row) fail('not_found', 'unknown grant');
     const g = rowToGrant(row);
-    requireAdmin(caller, g.object_type, g.object);
+    requireAdmin(caller, g.object_type, g.object, 'unknown grant');
     m.tx(() => {
       db.prepare('UPDATE grants SET revoked_at = ? WHERE id = ?').run(now(), id);
       m.append({ type: 'grant_revoked', actor_id: callerId(caller), ...grantEventIds(g), data: { grant_id: id } });

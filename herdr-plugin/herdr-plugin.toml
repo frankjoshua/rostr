@@ -1,7 +1,7 @@
 id = "rostr"
 name = "rostr"
 version = "0.2.0"
-min_herdr_version = "0.8.0"
+min_herdr_version = "0.8.2"
 platforms = ["linux", "macos"]
 
 [[startup]]

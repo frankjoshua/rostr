@@ -82,3 +82,38 @@ test('codex: CODEX_HOME from the profile env; no session → newest rollout star
   assert.deepEqual(collectUsage([{ agent_id: A, kind: 'codex', session: null, cwd, env: {} }], emptyState(), { home: h, now: NOW }), []);
   assert.equal(collectUsage([{ agent_id: A, kind: 'codex', session: SID, cwd: null, env: { CODEX_HOME: path.join(h, 'codex-home') } }], emptyState(), { home: h, now: NOW }).length, 2);
 });
+
+test('codex: an absurd cumulative count is left out, not read as a restarted counter', () => {
+  const { h, file } = setup();
+  const agents = [{ agent_id: A, kind: 'codex', session: SID, cwd: null, env: {} }];
+  const state = emptyState();
+  collectUsage(agents, state, { home: h, now: NOW });
+  fs.appendFileSync(file, jsonl(
+    tokens('2026-10-06T23:30:00.000Z', 1e20, 70000, 600, 8),
+    tokens('2026-10-06T23:40:00.000Z', 90000, 70000, 600, 8),  // +5123 input (+2416 cached), +35 output since the last sane line
+  ));
+  assert.deepEqual(byHour(collectUsage(agents, state, { home: h, now: NOW + 30_000 })), {
+    'gpt-5.6-mini@2026-10-06T23:00:00Z': [347 + 2707, 95 + 35, 28928 + 2416, 0, 8, null],
+  });
+});
+
+test('codex: a session whose rollout is not there yet is looked for again after a while, not on every pass', () => {
+  const { h, file } = setup();
+  const away = path.join(h, 'not-yet.jsonl');
+  fs.renameSync(file, away);
+  const agents = [{ agent_id: A, kind: 'codex', session: SID, cwd: null, env: {} }];
+  const state = emptyState();
+  assert.deepEqual(collectUsage(agents, state, { home: h, now: NOW }), []);
+  fs.renameSync(away, file);
+  assert.deepEqual(collectUsage(agents, state, { home: h, now: NOW + 10_000 }), []); // the miss is remembered
+  assert.equal(collectUsage(agents, state, { home: h, now: NOW + 40_000 }).length, 2);
+});
+
+test('codex: a first line longer than one read still names the session and its cwd', () => {
+  const { h, file, cwd } = setup();
+  const first = meta(SID, cwd);
+  first.payload.base_instructions.text = 'x'.repeat(20_000);
+  fs.writeFileSync(file, jsonl(first, turn('2026-10-06T22:00:01.000Z', 'gpt-5.6'), tokens('2026-10-06T22:08:04.230Z', 100, 0, 10, 0)));
+  const items = collectUsage([{ agent_id: A, kind: 'codex', session: null, cwd, env: {} }], emptyState(), { home: h, now: NOW });
+  assert.deepEqual(items.map((i) => [i.session, i.input]), [[SID, 100]]);
+});

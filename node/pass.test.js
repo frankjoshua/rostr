@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
+const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame, MAX_REPORT_USAGE } = require('./pass');
 const { reconcile } = require('../shared/reconcile');
 const { CHANNEL_TYPES } = require('./channels');
 
@@ -39,6 +39,30 @@ test('accepted_spaces and unknown profiles refuse (launch_refused); refused agen
     { agent_id: A, type: 'launch_refused', detail: { reason: 'space_not_accepted', space: 'club' } },
     { agent_id: B, type: 'launch_refused', detail: { reason: 'unknown_profile', profile: 'nope' } },
   ]);
+});
+
+test('a kind this node does not know (a newer server) refuses that agent only; the others are reconciled', () => {
+  const input = buildInput({ agents: [row({ id: A, kind: 'gemini' }), row({ id: B, cwd: '/b' })], bindings: {} }, cfg, [], {});
+  assert.deepEqual(input.refused, [{ agent_id: A, type: 'launch_refused', detail: { reason: 'unknown_kind', kind: 'gemini' } }]);
+  const plan = reconcile(input.desired, input.observed, input.bindings, { now: 0, backoff: {} });
+  assert.deepEqual(plan.actions.map((a) => [a.type, a.id]), [['launch', B]]);
+});
+
+test('a folder spelled otherwise than herdr reports it (trailing slash, doubled slash, ..) is the same folder: the agent keeps its pane', () => {
+  for (const cwd of ['/a/', '/a//', '//a', '/b/../a', '/a/.']) {
+    const input = buildInput({ agents: [row({ cwd })], bindings: {} }, cfg, [pane()], { [A]: { pane_id: 'w1:p1' } });
+    assert.equal(input.desired[0].cwd, '/a', cwd);
+    assert.deepEqual(reconcile(input.desired, input.observed, input.bindings, { now: 0, backoff: {} }).actions, [], cwd);
+  }
+});
+
+test('a session reference that would read as an option of the agent is no session: the launch continues instead', () => {
+  for (const session_id of ['--dangerously-skip-permissions', '-x', 'a\nb', '', 7]) {
+    const input = buildInput({ agents: [row({ session_id })], bindings: {} }, cfg, [], {});
+    assert.equal(input.desired[0].session_id, null, String(session_id));
+    const [launch] = reconcile(input.desired, input.observed, input.bindings, { now: 0, backoff: {} }).actions;
+    assert.deepEqual(launch.argv, ['pl', '--continue'], String(session_id));
+  }
 });
 
 test('a name held by an unbound pane is taken → id-suffixed herdr name; a bound pane does not take it', () => {
@@ -169,6 +193,23 @@ test('usage: the latest total per key is reported until delivered; a total that 
   markSent(pending, frame);
   assert.deepEqual(Object.values(pending.usage), [u({ role: 'advisor', name: 'scribe', output: 9 })]);
   assert.deepEqual(buildReport({ observed: [], bindings: {}, conflicts: [], pending: { sessions: {}, results: [] }, herdr: {}, node: {} }).usage, []);
+});
+
+test('usage: a report carries a bounded number of items; the rest stay pending for the following reports', () => {
+  const u = (n) => ({ agent_id: A, session: `/s${n}.jsonl`, role: 'main', name: null, model: 'm', hour: '2026-10-06T22:00:00Z', input: n, output: 1, cache_read: 0, cache_write: 0, reasoning: 0, cost: null });
+  const pending = { sessions: {}, results: [] };
+  queueUsage(pending, Array.from({ length: MAX_REPORT_USAGE + 5 }, (_, n) => u(n)));
+  const report = () => buildReport({ observed: [], bindings: {}, conflicts: [], pending, herdr: {}, node: {} });
+  const first = report();
+  assert.equal(first.usage.length, MAX_REPORT_USAGE);
+  assert.ok(JSON.stringify(first).length < 1024 * 1024, 'a full report stays well under the 8 MiB the server accepts');
+  assert.deepEqual(report().usage, first.usage); // not delivered: the same items again, nothing skipped
+  markSent(pending, first);
+  assert.equal(Object.keys(pending.usage).length, 5); // only what was sent is cleared
+  const second = report();
+  assert.deepEqual(second.usage.map((x) => x.input), [0, 1, 2, 3, 4].map((n) => MAX_REPORT_USAGE + n));
+  markSent(pending, second);
+  assert.deepEqual(report().usage, []);
 });
 
 test('queueResults numbers results in order from a time-based seed, so numbers grow across a lost report.json', () => {

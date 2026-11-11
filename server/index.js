@@ -1,4 +1,5 @@
 'use strict';
+const fs = require('node:fs');
 const { openDb } = require('./db');
 const { createModel } = require('./model');
 const { createApp } = require('./app');
@@ -16,24 +17,43 @@ function parseSpaces(text = '') {
   });
 }
 
+// The database holds every agent's folder, session and channel settings: readable by its owner only.
+function openOwnDb() {
+  const file = process.env.ROSTR_DB || 'rostr.db';
+  process.umask(0o077);
+  try { fs.chmodSync(file, 0o600); } catch { /* not there yet, or not ours to change */ }
+  return openDb(file);
+}
+
 function init(args) {
   const i = args.indexOf('--owner');
   const owner = i >= 0 ? args[i + 1] : null;
-  if (!owner) {
-    console.error('usage: ROSTR_DB=… ROSTR_SPACES=slug:Name,… node server/index.js init --owner <name>');
+  const spaces = parseSpaces(process.env.ROSTR_SPACES);
+  if (!owner || !spaces.length) {
+    // A server without a space can hold no agent, and init runs once.
+    console.error('usage: ROSTR_DB=… ROSTR_SPACES=slug:Name,… node server/index.js init --owner <name>   (at least one space)');
     process.exit(2);
   }
-  const model = createModel(openDb(process.env.ROSTR_DB || 'rostr.db'));
+  const model = createModel(openOwnDb());
   try {
-    console.log(JSON.stringify(model.init({ owner, spaces: parseSpaces(process.env.ROSTR_SPACES) })));
+    console.log(JSON.stringify(model.init({ owner, spaces })));
   } catch (e) {
     console.error(e.message);
     process.exit(1);
   }
 }
 
+function days(name, fallback) {
+  const n = Number(process.env[name] || fallback);
+  if (Number.isFinite(n) && n > 0) return n;
+  console.error(`${name} must be a number of days above 0, not ${JSON.stringify(process.env[name])}`);
+  return process.exit(2);
+}
+
 function serve() {
-  const db = openDb(process.env.ROSTR_DB || 'rostr.db');
+  const eventDays = days('ROSTR_EVENT_RETENTION_DAYS', 90);
+  const usageDays = days('ROSTR_USAGE_RETENTION_DAYS', 400);
+  const db = openOwnDb();
   const model = createModel(db);
   model.resetConnections();
   const opts = {
@@ -42,8 +62,6 @@ function serve() {
   };
   const server = createApp({ db, model, opts });
   const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db) });
-  const eventDays = Number(process.env.ROSTR_EVENT_RETENTION_DAYS || 90);
-  const usageDays = Number(process.env.ROSTR_USAGE_RETENTION_DAYS || 400);
   const prune = () => { model.pruneEvents(eventDays); model.pruneUsage(usageDays); };
   prune();
   setInterval(prune, DAY_MS).unref();               // ponytail: "nightly" = every 24 h from start

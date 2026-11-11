@@ -70,4 +70,12 @@ test('schedule HTTP operations, hidden-target filters and live/replayed SSE are 
   assert.ok(!replayText.includes(hidden.id));
   assert.ok(replayText.includes('event: schedule_changed\n'));
   replayAbort.abort();
+  const remove = (token) => fetch(`${base}/v1/schedules/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } });
+  assert.equal((await remove(viewer.token)).status, 403);
+  assert.equal((await remove(outsider.token)).status, 404);
+  const removed = await remove(w.boot.token);
+  assert.deepEqual([removed.status, await removed.text()], [204, '']);
+  assert.equal((await call('GET', `/v1/schedules/${id}`)).status, 404);
+  const [last] = (await call('GET', '/v1/events?order=desc&limit=1', undefined, viewer.token)).body.events;
+  assert.deepEqual([last.type, last.agent_id, last.node_id, last.data], ['schedule_removed', null, null, { schedule_id: id, name: 'Review' }]);
 });

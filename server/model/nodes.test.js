@@ -499,6 +499,174 @@ test('events: only what the caller may see; next resumes past hidden pages', () 
   assert.equal(page.next, w.db.prepare('SELECT seq FROM events ORDER BY seq LIMIT 1 OFFSET 1').get().seq);
 });
 
+test('events: limit is a whole number from 1 to 1000; anything else is the default 500', () => {
+  const w = world();
+  w.model.tx(() => {
+    for (let i = 0; i < 1100; i += 1) w.model.append({ type: 'launched', actor_id: w.office.id, node_id: w.office.id, agent_id: w.cio.id, space_id: w.space.work });
+  });
+  const count = (limit) => w.model.visibleEvents(w.alice(), { limit }).events.length;
+  assert.deepEqual(['-1', '0', '1.5', '2.9', '1000', '2000', 'abc', '', undefined].map(count), [1, 1, 1, 2, 1000, 1000, 500, 500, 500]);
+});
+
+test('events: order=desc reads newest first; next is the highest seq returned, or since when nothing matched', () => {
+  const w = world();
+  const last = w.seq();
+  const page = w.model.visibleEvents(w.alice(), { order: 'desc', limit: 3 });
+  assert.deepEqual(page.events.map((e) => e.seq), [last, last - 1, last - 2]);
+  assert.equal(page.next, last);
+  assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'desc', since: last - 1 }).events.map((e) => e.seq), [last]);
+  assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'desc', since: last }), { events: [], next: last });
+  assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'desc', agent: 'CIO' }).events.map((e) => e.type), ['agent_created']);
+  assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'asc', limit: 1 }).events.map((e) => e.seq), [1]);
+  assert.equal(codeOf(() => w.model.visibleEvents(w.alice(), { order: 'sideways' })), 'bad_request');
+});
+
+test('events: channel settings, addresses and attach reasons only to callers who may contact the agent; others get the bare event', () => {
+  const w = world();
+  w.hello(w.office.id, { plugins: ['herdr', 'buzz'] });
+  const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  const member = w.person('m', [{ role: 'member', object_type: 'agent', object: { agent: w.cio.id } }]);
+  const s = w.seq();
+  w.report();
+  const ch = w.buzz();
+  w.model.updateChannel(w.alice(), 'CIO', ch.id, { config: { identity: 'CIO', npub: 'npub1xyz' } });
+  w.report({ channels: [w.chan(), w.att(ch.id, 'failed', { reason: 'no pinned Buzz identity /home/alice/.config/buzz/CIO.env' })] });
+  w.report({ channels: [w.chan(), w.att(ch.id, 'attached')] });
+  w.report({ channels: [w.chan(), w.att(ch.id, 'detached')] });
+  w.report({ channel_changes: [{ op: 'remove', agent_id: w.cio.id, channel_id: ch.id }] });
+  w.report({ instances: [], channels: [] });
+  const TYPES = ['address_changed', 'channel_added', 'channel_changed', 'channel_failed', 'channel_attached', 'channel_detached', 'channel_removed', 'channel_gone'];
+  const seen = (who) => w.model.visibleEvents(who.caller(), { since: s }).events.filter((e) => TYPES.includes(e.type));
+  const stored = w.after(s).filter((e) => TYPES.includes(e.type));
+  assert.deepEqual(stored.map((e) => e.type), TYPES);
+  assert.deepEqual(seen(member).map((e) => e.data), stored.map((e) => e.data));
+  assert.equal(seen(member)[0].data.new.pane_id, 'w1:p1');
+  const pane = stored[0].data.channel_id;
+  const bare = seen(viewer);
+  assert.deepEqual(bare.map((e) => [e.type, e.agent_id]), TYPES.map((t) => [t, w.cio.id]));       // still told, so a client refetches
+  assert.deepEqual(bare.map((e) => e.data), [
+    { channel_id: pane, type: 'herdr-pane' }, { channel_id: ch.id, type: 'buzz' }, { channel_id: ch.id },
+    { channel_id: ch.id, type: 'buzz', from: 'pending', to: 'failed' }, { channel_id: ch.id, type: 'buzz', from: 'failed', to: 'attached' },
+    { channel_id: ch.id, type: 'buzz', from: 'attached', to: 'detached' }, { channel_id: ch.id, type: 'buzz', by: 'hand' },
+    { channel_id: pane, type: 'herdr-pane' },
+  ]);
+  assert.deepEqual(w.model.eventFor(viewer.caller(), w.model.eventsAfter(s).find((e) => e.type === 'channel_added')).data, { channel_id: ch.id, type: 'buzz' });
+  assert.equal(w.after(s).find((e) => e.type === 'channel_added').data.config.npub, 'npub1abc');   // the log itself is untouched
+});
+
+test('events: untracked panes only to the node owner and holders of a grant on the node; a gone channel belongs to its agent, retired or moved', () => {
+  const w = world();
+  w.hello(w.office.id, { accepted_spaces: ['work', 'personal'] });
+  const secret = w.model.createAgent(w.alice(), { space: 'personal', name: 'secret', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/home/alice/secret' }).agent;
+  const bob = w.person('bob', [{ role: 'viewer', object_type: 'agent', object: { agent: w.cio.id } }]);
+  const nodeViewer = w.person('nv', [{ role: 'viewer', object_type: 'node', object: { node: w.office.id } }]);
+  const hers = (o = {}) => w.inst({ pane_id: 'w2:p1', agent_id: secret.id, herdr_name: 'secret', cwd: '/home/alice/secret', ...o });
+  w.report({ instances: [w.inst(), hers()], channels: [w.chan(), w.chan('w2:p1', secret.id)] });
+  let s = w.seq();
+  w.model.retireAgent(w.alice(), secret.id);
+  w.report({ instances: [w.inst(), hers({ agent_id: null })], channels: [w.chan()] });   // her pane is untracked now, her channel gone
+  // a row written before channel_gone named its agent
+  w.model.tx(() => w.model.append({ type: 'channel_gone', actor_id: w.office.id, node_id: w.office.id,
+    data: { channel_id: 'c', agent_id: secret.id, type: 'herdr-pane', config: { pane_id: 'w2:p1' } } }));
+  const seen = (who, type) => w.model.visibleEvents(who, { since: s }).events.filter((e) => e.type === type);
+  assert.deepEqual(w.model.visibleEvents(bob.caller(), { since: s }).events, []);
+  assert.equal(w.model.getNode(bob.caller(), w.office.id).node.untracked, undefined);
+  assert.deepEqual(seen(w.alice(), 'untracked_seen').map((e) => e.data.cwd), ['/home/alice/secret']);
+  assert.equal(seen(nodeViewer.caller(), 'untracked_seen').length, 1);
+  const [gone, legacy] = seen(w.alice(), 'channel_gone');
+  assert.deepEqual([gone.agent_id, gone.space_id, gone.node_id], [secret.id, w.space.personal, w.office.id]);
+  assert.equal(gone.data.config.pane_id, 'w2:p1');
+  assert.equal(legacy.data.config.pane_id, 'w2:p1');
+  assert.deepEqual(seen(nodeViewer.caller(), 'channel_gone').map((e) => e.data), [{ channel_id: gone.data.channel_id, type: 'herdr-pane' }, { channel_id: 'c', type: 'herdr-pane' }]);
+  s = w.seq();
+  w.model.updateAgent(w.alice(), w.cio.id, { node: w.laptop.id });           // moved away: the old node's report ends its channel there
+  w.report({ instances: [], channels: [] });
+  const [moved] = seen(bob.caller(), 'channel_gone');
+  assert.deepEqual([moved.agent_id, moved.space_id, moved.node_id, Object.keys(moved.data)], [w.cio.id, w.space.work, w.office.id, ['channel_id', 'type']]);
+});
+
+test('events: a grant is told to those who may list grants on its object and to the principal it names, nobody else', () => {
+  const w = world();
+  const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  const workOwner = w.person('wo', [{ role: 'owner', object_type: 'space', object: { space: 'work' } }]);
+  const s = w.seq();
+  const carol = w.person('carol', [{ role: 'member', object_type: 'space', object: { space: 'work' } },
+    { role: 'viewer', object_type: 'agent', object: { agent: w.cio.id } }, { role: 'operator', object_type: 'node', object: { node: w.office.id } }]);
+  const spaceGrant = w.model.listGrants(w.alice(), 'space:work').grants.find((g) => g.subject.principal === carol.id);
+  w.model.revokeGrant(w.alice(), spaceGrant.id);
+  const seen = (who) => w.model.visibleEvents(who.caller(), { since: s }).events.filter((e) => e.type.startsWith('grant_'))
+    .map((e) => (e.type === 'grant_issued' ? `${e.data.role} on ${e.data.object_type}` : e.type));
+  const all = ['member on space', 'viewer on agent', 'operator on node', 'grant_revoked'];
+  assert.deepEqual(seen({ caller: w.alice }), all);
+  assert.deepEqual(seen(carol), all);                                         // her own, as GET /v1/me shows them
+  assert.deepEqual(seen(workOwner), ['member on space', 'viewer on agent', 'grant_revoked']);   // admin on the space and its agents, not on the node
+  assert.deepEqual(seen(viewer), []);                                         // sees the space, the agent and the node, but not who holds what
+  assert.equal(codeOf(() => w.model.listGrants(viewer.caller(), 'space:work')), 'forbidden');
+});
+
+test('health: missing counts from the newest create, edit or status change, whatever else was logged since', () => {
+  const w = world();
+  w.hello();
+  w.report();
+  w.report({ instances: [], channels: [] });                                 // missing from T0
+  w.clock.ms += 200_000;
+  w.hello();
+  w.model.updateAgent(w.alice(), w.cio.id, { notes: 'moved desks' });       // an edit restarts the five minutes
+  w.clock.ms += 200_000;
+  w.hello();
+  w.buzz();                                                                  // not one of those events: the five minutes keep running
+  assert.equal(w.model.health().status, 'ok');
+  w.clock.ms += 101_000;
+  w.hello();
+  assert.deepEqual(w.model.health().issues.map((i) => i.reason), ['missing']);
+});
+
+test('nodes: accepted spaces are named only to callers who may see them; the owner and holders of a grant on the node see all', () => {
+  const w = world();
+  w.hello(w.office.id, { accepted_spaces: ['work', 'personal'] });
+  const onAgent = { role: 'viewer', object_type: 'agent', object: { agent: w.cio.id } };
+  const bob = w.person('bob', [onAgent]);
+  const both = w.person('both', [onAgent, { role: 'viewer', object_type: 'space', object: { space: 'personal' } }]);
+  const nodeViewer = w.person('nv', [{ role: 'viewer', object_type: 'node', object: { node: w.office.id } }]);
+  const accepted = (caller) => w.model.getNode(caller, w.office.id).node.accepted_spaces;
+  assert.deepEqual(accepted(bob.caller()), ['work']);
+  assert.deepEqual(w.model.listNodes(bob.caller()).nodes.map((n) => n.accepted_spaces), [['work']]);
+  for (const caller of [both.caller(), nodeViewer.caller(), w.alice()]) assert.deepEqual(accepted(caller), ['work', 'personal']);
+});
+
+test('report: a session that is not safe as one command-line argument is ignored, on the agent and on its pane', () => {
+  const w = world();
+  w.hello();
+  w.report({ instances: [w.inst({ session_id: '--dangerously-skip' })], sessions: [{ agent_id: w.cio.id, session_id: '--dangerously-skip' }] });
+  w.report({ instances: [w.inst({ session_id: 'S\n1' })], sessions: [{ agent_id: w.cio.id, session_id: 'S\n1' }] });
+  assert.equal(w.model.agentRow(w.cio.id).session_id, null);
+  assert.equal(w.db.prepare('SELECT session_id FROM instances').get().session_id, null);
+  assert.ok(!w.types().includes('session_recorded'));
+  w.report({ instances: [w.inst({ session_id: 'S1' })], sessions: [{ agent_id: w.cio.id, session_id: 'S1' }] });
+  assert.equal(w.model.agentRow(w.cio.id).session_id, 'S1');
+});
+
+test('what a node sends into the registry and its log is bounded: versions, a pane address, a result detail', () => {
+  const w = world();
+  const big = 'x'.repeat(20_000);
+  const s = w.seq();
+  w.hello(w.office.id, { versions: { node: '0.2.0', herdr: big, [big]: '1', plugin: 7 }, last_revision: big });
+  assert.deepEqual(w.model.getNode(w.alice(), w.office.id).node.versions, { node: '0.2.0' });
+  assert.deepEqual(w.after(s), [{ type: 'node_connected', data: { versions: { node: '0.2.0' }, last_revision: null } }]);
+  w.hello(w.office.id, { versions: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`v${i}`, '1'])), last_revision: 3 });
+  assert.equal(Object.keys(w.model.getNode(w.alice(), w.office.id).node.versions).length, 16);
+  assert.equal(w.after(s)[1].data.last_revision, 3);
+  w.report({ instances: [w.inst({ address: { socket_path: big } })], channel_changes: [{ op: 'add', agent_id: w.cio.id, type: ['buzz'], config: {} }],
+    channels: [{ ...w.chan(), type: ['herdr-pane'] }], results: [
+      { seq: 1, agent_id: w.cio.id, type: 'launched', detail: { pane_id: 'w1:p1', log: big } },
+      { seq: 2, agent_id: w.cio.id, type: 'resumed', detail: 'text' },
+      { seq: 3, agent_id: w.cio.id, type: 'renamed', detail: { pane_id: 'w1:p1' } }] });
+  assert.equal(w.db.prepare('SELECT address FROM instances').get().address, '{}');
+  assert.deepEqual(w.after(s).filter((e) => ['launched', 'resumed', 'renamed'].includes(e.type)).map((e) => e.data), [{}, {}, { pane_id: 'w1:p1' }]);
+  assert.equal(w.db.prepare('SELECT COUNT(*) n FROM channels').get().n, 0);   // a type that is not a string is no channel
+  assert.ok(w.db.prepare('SELECT MAX(LENGTH(data)) n FROM events').get().n < 1000);
+});
+
 test('healthRules: the spec §9 table', () => {
   const node = (o) => ({ id: 'n', name: 'office', state: 'online', conflicts: [], ...o });
   const agent = (o) => ({ id: 'a', name: 'cio', node_id: 'n', status: 'idle', missing_since: null, ...o });
@@ -885,4 +1053,33 @@ test('agent_changes retire exited: own live agents not relaunched on exit, with 
   w.changes([exit(w.cio.id)], []);
   assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', reason: 'exited', pane_id: 'w1:p1' }]);
   assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
+});
+
+test('agent_changes register: a name or label longer than rostr allows is cut, and name-2 still fits in 64 characters', () => {
+  const w = workers();
+  const long = 'n'.repeat(70);
+  const label = 'L'.repeat(80);
+  const pane = (id, agentId = null) => w.worker({ pane_id: id, workspace_label: label, herdr_name: null, session_id: null, agent_id: agentId });
+  const item = (id) => w.reg({ pane_id: id, name: long, workspace_label: label, session_id: null, reports_to: null });
+  w.changes([item('w8:p1'), item('w8:p2')], [w.inst(), pane('w8:p1'), pane('w8:p2')]);
+  const [a, b] = w.live().filter((x) => x.name.startsWith('n'));
+  assert.deepEqual([a.name, b.name], ['n'.repeat(64), `${'n'.repeat(62)}-2`]);
+  assert.deepEqual([a.workspace_label, b.workspace_label], ['L'.repeat(64), 'L'.repeat(64)]);
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[b.id], { pane_id: 'w8:p2' });
+  const live = w.live().length;
+  w.changes([item('w8:p1'), item('w8:p2')], [w.inst(), pane('w8:p1', a.id), pane('w8:p2', b.id)]);   // the node's next pass: nothing left to register
+  assert.equal(w.live().length, live);
+});
+
+test('agent_changes register: the folder is stored canonical, an unsafe session is not recorded, a wrong-typed field drops its item only', () => {
+  const w = workers();
+  w.changes([w.reg({ space: {} }), w.reg({ name: 7 }), w.reg({ cwd: '/w//a/', session_id: '--resume-all' })],
+    [w.inst({ status: 'idle' }), w.worker({ session_id: '--resume-all' })]);
+  const a = w.named('CIO-68');
+  assert.deepEqual([a.cwd, a.session_id], ['/w/a', null]);
+  assert.equal(w.model.getAgent(w.alice(), w.cio.id).agent.status, 'idle');   // the rest of the report applied
+  const make = (name, cwd) => w.model.createAgent(w.alice(), { space: 'work', name, kind: 'omp', node: w.office.id, profile: 'omp', cwd }).agent;
+  const deep = make('deep', '/w/b/src');
+  w.changes([{ op: 'retire', agent_id: deep.id, checkout_path: '/w//b/./' }]);   // a worktree path is compared in the same spelling
+  assert.ok(w.model.agentRow(deep.id).retired_at);
 });

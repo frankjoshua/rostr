@@ -6,6 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+const MAX = 2 ** 40; // no count is larger; one that is would make its total one the server refuses for good
 const int = (x) => (Number.isFinite(x) && x > 0 ? Math.round(x) : 0);
 
 function rollouts(dir) {
@@ -48,7 +49,9 @@ function line(obj, file, x) {
   if (obj.type === 'turn_context' && typeof obj.payload?.model === 'string') { x.model = obj.payload.model; return []; }
   const t = obj.type === 'event_msg' && obj.payload?.type === 'token_count' ? obj.payload.info?.total_token_usage : null;
   if (!t) return [];
-  const cur = [t.input_tokens, t.cached_input_tokens, t.cache_write_input_tokens, t.output_tokens, t.reasoning_output_tokens].map(int);
+  const raw = [t.input_tokens, t.cached_input_tokens, t.cache_write_input_tokens, t.output_tokens, t.reasoning_output_tokens];
+  if (raw.some((n) => n > MAX)) return []; // dropped whole: as a 0 it would read as a restarted counter and count the rest again
+  const cur = raw.map(int);
   const last = x.last;
   const d = !last || cur.some((c, i) => c < last[i]) ? cur : cur.map((c, i) => c - last[i]);
   x.last = cur;

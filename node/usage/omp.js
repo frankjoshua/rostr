@@ -5,7 +5,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const int = (x) => (Number.isFinite(x) && x > 0 ? Math.round(x) : 0);
+// Finite, positive and at most 2^40: one absurd count would make its total one the server refuses for good.
+const int = (x) => (Number.isFinite(x) && x > 0 && x <= 2 ** 40 ? Math.round(x) : 0);
 
 // omp names a project's folder after its cwd relative to $HOME, '/' → '-': /home/u/agents/CIO → -agents-CIO,
 // $HOME itself → -, /tmp/x → -tmp-x.

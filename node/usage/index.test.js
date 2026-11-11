@@ -11,8 +11,8 @@ const NOW = Date.parse('2026-10-07T00:00:00Z');
 const H = 3600_000;
 
 // omp-format lines are the vehicle; what is tested here is the incremental bookkeeping
-const line = (minute, input, output, model = 'claude-opus-5-5') => `${JSON.stringify({
-  type: 'message', id: 'm', parentId: null, timestamp: `2026-10-06T22:${String(minute).padStart(2, '0')}:00.000Z`,
+const line = (minute, input, output, model = 'claude-opus-5-5', hour = 22) => `${JSON.stringify({
+  type: 'message', id: 'm', parentId: null, timestamp: `2026-10-06T${hour}:${String(minute).padStart(2, '0')}:00.000Z`,
   message: { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(40) }], model, usage: { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { total: input / 1e6 } } },
 })}\n`;
 
@@ -74,7 +74,7 @@ test('the per-pass byte budget spreads a first scan over passes and never hands 
     passes++;
     const items = collectUsage(agents, state, { home: h, now: NOW + passes, budget: 1000 });
     seen.push(...items);
-    if (state.files[`${A} ${file}`].offset === text.length && !state.dirty.length) break;
+    if (state.files[file].offset === text.length && !state.dirty.length) break;
   }
   assert.ok(passes > 5, `took ${passes} passes`);
   assert.deepEqual(seen.filter((i) => i.role === 'main').map((i) => i.input), [40]); // once, complete
@@ -137,4 +137,102 @@ test('hourOf: UTC hour start without milliseconds', () => {
   assert.equal(hourOf('2026-10-07T01:30:00+02:00'), '2026-10-06T23:00:00Z');
   assert.equal(hourOf('nope'), null);
   assert.equal(hourOf(undefined), null);
+});
+
+// several agents, each on its own file in one folder
+function sessions(...ids) {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-usage-'));
+  const files = ids.map((id, i) => path.join(h, `s${i}.jsonl`));
+  return { h, files, agents: ids.map((id, i) => ({ agent_id: id, kind: 'omp', session: files[i], cwd: null, env: {} })) };
+}
+const C = '0192f1c4-0000-7000-8000-0000000cc001';
+const inputs = (items) => Object.fromEntries(items.map((i) => [i.agent_id, i.input]));
+
+test('an oversized record is skipped although earlier files used part of the pass budget', () => {
+  const { h, files, agents } = sessions(A, B, C);
+  fs.writeFileSync(files[0], line(1, 1, 1));
+  fs.writeFileSync(files[1], line(1, 10, 1) + `{"type":"custom","data":"${'y'.repeat(5000)}"}\n` + line(2, 20, 2));
+  fs.writeFileSync(files[2], line(1, 7, 7));
+  const state = emptyState();
+  const last = {};
+  for (let p = 0; p < 60; p++) {
+    fs.appendFileSync(files[0], line(1, 1, 1)); // the first agent is busy: no later file ever gets a whole budget
+    Object.assign(last, inputs(collectUsage(agents, state, { home: h, now: NOW + p, budget: 1000 })));
+  }
+  assert.deepEqual(last, { [A]: 61, [B]: 30, [C]: 7 });
+});
+
+test('a large backlog does not keep the agents after it waiting', () => {
+  const { h, files, agents } = sessions(A, B);
+  fs.writeFileSync(files[0], Array.from({ length: 200 }, () => line(1, 1, 1)).join(''));
+  fs.writeFileSync(files[1], line(1, 7, 7));
+  const state = emptyState();
+  const last = {};
+  for (let p = 0; p < 3; p++) Object.assign(last, inputs(collectUsage(agents, state, { home: h, now: NOW + p, budget: 1000 })));
+  assert.deepEqual(last, { [B]: 7 });
+  for (let p = 3; p < 400 && !(A in last); p++) Object.assign(last, inputs(collectUsage(agents, state, { home: h, now: NOW + p, budget: 1000 })));
+  assert.deepEqual(last, { [A]: 200, [B]: 7 });
+});
+
+test('a session file is counted for one agent: the one that names it, else the first to find it newest in its folder', () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-usage-'));
+  const cwd = path.join(h, 'work');
+  const file = path.join(h, '.omp/agent/sessions/-work/2026-10-06T22-00-00-000Z_s1.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, line(1, 10, 1));
+  const named = { agent_id: A, kind: 'omp', session: file, cwd, env: {} };
+  const guessing = (id) => ({ agent_id: id, kind: 'omp', session: null, cwd, env: {} }); // no session reported yet
+  assert.deepEqual(inputs(collectUsage([guessing(B), named], emptyState(), { home: h, now: NOW })), { [A]: 10 });
+  assert.deepEqual(inputs(collectUsage([guessing(B), guessing(C)], emptyState(), { home: h, now: NOW })), { [B]: 10 });
+
+  // across passes: the file moves to the agent that names it, which goes on where the other stopped
+  const state = emptyState();
+  assert.deepEqual(inputs(collectUsage([guessing(B)], state, { home: h, now: NOW })), { [B]: 10 });
+  fs.appendFileSync(file, line(2, 5, 1));
+  assert.deepEqual(inputs(collectUsage([guessing(B), named], state, { home: h, now: NOW + 1 })), { [A]: 5 });
+  assert.deepEqual(collectUsage([guessing(B), named], state, { home: h, now: NOW + 2 }), []);
+});
+
+test('a replaced file hands out no partial total while it is read again', () => {
+  const { h, file, agents } = session();
+  const text = Array.from({ length: 20 }, (_, m) => line(m, 1, 1)).join('') + Array.from({ length: 20 }, (_, m) => line(m, 1, 1, undefined, 23)).join('');
+  fs.writeFileSync(file, text);
+  const state = emptyState();
+  assert.deepEqual(collectUsage(agents, state, { home: h, now: NOW }).map((i) => i.input), [20, 20]);
+  fs.writeFileSync(`${file}.new`, text + line(30, 1, 1, undefined, 23));
+  fs.renameSync(`${file}.new`, file);
+  const seen = [];
+  for (let p = 1; p < 100; p++) seen.push(...collectUsage(agents, state, { home: h, now: NOW + p, budget: 1000 }));
+  assert.deepEqual(seen.map((i) => [i.hour, i.input]), [['2026-10-06T22:00:00Z', 20], ['2026-10-06T23:00:00Z', 21]]);
+});
+
+test('a total fed by two files waits until both are read', () => {
+  const { h, file, agents } = session();
+  fs.writeFileSync(file, line(1, 1, 1));
+  for (const dir of ['x', 'y']) { // two subagents of one name: one total
+    fs.mkdirSync(path.join(h, 'session', dir), { recursive: true });
+    fs.writeFileSync(path.join(h, 'session', dir, 'Scout.jsonl'), line(5, 2, 2) + line(6, 2, 2));
+  }
+  const state = emptyState();
+  const seen = [];
+  const budget = 3 * Buffer.byteLength(line(1, 1, 1)); // the first pass ends between the two files
+  for (let p = 0; p < 20; p++) seen.push(...collectUsage(agents, state, { home: h, now: NOW + p, budget }));
+  assert.deepEqual(seen.filter((i) => i.role === 'subagent').map((i) => [i.name, i.input]), [['Scout', 8]]);
+});
+
+test('usage.json written before cursors were kept per file is read on: no reread, no double count', () => {
+  const { h, file, agents } = session();
+  fs.writeFileSync(file, line(1, 10, 1));
+  const state = emptyState();
+  collectUsage(agents, state, { home: h, now: NOW });
+  const fk = `${A} ${file}`; // the old layout: no version, cursors and contributions under "<agent id> <path>"
+  const old = JSON.parse(JSON.stringify({
+    files: { [fk]: state.files[file] },
+    keys: Object.fromEntries(Object.entries(state.keys).map(([k, e]) => [k, { at: e.at, by: { [fk]: e.by[file] } }])),
+    dirty: [],
+  }));
+  fs.appendFileSync(file, line(2, 5, 5));
+  const meter = { left: 1e6 };
+  assert.deepEqual(total(collectUsage(agents, old, { home: h, now: NOW + 1, meter })), [['claude-opus-5-5', 15, 6, 0.000015]]);
+  assert.equal(1e6 - meter.left, Buffer.byteLength(line(2, 5, 5))); // only the new line
 });

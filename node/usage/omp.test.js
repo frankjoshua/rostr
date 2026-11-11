@@ -99,3 +99,10 @@ test('omp project folder: cwd relative to $HOME with / → -', () => {
   assert.equal(projectDir('/tmp/wake-size-test', '/home/u'), '-tmp-wake-size-test');
   assert.equal(projectDir('/home/user2/x', '/home/u'), '-home-user2-x');
 });
+
+test('omp: an absurd count in a line counts as 0, so its total stays one the server accepts', () => {
+  const { h, main } = home();
+  fs.appendFileSync(main, jsonl(msg('2026-10-06T23:06:00.000Z', 'claude-opus-5-5', usage(1e20, 5, 0, 0, null))));
+  const k = byKey(collectUsage([{ agent_id: A, kind: 'omp', session: main, cwd: null, env: {} }], emptyState(), { home: h, now: NOW }));
+  assert.deepEqual(nums(k['main/null/claude-opus-5-5/2026-10-06T23:00:00Z']).slice(0, 4), [10, 105, 0, 0]);
+});

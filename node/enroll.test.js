@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
 process.env.HOME = home;
@@ -20,6 +21,44 @@ test('missing config: written from the template, token 0600 at the default token
   assert.match(text, /^server = "https:\/\/rostr\.example\.net"$/m);
   assert.match(text, /^node_id = "n-1"$/m);
   assert.equal(loadConfig(file).node_id, 'n-1'); // the template is a valid config
+});
+
+test('a new config is private: its directory 0700, node.toml 0600 (it holds profile environment); an existing file keeps its mode', () => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-enroll-')), 'rostr');
+  const file = path.join(dir, 'node.toml');
+  const old = process.umask(0o022);
+  try {
+    enroll({ server: 'https://rostr.example.net', nodeId: 'n-1', token: 'rostr_secret', file });
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    fs.chmodSync(file, 0o640); // the owner's choice
+    enroll({ server: 'https://rostr.example.net', nodeId: 'n-2', token: 'rostr_secret', file });
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+  } finally { process.umask(old); }
+});
+
+test('a config that is not valid TOML is refused by name, before anything is written', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-enroll-')), 'node.toml');
+  fs.writeFileSync(file, 'accepted_spaces = [\n');
+  assert.throws(() => enroll({ server: 'https://rostr.example.net', nodeId: 'n-1', token: 'rostr_x', file }), (e) => e.message.startsWith(`${file}: `));
+  assert.equal(fs.readFileSync(file, 'utf8'), 'accepted_spaces = [\n');
+});
+
+test('rostr-node enroll reads the token from standard input when it is "-" or left out, so it is on no command line', () => {
+  const bin = path.join(__dirname, '../bin/rostr-node');
+  for (const [n, tail] of [['a', ['-']], ['b', []], ['c', ['--session', 'work2']]]) {
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
+    const r = spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', `n-${n}`, ...tail],
+      { input: `rostr_stdin_${n}\n`, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: cliHome } });
+    assert.equal(r.status, 0, r.stderr);
+    const token = n === 'c' ? 'node.work2.token' : 'node.token';
+    assert.equal(fs.readFileSync(path.join(cliHome, '.config/rostr', token), 'utf8'), `rostr_stdin_${n}\n`);
+  }
+  const none = spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', 'n-1'], { input: '', encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home } });
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /token must start with rostr_/);
+  const arg = spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', 'n-9', 'rostr_arg'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-')) } });
+  assert.equal(arg.status, 0, arg.stderr); // the token as an argument still works
 });
 
 test("--session: node.<session>.toml with herdr_session and its own token; the default node's files are left alone", () => {

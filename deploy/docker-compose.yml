@@ -1,7 +1,9 @@
 # rostr server: docker compose -f deploy/docker-compose.yml up -d --build
-# ROSTR_PORT (default 8787), ROSTR_BACKUP_DIR (host dir mounted at /backup, for copies of the database),
+# ROSTR_PORT (default 8787) on ROSTR_BIND (host address it is published on, default 0.0.0.0; 127.0.0.1 when a proxy on
+# this host fronts it), ROSTR_BACKUP_DIR (host dir mounted at /backup, for copies of the database),
 # ROSTR_SPACES (spaces `init` creates), ROSTR_CORS_ORIGINS (origins allowed to call the API from a browser),
-# ROSTR_TAILSCALE_PORT (optional: sign in with Tailscale; see below).
+# ROSTR_TAILSCALE_PORT (optional: sign in with Tailscale; see below), ROSTR_HEALTH_DETAIL (0 hides names in /health),
+# ROSTR_EVENT_RETENTION_DAYS (90), ROSTR_USAGE_RETENTION_DAYS (400).
 name: rostr
 services:
   rostr:
@@ -10,7 +12,7 @@ services:
     container_name: rostr   # a fixed name for `docker exec rostr …` (init, backups)
     restart: always
     ports:
-      - "${ROSTR_PORT:-8787}:8787"
+      - "${ROSTR_BIND:-0.0.0.0}:${ROSTR_PORT:-8787}:8787"
       # The Tailscale listener trusts the Tailscale-User-Login header, so it is published on the host's
       # loopback only, for `tailscale serve --bg ${ROSTR_TAILSCALE_PORT}` on this host. Unset, the server does
       # not open it and this maps a random loopback port to nothing.
@@ -22,8 +24,9 @@ services:
       ROSTR_TAILSCALE_PORT: ${ROSTR_TAILSCALE_PORT:-}
       ROSTR_SPACES: ${ROSTR_SPACES:-personal:Personal}   # read by `init` only
       ROSTR_CORS_ORIGINS: ${ROSTR_CORS_ORIGINS:-}
-      ROSTR_EVENT_RETENTION_DAYS: "90"
-      ROSTR_HEALTH_DETAIL: "1"
+      ROSTR_EVENT_RETENTION_DAYS: ${ROSTR_EVENT_RETENTION_DAYS:-90}
+      ROSTR_USAGE_RETENTION_DAYS: ${ROSTR_USAGE_RETENTION_DAYS:-400}
+      ROSTR_HEALTH_DETAIL: ${ROSTR_HEALTH_DETAIL:-1}
     volumes:
       - rostr_data:/data
       - ${ROSTR_BACKUP_DIR:-./backup}:/backup

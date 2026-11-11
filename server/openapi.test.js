@@ -80,6 +80,10 @@ test('schedule request and event schemas reject unknown states, executable field
   assert.equal(valid('Event', { ...event, data: { ...event.data, agent_ids: ['hidden'] } }), false);
   assert.equal(valid('Event', { ...event, data: { ...event.data, metadata: { raw: true } } }), false);
   assert.equal(valid('Event', { ...event, data: { schedule_id: 'schedule', name: 'Reviews' } }), false);
+  const removed = { ...event, type: 'schedule_removed', data: { schedule_id: 'schedule', name: 'Reviews' } };
+  assert.equal(valid('Event', removed), true);
+  assert.equal(valid('Event', { ...removed, agent_id: 'hidden' }), false);
+  assert.equal(valid('Event', { ...removed, data: { ...removed.data, source: { key: 'job' } } }), false);
 });
 
 test('inference schemas retain provider-only and unknown effort, constrain provenance and event payloads', () => {
@@ -182,7 +186,7 @@ test('responses conform to openapi.yaml', async (t) => {
     sockets.push(ws);
     const frames = [];
     const waiters = [];
-    const SCHEMA = { desired: 'NodeDesired', error: 'NodeError' };
+    const SCHEMA = { desired: 'NodeDesired', error: 'NodeError', report_ack: 'NodeReportAck' };
     ws.on('message', (raw) => {
       const f = JSON.parse(raw.toString());
       try { validate(schemaOf(SCHEMA[f.type] ?? 'unknown frame'), f, `/v1/node ${f.type} frame`); } catch (e) { frameErrors.push(e.message); }
@@ -390,6 +394,9 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(404, 'GET', '/v1/schedules', { query: '?agent=missing' });
   await expect(400, 'PATCH', '/v1/schedules/{id}', { params: { id: schedule.id }, body: { enabled: 'running' } });
   await expect(200, 'PATCH', '/v1/schedules/{id}', { params: { id: schedule.id }, body: { observation: null } });
+  await expect(204, 'DELETE', '/v1/schedules/{id}', { params: { id: schedule.id } });
+  await expect(404, 'DELETE', '/v1/schedules/{id}', { params: { id: schedule.id } });
+  await expect(201, 'POST', '/v1/schedules', { body: scheduleInput });           // the native job can be registered again
 
   // -- channels and contact
   const contactNone = await expect(409, 'GET', '/v1/agents/{ref}/contact', { params: { ref: twin.id } });
@@ -426,6 +433,9 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(400, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { colour: 'red' } });
   await expect(200, 'POST', '/v1/agents/{ref}/retire', { params: { ref: twin2.id } });
   await expect(409, 'POST', '/v1/agents/{ref}/retire', { params: { ref: twin2.id } });
+  await expect(409, 'POST', '/v1/agents', { body: agentBody({ name: 'late', reports_to: twin2.id }) });   // reporting to a retired agent
+  await expect(400, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { notes: 'n'.repeat(16385) } });
+  await expect(400, 'POST', '/v1/agents', { body: agentBody({ name: 'late', node: [office.id] }) });
   await expect(200, 'GET', '/v1/agents', { query: '?status=retired' });
 
   // -- reports to: an agent, a loop refused, a person; a viewer who cannot see the target gets it hidden
@@ -443,6 +453,13 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual(asViewer.artifacts, artifacts);
   assert.deepEqual(asViewer.inference, inference, 'safe inference is shown to viewers');
   await expect(403, 'GET', '/v1/agents/{ref}/contact', { params: { ref: reviewer.id }, token: bob.token.token });
+  // the log as a viewer reads it: channel events without settings or addresses, grants only when they name him
+  const viewed = (await expect(200, 'GET', '/v1/events', { query: '?limit=1000', token: bob.token.token })).events;
+  const channelEvents = viewed.filter((e) => e.type.startsWith('channel_') || e.type === 'address_changed');
+  assert.ok(channelEvents.some((e) => e.type === 'channel_added') && channelEvents.some((e) => e.type === 'address_changed'));
+  assert.ok(channelEvents.every((e) => Object.keys(e.data).every((k) => ['channel_id', 'type', 'from', 'to', 'by'].includes(k))));
+  assert.deepEqual(viewed.filter((e) => e.type === 'grant_issued').map((e) => e.data.id), [viewerGrant.id]);
+  assert.ok(!viewed.some((e) => e.type === 'untracked_seen'));
   await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { artifacts: [] }, token: bob.token.token });
   const claimGrant = (await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'claim', subject: { provider: 'tailscale', claim: 'domain', value: 'example.net' },
     role: 'viewer', object_type: 'space', object: { space: 'lab' }, expires_at: '2099-01-01T00:00:00Z' } })).grant;
@@ -529,9 +546,15 @@ test('responses conform to openapi.yaml', async (t) => {
   for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
     'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed',
-    'schedule_created', 'schedule_changed', 'inference_changed']) assert.ok(types.has(type), type);
+    'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed']) assert.ok(types.has(type), type);
   await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
   await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
+  const newest = await expect(200, 'GET', '/v1/events', { query: '?order=desc&limit=3' });
+  assert.deepEqual(newest.events.map((e) => e.seq), page.events.slice(-3).reverse().map((e) => e.seq));
+  assert.equal(newest.next, page.next);
+  assert.equal((await expect(200, 'GET', '/v1/events', { query: '?limit=-1' })).events.length, 1);
+  await expect(400, 'GET', '/v1/events', { query: '?order=sideways' });
+  await expect(400, 'GET', '/v1/stream', { query: '?since=abc' });
 
   const ac = new AbortController();
   const res = await fetch(`${base}/v1/stream?since=0`, { headers: { authorization: `Bearer ${boot.token}` }, signal: ac.signal });

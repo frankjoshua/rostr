@@ -105,9 +105,15 @@ function attach(ctx) {
   }
 }
 
+// Throws when `bridge detach` fails: the bridge is still on the pane (node/attach.js keeps its record).
 function detach(ctx) {
   const { bridge, state, pane } = setup(ctx);
-  if (bridge) ctx.sys.run(['env', `HERDR_PLUGIN_STATE_DIR=${state}`, bridge, 'detach', pane]);
+  if (!bridge) return;
+  const r = ctx.sys.run(['env', `HERDR_PLUGIN_STATE_DIR=${state}`, bridge, 'detach', pane]);
+  if (r.status !== 0) {
+    const line = String(r.stderr ?? '').split('\n')[0].trim();
+    throw new Error(`bridge detach exited ${r.status}${line ? `: ${line}` : ''}`);
+  }
 }
 
 // A bridge on the agent's pane that rostr did not start (herdr-buzz's prefix+y popup), looked at only when the

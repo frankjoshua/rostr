@@ -16,9 +16,10 @@ MARKS=$HOME/.local/state/herdr/plugins/herdr-buzz # herdr's state dir for herdr-
 FAKE=$HOME/.fake-agent                         # fake agents' session files and launches.log
 OWNER='' NODE_ID='' SRV='' HERDR_PID=''
 # Harness knobs (README Development): herdr inherits these and passes them to the rostr-node it starts. A pass at
-# least every 5 s instead of 30 s, a 5 s hold instead of 20 s, detection polled every 0.5 s instead of 3 s.
+# least every 5 s instead of 10 s, a 5 s hold instead of 20 s, detection polled every 0.5 s instead of 3 s, and a
+# start that waits 3 s instead of 15 s for the server's desired state before using the cached one.
 # Scenario waits are written in PASS_S and HOLD_S, so they keep their meaning at any value.
-export ROSTR_IDLE_PASS_MS=5000 ROSTR_HOLD_MS=5000 ROSTR_DETECT_POLL_MS=500
+export ROSTR_IDLE_PASS_MS=5000 ROSTR_HOLD_MS=5000 ROSTR_DETECT_POLL_MS=500 ROSTR_DESIRED_WAIT_MS=3000
 PASS_S=$((ROSTR_IDLE_PASS_MS / 1000)) HOLD_S=$((ROSTR_HOLD_MS / 1000))
 settle() { sleep "$PASS_S"; } # before checking that something did NOT happen: as long as the idle pass's interval
 

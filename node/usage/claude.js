@@ -8,7 +8,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const RECENT = 32; // a response's lines are adjacent; remember a few ids in case a pass ends between them
-const int = (x) => (Number.isFinite(x) && x > 0 ? Math.round(x) : 0);
+// Finite, positive and at most 2^40: one absurd count would make its total one the server refuses for good.
+const int = (x) => (Number.isFinite(x) && x > 0 && x <= 2 ** 40 ? Math.round(x) : 0);
 
 // Claude Code names a project's folder after its cwd with '/', '_' and '.' → '-'.
 const projectDir = (cwd) => cwd.replace(/[/_.]/g, '-');
@@ -74,4 +75,8 @@ function line(obj, file, x) {
   return [e];
 }
 
-module.exports = { locate, line, projectDir };
+// The transcript was not written to for an hour: no line of a remembered response can still follow, and
+// finished subagent transcripts (found again every pass) would otherwise keep their ids for good.
+function idle(x) { delete x.recent; }
+
+module.exports = { locate, line, idle, projectDir };

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { agentChanges, watchPanes, keepDesired, releasedPanes, retiring, pruneRemoved, KEEP_REMOVED_MS, CONFIRM_MS } = require('./register');
 
 const register = { space: 'personal', profiles: { omp: 'omp', claude: 'cl' }, label: /^([A-Za-z][A-Za-z_]*)-[0-9]+$/, repo: false };
-const CTO = { id: 'a-cto', name: 'CTO', space_slug: 'tesseract', kind: 'omp', cwd: '/agents/cto', reports_to: null };
+const CTO = { id: 'a-cto', name: 'CTO', space_slug: 'work', kind: 'omp', cwd: '/agents/cto', reports_to: null };
 const row = (over) => ({ ...CTO, ...over });
 const pane = (over) => ({ pane_id: 'w8:p1', workspace_id: 'w8', workspace_label: 'CTO-68', checkout_path: '/w/a', repo_root: '/src/app', cwd: '/w/a',
   kind: 'omp', agent_name: null, agent_status: 'idle', session_id: 'S1', ...over });
@@ -16,7 +16,7 @@ const fields = (c) => [c.name, c.space, c.reports_to];
 
 test('an untracked agent in a matching linked worktree is registered, reporting to the named agent in its space', () => {
   assert.deepEqual(run({}).changes, [{
-    op: 'register', pane_id: 'w8:p1', name: 'CTO-68', space: 'tesseract', kind: 'omp', cwd: '/w/a', profile: 'omp',
+    op: 'register', pane_id: 'w8:p1', name: 'CTO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
     workspace_label: 'CTO-68', session_id: 'S1', reports_to: 'a-cto',
   }]);
   assert.equal(run({ observed: [pane({ kind: 'claude', session_id: null })] }).changes[0].profile, 'cl');

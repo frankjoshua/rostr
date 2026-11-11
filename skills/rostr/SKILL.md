@@ -26,11 +26,15 @@ It tells you how to reach an agent; you (or the user) use that channel. It sends
   let the CLI read it.
 - `rostr me` shows who you are to rostr and your grants (`viewer`, `member`, `operator`, `owner` on a space,
   agent, tag or node). Run it first when unsure what you may do. `rostr me --json` gives raw `GET /v1/me`.
-- Add `--json` to any command to parse its output. `rostr get <path>` reads any JSON endpoint with the same
-  credentials (events, nodes, grants, health) and prints the JSON.
+- Add `--json` to any command to parse its output: it prints the API's answer unchanged (a command whose
+  answer has no body, such as `… rm`, prints `{"removed"|"revoked"|"unlinked": "<id>"}`). Without it the
+  output is text for people, and control characters in names and other API strings show as `\xNN`.
+  `rostr get <path>` reads any JSON endpoint with the same credentials (events, nodes, grants, health) and
+  prints the JSON.
 - Exit codes: `0` ok, `1` not found / conflict / server unreachable / other error, `2` forbidden (missing
   role, or no valid credential), `64` usage (bad flags, or no `ROSTR_URL` anywhere). Errors go to stderr as
-  `HTTP <status> <method> <path>: <body>`.
+  one line: `HTTP <status> <method> <path>: <body>` (a long body is cut short), or `<method> <path>: <reason>`
+  when the server did not answer or its answer was not JSON.
 - An agent reference (`<ref>`) is its id or its unique name. A name used in two spaces answers `409
   ambiguous` with the candidates; use the id then.
 
@@ -47,7 +51,7 @@ It tells you how to reach an agent; you (or the user) use that channel. It sends
 | Whom does X report to? | `rostr agent show X` (`reports to` line) |
 | What does X cost? | `rostr usage --agent X --by model` or `--by role`; `--since 7d` (default last 24 h) |
 | What did everyone spend? | `rostr usage --since 24h --by agent` (add `,model` for a split) |
-| What happened to X? | `rostr get '/v1/events?agent=X&limit=1000'` (oldest first; see below) |
+| What happened to X? | `rostr get '/v1/events?agent=X&order=desc&limit=50'` (newest first; see below) |
 | Is everything healthy? | `rostr get /health` |
 | What runs on computer N? | `rostr agents --node N`; `rostr get /v1/nodes` for each computer's state |
 | Conflicts or untracked agents on N? | `rostr get /v1/nodes/<node id>` (`conflicts`, `untracked`; owner or grant on the node) |
@@ -57,8 +61,9 @@ It tells you how to reach an agent; you (or the user) use that channel. It sends
 
 Team of X as names: `rostr agents --json | jq -r '.agents[] | select(.reports_to.name? == "X") | .name'`.
 
-Events: a page scans at most 1000 events after `since` (default 0), oldest first, and `next` is the last
-seq scanned; repeat with `&since=<next>` until `next` stops changing to reach the newest. Each event has
+Events: `order=desc` returns the newest first. Without it a page scans at most 1000 events after `since`
+(default 0), oldest first, and `next` is the last seq scanned; repeat with `&since=<next>` until `next` stops
+changing to read the whole log. Each event has
 `type`, `at` and `data`. Useful types: `status_changed`, `launched`, `resumed`, `launch_failed` (`data.error`,
 `data.retry_at`), `exited`, `conflict`, `agent_retired`. An agent the client registered or retired by itself
 carries `data.by: "node"` and a `data.reason` (`seen`, `worktree`, `pane_closed`, `exited`, `worktree_removed`).
@@ -78,16 +83,20 @@ Only message an agent when the user asked you to. Then:
    reviewer (0192…) in work: idle
      buzz attached Buzz #reviewer (npub1…) on wss://relay.example.net
      herdr-pane ok pane w3:p1 on workstation
-       prompt: ssh alice@workstation herdr agent prompt reviewer '<text>'
-       read: ssh alice@workstation herdr agent read reviewer --source recent-unwrapped
-       status: ssh alice@workstation herdr agent get reviewer
-       attach: ssh alice@workstation herdr terminal session control reviewer
+       prompt: ssh alice@workstation 'herdr agent prompt reviewer '\''<text>'\'''
+       read: ssh alice@workstation 'herdr agent read reviewer --source recent-unwrapped'
+       status: ssh alice@workstation 'herdr agent get reviewer'
+       attach: ssh alice@workstation 'herdr terminal session control reviewer'
    ```
 3. Prefer the agent's own channel (e.g. Buzz: post to that identity in its channel with the user's Buzz
    client) when it has one in state `attached`. Otherwise use the `herdr-pane` commands as printed:
-   replace `<text>`, keep the quoting. The `ssh …` prefix appears when the agent's computer has an ssh
-   target; drop it only when that agent runs on the computer you are on. A named herdr session shows as
-   `herdr --session <name> …`.
+   replace `<text>` and change nothing else, the quoting least of all. When the agent's computer has an ssh
+   target, the whole remote command is one quoted argument of `ssh <target>`, so the remote shell reads the
+   text exactly once and backticks, `$` and `;` in it stay text. In that ssh form the text must not contain a
+   single quote (`'`): reword it. The ssh form is printed whenever the agent's computer has an ssh target,
+   also when you are on that computer; there you may run the remote command itself instead, which is
+   `herdr agent prompt reviewer '<text>'` (a single quote in the text is then written `'\''`). A computer
+   without an ssh target prints that plain form. A named herdr session shows as `herdr --session <name> …`.
 4. Never guess pane ids or herdr names, and never type into panes you were not asked to touch. `herdr agent
    prompt` refuses a `blocked` agent (`agent_blocked`); do not force it with raw keys unless asked.
 
@@ -145,10 +154,12 @@ rostr schedule show <schedule id> --json
 # Only when asked, with operator on the space:
 rostr schedule add --config '{"space":"work","name":"Hourly check","source":{"kind":"cron","key":"alice:hourly-check","location":{"kind":"external","label":"workstation","ref":"workstation:user:alice"}},"enabled":true,"definition":{"native":"0 * * * *","timezone":"UTC","summary":"Runs an existing check"}}'
 rostr schedule edit <schedule id> --config '{"metadata":{"purpose":"Local maintenance"}}'
+rostr schedule rm <schedule id>
 ```
 
 - These writes affect rostr records only. They do not create/disable cron jobs, edit systemd units or
-  trigger agents. Do not use `enabled: false` as a way to stop the real job.
+  trigger agents. Do not use `enabled: false` as a way to stop the real job; `schedule rm` removes rostr's
+  record and leaves the job alone.
 - Records have their own ids and space. `source` has `kind`, native `key`, authoritative `location`
   and opaque `locator`; execution placement can be a node, pool, external location or unknown.
   Definition location, expected execution placement and last executor are separate facts.
@@ -165,7 +176,7 @@ rostr schedule edit <schedule id> --config '{"metadata":{"purpose":"Local mainte
   replaces all targets: do not echo a filtered view when editing associations. Metadata-only or
   placement-only edits retain omitted targets, including hidden ones.
 - Store safe projections, not raw commands, environment values or credentials. Metadata is
-  free-form JSON, not an automatic secrets filter. `schedule_created`/`schedule_changed` events
+  free-form JSON, not an automatic secrets filter. `schedule_created`/`schedule_changed`/`schedule_removed` events
   carry safe id/name/field summaries; schedules do not change node desired state or `/health`.
 - An empty list means no visible records were registered. There is no automatic discovery of
   timers or cron jobs. See the README's Schedules section and OpenAPI for the complete contract.

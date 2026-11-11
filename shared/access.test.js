@@ -91,7 +91,7 @@ test('node target: matches node grants only', () => {
 });
 
 test('principal grant for someone else does not match', () => {
-  assert.equal(sees(who([grant({ subject: { principal: 'pr-laura' } })]), agentT(CIO)), false);
+  assert.equal(sees(who([grant({ subject: { principal: 'pr-carol' } })]), agentT(CIO)), false);
 });
 
 test('claim grant: single-valued claim must equal the value', () => {

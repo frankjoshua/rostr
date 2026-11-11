@@ -5,20 +5,23 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { cleanInference } = require('../../shared/inference');
-const { READERS, readerContext, readNew, PASS_BYTES } = require('./index');
+const { READERS, readerContext, readNew, inTurn, PASS_BYTES } = require('./index');
 
-const VERSION = 1;
+const VERSION = 2;
 const MAX_NODES = 256;
+const PARTS = ['model', 'effort', 'selection'];
+const ROOT = ['', -1, -1, -1];
 const blank = () => ({ model: null, effort: null, selection: null });
 const identity = (a) => JSON.stringify([a.pane_id, a.kind, a.session]);
 
+// Bound agents with a reader. session: the pane's live session reference while the pane runs the agent's
+// kind, else null: nothing is read or reported for it, and its cursor waits for that session to return.
 function inferenceAgents(desired, bindings, observed) {
   const panes = new Map(observed.map((p) => [p.pane_id, p]));
-  return desired.flatMap((d) => {
-    const p = panes.get(bindings[d.id]?.pane_id);
-    return READERS[d.kind] && p?.kind === d.kind && typeof p.session_id === 'string' && p.session_id
-      ? [{ agent_id: d.id, pane_id: p.pane_id, kind: d.kind, session: p.session_id, cwd: d.cwd || p.cwd || null, env: d.env || {} }]
-      : [];
+  return desired.filter((d) => bindings[d.id] && READERS[d.kind]).map((d) => {
+    const p = panes.get(bindings[d.id].pane_id);
+    const live = p?.kind === d.kind && typeof p.session_id === 'string' && p.session_id;
+    return { agent_id: d.id, pane_id: bindings[d.id].pane_id, kind: d.kind, session: live || null, cwd: d.cwd || p?.cwd || null, env: d.env || {} };
   });
 }
 
@@ -69,18 +72,46 @@ function ompSnapshot(o, prev) {
   return next;
 }
 
-function remember(x, id, snapshot) {
-  // Snapshot objects share their observations in memory. The persisted cache is deliberately bounded;
-  // old branch parents are recovered from the file, never an unbounded per-message index.
-  x.nodes.push([id, snapshot]);
+// The cache of recent tree entries, kept in usage.json: x.nodes = [id, model, effort, selection] per
+// entry, each an index into x.seen (-1: none), the observations those entries share; [id] alone is an
+// entry whose parent was not in the cache. Most entries change nothing, so a whole snapshot per entry
+// would be written out hundreds of times over.
+const refTo = (x, value) => (!value ? -1 : x.seen.at(-1) === value ? x.seen.length - 1 : x.seen.push(value) - 1);
+const snapshotAt = (x, node) => Object.fromEntries(PARTS.map((k, i) => [k, x.seen[node[i + 1]] ?? null]));
+
+// Drop the observations no cached entry points at any more.
+function pack(x) {
+  const moved = new Map();
+  const seen = [];
+  for (const n of x.nodes) {
+    for (let i = 1; i < n.length; i++) {
+      if (n[i] < 0) continue;
+      if (!moved.has(n[i])) moved.set(n[i], seen.push(x.seen[n[i]]) - 1);
+      n[i] = moved.get(n[i]);
+    }
+  }
+  x.seen = seen;
+}
+
+function remember(x, node) {
+  // The persisted cache is deliberately bounded; old branch parents are recovered from the file, never
+  // an unbounded per-message index.
+  x.nodes.push(node);
   if (x.nodes.length > MAX_NODES) x.nodes.splice(0, x.nodes.length - MAX_NODES);
+  if (x.seen.length > 4 * MAX_NODES) pack(x);
 }
 
 function ompLine(o, x, end) {
   if (!isTree(o)) return;
-  const parent = o.parentId === null ? blank() : x.nodes.findLast((n) => n[0] === o.parentId)?.[1] ?? null;
-  const snapshot = parent ? ompSnapshot(o, parent) : null;
-  remember(x, o.id, snapshot);
+  const parent = o.parentId === null ? ROOT : x.nodes.findLast((n) => n[0] === o.parentId);
+  const node = [o.id];
+  let snapshot = null;
+  if (parent?.length > 1) {
+    const prev = snapshotAt(x, parent);
+    snapshot = ompSnapshot(o, prev);
+    PARTS.forEach((k, i) => node.push(snapshot[k] === prev[k] ? parent[i + 1] : refTo(x, snapshot[k])));
+  }
+  remember(x, node);
   // Out-of-band helper calls belong to their initiating branch, not necessarily the active leaf.
   if (o.type === 'model_usage') return;
   x.snapshot = snapshot;
@@ -90,7 +121,8 @@ function ompLine(o, x, end) {
 }
 
 function nativeLine(o, kind, x) {
-  if (kind === 'claude' && o.type === 'assistant' && o.isSidechain !== true) {
+  // Claude Code writes an API error as an assistant line with model `<synthetic>`: no model answered.
+  if (kind === 'claude' && o.type === 'assistant' && o.isSidechain !== true && o.message?.model !== '<synthetic>') {
     x.snapshot = {
       model: modelOf(o.message?.model, o.message?.provider, 'claude-response', o.timestamp),
       effort: effortOf(null, o.effort, 'claude-response', o.timestamp),
@@ -148,9 +180,11 @@ function ancestor(o, r) {
 
 // Read complete lines backwards without retaining transcript fragments between passes. Cursor always
 // points at a line boundary except while discarding an oversized record. Parents precede children, so
-// a single backwards walk follows only the chosen ancestry and skips every abandoned branch.
+// a single backwards walk follows only the chosen ancestry and skips every abandoned branch. As in
+// readNew, r.long lets the next read take a whole budget when what the pass had left held no whole line.
 function readBack(file, r, left, budget) {
-  const want = Math.min(r.cursor, left);
+  const want = Math.min(r.cursor, r.long ? budget : left);
+  delete r.long;
   if (!want) return 0;
   const start = r.cursor - want;
   const buf = Buffer.allocUnsafe(want);
@@ -169,9 +203,11 @@ function readBack(file, r, left, budget) {
   let complete = false;
   while (end > 0 && !r.done && !r.failed) {
     const contentEnd = buf[end - 1] === 10 ? end - 1 : end;
-    const nl = buf.lastIndexOf(10, contentEnd - 1);
+    // lastIndexOf counts a negative position from the end: a read that starts on a newline must not ask
+    const nl = contentEnd > 0 ? buf.lastIndexOf(10, contentEnd - 1) : -1;
     if (nl < 0 && start > 0) {
-      if (!complete && want >= budget) { r.cursor = start; r.dropping = true; }
+      if (!complete && end >= budget) { r.cursor = start; r.dropping = true; }
+      else if (!complete && want < budget) r.long = true;
       break;
     }
     const begin = nl + 1;
@@ -196,26 +232,51 @@ function sideSession(file) {
   return false;
 }
 
-function collectInference(agents, state, { home = os.homedir(), budget = PASS_BYTES, meter = null, log = () => {} } = {}) {
-  const ctx = { ...readerContext(home), mainOnly: true };
+// Version 1 cached a whole snapshot per entry ([id, snapshot|null]). Converted where it lies, so the
+// cursor and the cache carry over and nothing is read again. False: a version this code cannot read.
+function current(f) {
+  if (f.version === 1) {
+    const x = f.x, at = new Map();
+    x.seen = [];
+    const ref = (value) => {
+      if (!value) return -1;
+      const text = JSON.stringify(value);
+      if (!at.has(text)) at.set(text, x.seen.push(value) - 1);
+      return at.get(text);
+    };
+    x.nodes = x.nodes.map(([id, snapshot]) => (snapshot ? [id, ...PARTS.map((k) => ref(snapshot[k]))] : [id]));
+    f.version = VERSION;
+  }
+  return f.version === VERSION;
+}
+
+// One pass. agents: inferenceAgents(); state: usage.json (mutated, under `inference`). State goes when
+// its agent left the list or shows another pane, kind or session; a pass in which the agent has no live
+// session only waits.
+function collectInference(agents, state, { home = os.homedir(), now = Date.now(), budget = PASS_BYTES, meter = null, log = () => {} } = {}) {
+  const ctx = { ...readerContext(home, now), mainOnly: true };
   state.inference ??= {};
-  const active = new Set(agents.map((a) => a.agent_id));
-  for (const id of Object.keys(state.inference)) if (!active.has(id)) delete state.inference[id];
+  const listed = new Set(agents.map((a) => a.agent_id));
+  for (const id of Object.keys(state.inference)) if (!listed.has(id)) delete state.inference[id];
   let left = Math.min(budget, meter?.left ?? budget);
-  for (const a of agents) {
+  const order = inTurn(agents, state);
+  for (const [i, a] of order.entries()) {
+    const had = left > 0;
     let f = state.inference[a.agent_id];
-    if (f && (f.version !== VERSION || f.identity !== identity(a))) { delete state.inference[a.agent_id]; f = null; }
     if (f) f.ready = false;
     try {
       if (!a.session || !READERS[a.kind]) continue;
+      if (f && (f.identity !== identity(a) || !current(f))) { delete state.inference[a.agent_id]; f = null; }
       const main = READERS[a.kind].locate(a, ctx)?.files.find((file) => file.role === 'main');
       if (!main || (a.kind === 'omp' && sideSession(main.path))) continue;
-      const st = fs.statSync(main.path);
-      if (!st.isFile()) continue;
+      const st = fs.statSync(main.path, { throwIfNoEntry: false });
+      if (!st?.isFile()) continue; // a referenced file that is not there (yet) is unknown, not an error
       if (!f || f.path !== main.path || f.ino !== st.ino || st.size < f.offset) {
-        f = state.inference[a.agent_id] = { version: VERSION, identity: identity(a), path: main.path, ino: st.ino, offset: 0, skip: false, ready: false, x: { nodes: [], snapshot: blank() } };
+        f = state.inference[a.agent_id] = { version: VERSION, identity: identity(a), path: main.path, ino: st.ino, offset: 0, skip: false, ready: false, x: { nodes: [], seen: [], snapshot: blank() } };
       }
-      if (f.offset < st.size && left > 0) {
+      // Up to date when every complete line is read: a last line still being written changes nothing yet.
+      let upToDate = f.offset === st.size;
+      if (!upToDate && left > 0) {
         const r = readNew(main.path, f, st.size, left, budget, (text, offset) => {
           let o;
           try { o = JSON.parse(text); } catch { return; }
@@ -224,17 +285,19 @@ function collectInference(agents, state, { home = os.homedir(), budget = PASS_BY
           else nativeLine(o, a.kind, f.x);
         });
         left -= r.bytes;
+        upToDate = !r.behind;
         // A skipped record might itself have changed the active branch. Never label old context as
         // current until a subsequent known tree entry (or a recoverable ancestry) supplies evidence.
         if (f.skip) { f.x.snapshot = null; f.x.tip = null; f.x.recovery = null; }
+        pack(f.x);
       }
-      if (f.offset !== st.size || f.skip) continue;
+      if (!upToDate || f.skip) continue;
       if (a.kind === 'omp' && !f.x.snapshot && f.x.tip) {
         const r = f.x.recovery ??= recoveryFor(f.x);
         if (!r.failed && left > 0) left -= readBack(main.path, r, left, budget);
         if (r.done) {
           f.x.snapshot = { model: r.model ?? null, effort: r.effort, selection: r.selection };
-          remember(f.x, f.x.tip, f.x.snapshot);
+          remember(f.x, [f.x.tip, ...PARTS.map((k) => refTo(f.x, f.x.snapshot[k]))]);
           f.x.recovery = null;
         }
       }
@@ -242,9 +305,11 @@ function collectInference(agents, state, { home = os.homedir(), budget = PASS_BY
     } catch (e) {
       if (f) f.ready = false;
       log(`inference: ${a.kind} agent ${a.agent_id}: ${e.message}`);
+    } finally {
+      if (had && left <= 0) state.start = order[(i + 1) % order.length].agent_id;
     }
   }
-  if (meter) meter.left = left;
+  if (meter) meter.left = Math.max(0, left);
   return reportedInference(agents, state);
 }
 

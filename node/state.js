@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { nodeSession } = require('./herdr');
+const { nodeSession, socketPathFor } = require('./herdr');
 
 // Plugin hooks get HERDR_PLUGIN_STATE_DIR, the same for every herdr session. Outside a hook (`rostr-node run`, a
 // terminal) the default is that directory, by herdr's rule ($XDG_STATE_HOME or ~/.local/state, then
@@ -30,22 +30,60 @@ function readJson(name, fallback) {
   }
 }
 
-// Atomic: a crash mid-write leaves the old file, never half a file.
-function writeJson(name, obj) {
+// Atomic: a crash mid-write leaves the old file, never half a file. compact: no indentation (a big file).
+function writeJson(name, obj, { compact = false } = {}) {
   fs.mkdirSync(stateDir(), { recursive: true });
   const file = statePath(name);
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify(obj, null, 1));
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(obj, null, compact ? 0 : 1));
   fs.renameSync(`${file}.tmp`, file);
 }
 
-// loop.pid is {pid, socket, since}. Returns it while that pid is alive AND is a rostr loop (a stale
-// pidfile's pid may have been reused by an unrelated process, which start.js must never signal).
+// loop.pid is {pid, socket, since}; the loop writes it at startup and removes it on exit. loop.lock supplies the
+// process lock. Returns the pidfile while its pid is alive AND is this session's loop: a pid left by a loop that died may
+// have been reused by an unrelated process, or by another session's loop, which must never be signalled or
+// taken for this one. A loop is told by its command line: start.js starts `node/loop.js --socket <its herdr
+// socket>`; `rostr-node run --session <name>` names its session, and without --session its session came from its
+// environment, which cannot be seen, so it is taken as this session's.
 function liveLoop() {
   const info = readJson('loop.pid', null);
   if (!Number.isInteger(info?.pid)) return null;
   try { process.kill(info.pid, 0); } catch (e) { if (e.code !== 'EPERM') return null; }
-  const args = spawnSync('ps', ['-o', 'args=', '-p', String(info.pid)], { encoding: 'utf8' }).stdout || '';
-  return /node\/loop\.js|rostr-node run/.test(args) ? info : null;
+  const args = (spawnSync('ps', ['-o', 'args=', '-p', String(info.pid)], { encoding: 'utf8' }).stdout || '').trim();
+  const plugin = /node\/loop\.js(?: --socket (.+))?$/.exec(args);
+  const run = /rostr-node run(?: --session (\S+))?$/.exec(args);
+  const socket = plugin ? plugin[1] : run?.[1] ? path.resolve(socketPathFor(run[1])) : undefined;
+  return (plugin || run) && (socket === undefined || socket === info.socket) ? info : null;
 }
 
-module.exports = { stateDir, statePath, readJson, writeJson, liveLoop };
+// SQLite already ships with rostr. Its process lock closes the stale-pidfile takeover race: two starters cannot
+// both remove the old pidfile and become its owner. The OS releases the lock even on SIGKILL or a crash.
+const locks = new Map();
+function lockLoop(socket) {
+  fs.mkdirSync(stateDir(), { recursive: true });
+  const file = statePath('loop.pid'), mine = `${file}.${process.pid}`;
+  if (!locks.has(file)) {
+    const lock = new (require('better-sqlite3'))(statePath('loop.lock'), { timeout: 0 });
+    try { lock.exec('BEGIN EXCLUSIVE'); } catch (e) {
+      lock.close();
+      if (e.code !== 'SQLITE_BUSY') throw e;
+      const owner = liveLoop();
+      throw new Error(owner ? `a loop is already running (pid ${owner.pid}, herdr ${owner.socket})` : 'a loop is already starting');
+    }
+    locks.set(file, lock);
+  }
+  const info = { pid: process.pid, socket, since: new Date().toISOString() };
+  const text = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
+  fs.writeFileSync(mine, JSON.stringify(info, null, 1));
+  try {
+    for (let tries = 0; ; tries++) {
+      try { fs.linkSync(mine, file); return info; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      const seen = text(file);
+      const owner = liveLoop();
+      if (owner && owner.pid !== process.pid) throw new Error(`a loop is already running (pid ${owner.pid}, herdr ${owner.socket})`);
+      if (tries === 5) throw new Error(`could not take ${file}: other loops keep taking it`);
+      if (seen !== null && text(file) === seen) fs.rmSync(file, { force: true }); // still the lock found stale
+    }
+  } finally { fs.rmSync(mine, { force: true }); }
+}
+
+module.exports = { stateDir, statePath, readJson, writeJson, liveLoop, lockLoop };

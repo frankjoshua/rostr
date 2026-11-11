@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 
 const CLI = path.join(__dirname, 'rostr');
 const CIO = '0192f1c4-7a10-7c3e-9b1d-5e8f0aa3f9c2';
@@ -42,9 +42,11 @@ const server = http.createServer((req, res) => {
   req.on('data', (c) => { raw += c; });
   req.on('end', () => {
     requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
-    const [status, payload] = routes[`${req.method} ${req.url}`] || [404, { error: 'not_found', detail: 'no such route' }];
+    const route = routes[`${req.method} ${req.url}`] || [404, { error: 'not_found', detail: 'no such route' }];
+    if (typeof route === 'function') return route(res); // a response that is not the API's JSON
+    const [status, payload] = route;
     res.writeHead(status, { 'content-type': 'application/json' });
-    res.end(payload === undefined ? '' : JSON.stringify(payload));
+    return res.end(payload === undefined ? '' : JSON.stringify(payload));
   });
 });
 
@@ -81,8 +83,42 @@ test('contact without --json prints type, state and text per channel, and runnab
   assert.equal(r.code, 0);
   assert.match(r.stdout, /^CIO \(0192f1c4-.*\) in work: working$/m);
   assert.match(r.stdout, /^ {2}herdr-pane ok pane w25:p4 on workstation$/m);
-  assert.match(r.stdout, /^ {4}prompt: ssh alice@workstation herdr agent prompt cio '<text>'$/m);
+  // behind ssh the remote command is one argument, so the remote shell parses it exactly once
+  assert.ok(r.stdout.includes(`\n    prompt: ssh alice@workstation 'herdr agent prompt cio '\\''<text>'\\'''\n`), r.stdout);
+  assert.ok(r.stdout.includes(`\n    status: ssh alice@workstation 'herdr agent get cio'\n`), r.stdout);
   assert.match(r.stdout, /^ {2}buzz attached Buzz #CIO \(npub1cio\) on wss:\/\/relay\.example\.net$/m);
+});
+
+const paneChannel = (commands) => ({
+  agent: CONTACT.agent, status: 'idle',
+  channels: [{ ...CONTACT.channels[0], display: { text: 'pane w25:p4 on workstation', commands } }],
+});
+
+test('contact prints a local command as it is and quotes every word of the ssh prefix', async () => {
+  routes['GET /v1/agents/cio/contact'] = [200, paneChannel({ prompt: ['herdr', 'agent', 'prompt', 'cio', '<text>'] })];
+  let r = await run(['contact', 'cio']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^ {4}prompt: herdr agent prompt cio '<text>'$/m);
+  routes['GET /v1/agents/cio/contact'] = [200, paneChannel({
+    status: ['herdr', 'agent', 'get', 'cio'], remote_prefix: ['ssh', 'alice@workstation; touch /tmp/x #'],
+  })];
+  r = await run(['contact', 'cio']);
+  assert.match(r.stdout, /^ {4}status: ssh 'alice@workstation; touch \/tmp\/x #' 'herdr agent get cio'$/m);
+});
+
+test('contact skips commands a node described badly instead of failing', async () => {
+  const good = ['herdr', 'agent', 'read', 'cio'];
+  routes['GET /v1/agents/cio/contact'] = [200, paneChannel({ prompt: 'herdr agent prompt cio', status: ['herdr', 5], attach: [], read: good })];
+  let r = await run(['contact', 'cio']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `CIO (${CIO}) in work: idle\n  herdr-pane ok pane w25:p4 on workstation\n    read: herdr agent read cio\n`);
+  // a prefix that cannot be rendered would turn remote commands into local ones: print none
+  for (const commands of ['herdr agent get cio', [good], { read: good, remote_prefix: 'ssh alice@workstation' }]) {
+    routes['GET /v1/agents/cio/contact'] = [200, paneChannel(commands)];
+    r = await run(['contact', 'cio']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout, `CIO (${CIO}) in work: idle\n  herdr-pane ok pane w25:p4 on workstation\n`, JSON.stringify(commands));
+  }
 });
 
 test('contact without --json shows a channel with no display yet, and why one failed', async () => {
@@ -205,15 +241,93 @@ test('unreachable server exits 1', async () => {
   assert.match(r.stderr, /ECONNREFUSED/);
 });
 
-test('principal add prints the new id and its first token', async () => {
+test('grant add --tag splits at the first colon only: a tag may contain colons', async () => {
+  routes['POST /v1/grants'] = [201, { grant: { id: 'g1' } }];
+  const r = await run(['grant', 'add', '--principal', CIO, '--role', 'operator', '--tag', 'work:team:review']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(requests[0].body.object, { space: 'work', tag: 'team:review' });
+  for (const tag of ['work', 'work:', ':review']) {
+    const bad = await run(['grant', 'add', '--principal', CIO, '--role', 'operator', '--tag', tag]);
+    assert.equal(bad.code, 64, tag);
+    assert.match(bad.stderr, /--tag must look like space:tag/);
+  }
+  assert.equal(requests.length, 1);
+});
+
+test('principal add prints the new id, its first token\'s id and the token', async () => {
   routes['POST /v1/principals'] = [201, {
     principal: { id: '0192f1c4-3333-7000-8000-000000000001', type: 'service', name: 'waker' },
     token: { id: '0192f1c4-4444-7000-8000-000000000001', token: 'rostr_abc', scope: 'member' },
   }];
   const r = await run(['principal', 'add', '--type', 'service', '--name', 'waker', '--scope', 'member']);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stdout, '0192f1c4-3333-7000-8000-000000000001 rostr_abc\n');
+  assert.equal(r.stdout, '0192f1c4-3333-7000-8000-000000000001 0192f1c4-4444-7000-8000-000000000001 rostr_abc\n');
   assert.deepEqual(requests[0].body, { type: 'service', name: 'waker', scope: 'member' });
+});
+
+test('token create prints the token id with the token; token rm revokes by that id', async () => {
+  const T = '0192f1c4-4444-7000-8000-000000000002';
+  routes['POST /v1/tokens'] = [201, { id: T, token: 'rostr_def', principal_id: CIO, scope: 'viewer' }];
+  routes[`DELETE /v1/tokens/${T}`] = [204, undefined];
+  const made = await run(['token', 'create', '--scope', 'viewer']);
+  assert.equal(made.code, 0, made.stderr);
+  assert.equal(made.stdout, `${T} rostr_def\n`);
+  assert.deepEqual(requests[0].body, { scope: 'viewer' });
+  const gone = await run(['token', 'rm', made.stdout.split(' ')[0]]);
+  assert.equal(gone.code, 0, gone.stderr);
+  assert.equal(gone.stdout, `revoked token ${T}\n`);
+  assert.deepEqual([requests[1].method, requests[1].url], ['DELETE', `/v1/tokens/${T}`]);
+  const again = await run(['token', 'rm', 'nope']);
+  assert.equal(again.code, 1);
+});
+
+test('space add creates a space; node add enrols a computer and prints its id and token', async () => {
+  routes['POST /v1/spaces'] = [201, { space: { id: 's1', slug: 'work', name: 'Work', join_rules: {}, created_at: 'x' } }];
+  routes['POST /v1/nodes'] = [201, { id: 'n1', token: 'rostr_node' }];
+  const space = await run(['space', 'add', 'work', '--name', 'Work']);
+  assert.equal(space.code, 0, space.stderr);
+  assert.equal(space.stdout, 'created space work\n');
+  assert.deepEqual(requests[0].body, { slug: 'work', name: 'Work' });
+  const node = await run(['node', 'add', '--name', 'workstation', '--ssh-target', 'alice@workstation']);
+  assert.equal(node.code, 0, node.stderr);
+  assert.equal(node.stdout, 'n1 rostr_node\n');
+  assert.deepEqual(requests[1].body, { name: 'workstation', ssh_target: 'alice@workstation' });
+  const plain = await run(['node', 'add', '--name', 'laptop', '--json']);
+  assert.deepEqual(JSON.parse(plain.stdout), { id: 'n1', token: 'rostr_node' });
+  assert.deepEqual(requests[2].body, { name: 'laptop' });
+  for (const args of [['space', 'add', '--name', 'Work'], ['space', 'add', 'work'], ['node', 'add']]) {
+    const bad = await run(args);
+    assert.equal(bad.code, 64, args.join(' '));
+  }
+  assert.equal(requests.length, 3);
+});
+
+test('schedule rm deletes the inventory record', async () => {
+  routes['DELETE /v1/schedules/sched-1'] = [204, undefined];
+  const r = await run(['schedule', 'rm', 'sched-1']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, 'removed schedule inventory record sched-1\n');
+  assert.equal(requests[0].method, 'DELETE');
+  const none = await run(['schedule', 'rm', '']);
+  assert.equal(none.code, 64);
+  assert.equal(requests.length, 1);
+});
+
+test('--json prints JSON for the commands whose answer has no body', async () => {
+  const P = '0192f1c4-3333-7000-8000-000000000002';
+  const cases = [
+    [['channel', 'rm', 'ops', 'c1'], 'DELETE /v1/agents/ops/channels/c1', { removed: 'c1' }],
+    [['schedule', 'rm', 'sched-1'], 'DELETE /v1/schedules/sched-1', { removed: 'sched-1' }],
+    [['grant', 'rm', 'g1'], 'DELETE /v1/grants/g1', { revoked: 'g1' }],
+    [['token', 'rm', 't1'], 'DELETE /v1/tokens/t1', { revoked: 't1' }],
+    [['principal', 'tailscale', P, 'none'], `DELETE /v1/principals/${P}/tailscale`, { unlinked: P }],
+  ];
+  for (const [args, route, expected] of cases) {
+    routes[route] = [204, undefined];
+    const r = await run([...args, '--json']);
+    assert.equal(r.code, 0, `${args.join(' ')}: ${r.stderr}`);
+    assert.deepEqual(JSON.parse(r.stdout), expected);
+  }
 });
 
 test('principal tailscale links a login with PUT; none unlinks with DELETE', async () => {
@@ -515,4 +629,64 @@ test('get sends one GET of the path with the token and prints the JSON; a path w
   r = await run(['get', '/v1/nodes/nope']);
   assert.equal(r.code, 1);
   assert.equal(requests.length, 2);
+});
+
+const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/; // every control character but the line ends the CLI writes itself
+
+test('text output escapes control characters in what the API returned; --json stays exact', async () => {
+  const name = 'ok\u001b]52;c;ZXZpbA==\u0007\u001b[2J\nforged-row';
+  const agent = { ...inferenceAgent(null), name, notes: 'a\u009bnote\u007f', workspace_label: 'tab\there',
+    tokens: [{ source: 'herdr-pane', name: 'title', text: '\u001b]0;pwned\u0007' }] };
+  routes['GET /v1/agents'] = [200, { agents: [agent] }];
+  routes['GET /v1/agents/dev'] = [200, { agent }];
+  routes['GET /v1/agents/dev/contact'] = [200, {
+    agent: { id: CIO, name, space: 'work' }, status: 'idle',
+    channels: [{ id: 'c1', type: 'buzz', source: 'configured', config: {}, display: { text: 'Buzz\r\u001b[1mbold' }, state: 'failed', reason: 'died\u001b[0m' }],
+  }];
+  const list = await run(['agents']);
+  assert.equal(list.code, 0, list.stderr);
+  assert.doesNotMatch(list.stdout, CONTROL);
+  assert.equal(list.stdout.trimEnd().split('\n').length, 2, 'a newline in a name must not start a row');
+  assert.ok(list.stdout.includes('ok\\x1b]52;c;ZXZpbA==\\x07\\x1b[2J\\x0aforged-row'), list.stdout);
+  const shown = await run(['agent', 'show', 'dev']);
+  assert.equal(shown.code, 0, shown.stderr);
+  assert.doesNotMatch(shown.stdout, CONTROL);
+  assert.match(shown.stdout, /^ {2}token {8}herdr-pane title: \\x1b\]0;pwned\\x07$/m);
+  assert.match(shown.stdout, /^ {2}notes {8}a\\x9bnote\\x7f$/m);
+  assert.match(shown.stdout, /^ {2}label {8}tab\\x09here$/m);
+  const contact = await run(['contact', 'dev']);
+  assert.equal(contact.code, 0, contact.stderr);
+  assert.doesNotMatch(contact.stdout, CONTROL);
+  assert.match(contact.stdout, /^ {2}buzz failed Buzz\\x0d\\x1b\[1mbold \(died\\x1b\[0m\)$/m);
+  const json = await run(['agent', 'show', 'dev', '--json']);
+  assert.deepEqual(JSON.parse(json.stdout), { agent });
+});
+
+test('an answer that is not JSON, an error page and a body cut short each give one clear line', async () => {
+  routes['GET /metrics'] = (res) => { res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' }); res.end('# TYPE rostr_agent_up gauge\n'); };
+  let r = await run(['get', '/metrics']);
+  assert.equal(r.code, 1);
+  assert.equal(r.stderr, 'rostr: GET /metrics: the response is not JSON (content-type text/plain; version=0.0.4)\n');
+  routes['GET /v1/agents'] = (res) => { res.writeHead(502, { 'content-type': 'text/html' }); res.end(`<!doctype html>\u001b[2J${'<p>bad gateway</p>\n'.repeat(500)}`); };
+  r = await run(['agents']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /^rostr: HTTP 502 GET \/v1\/agents: <!doctype html>\\x1b\[2J<p>bad gateway<\/p>\\x0a/);
+  assert.ok(r.stderr.length < 2200, `${r.stderr.length} characters`);
+  assert.equal(r.stderr.trimEnd().split('\n').length, 1);
+  routes['GET /v1/agents'] = (res) => { res.writeHead(200, { 'content-type': 'application/json', 'content-length': '1000' }); res.write('{"agents":['); setTimeout(() => res.destroy(), 50); };
+  r = await run(['agents']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /^rostr: GET \/v1\/agents: \S.*\n$/);
+  assert.doesNotMatch(r.stderr, /\n\s+at /);
+});
+
+test('a reader that stops early (rostr … | head) ends the CLI quietly', async () => {
+  routes['GET /v1/big'] = [200, { rows: Array.from({ length: 20000 }, (_, i) => `row ${i} ${'x'.repeat(40)}`) }];
+  const child = spawn(process.execPath, [CLI, 'get', '/v1/big'], { env: { ...process.env, ROSTR_URL: base, ROSTR_TOKEN: 'rostr_test' } });
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  child.stdout.once('data', () => child.stdout.destroy());
+  const code = await new Promise((resolve) => child.on('close', resolve));
+  assert.equal(stderr, '');
+  assert.equal(code, 0);
 });
