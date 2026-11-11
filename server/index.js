@@ -51,11 +51,13 @@ function serve() {
   const host = process.env.HOST || '0.0.0.0';
   const port = Number(process.env.PORT || 8787);
   server.listen(port, host, () => console.log(`rostr listening on :${server.address().port}`));
-  // The same API on a second port where the Tailscale-User-Login header identifies callers; only
-  // `tailscale serve` on this host may reach it (compose publishes it on 127.0.0.1 only).
+  // The same API on a second port where the Tailscale-User-Login header identifies callers. Whatever reaches it can
+  // claim any login, so it listens on loopback unless ROSTR_TAILSCALE_HOST says otherwise (the container image sets
+  // 0.0.0.0 and compose publishes the port on the host's 127.0.0.1 only): `tailscale serve` on this host fronts it.
   const tailscalePort = process.env.ROSTR_TAILSCALE_PORT;
+  const tailscaleHost = process.env.ROSTR_TAILSCALE_HOST || '127.0.0.1';
   const tailnet = tailscalePort ? createApp({ db, model, opts: { ...opts, tailscale: true } }) : null;
-  tailnet?.listen(Number(tailscalePort), host, () => console.log(`rostr listening for tailscale serve on :${tailnet.address().port}`));
+  tailnet?.listen(Number(tailscalePort), tailscaleHost, () => console.log(`rostr listening for tailscale serve on ${tailscaleHost}:${tailnet.address().port}`));
   const stop = () => {
     hub.close();
     tailnet?.closeAllConnections(); tailnet?.close();

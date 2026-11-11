@@ -241,7 +241,7 @@ function agentsModel(ctx) {
   // Spec §5: operator on the space, and node owner or operator on the node.
   function requirePlacement(caller, spaceId, nodeId) {
     if (!m.canDo(caller, 'manage', { space: spaceId })) fail('forbidden', 'operator on the space required');
-    if (!m.isNodeOwner(caller, nodeId) && !m.canDo(caller, 'manage', { node: nodeId })) fail('forbidden', 'node owner or operator on the node required');
+    if (!m.isNodeOwner(caller, nodeId, 'manage') && !m.canDo(caller, 'manage', { node: nodeId })) fail('forbidden', 'node owner or operator on the node required');
   }
 
   function insertAgent(caller, cols, eventType, eventData = {}, reportsToData = {}) {

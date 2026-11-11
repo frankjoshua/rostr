@@ -40,7 +40,7 @@ async function serve(env) {
     child.stdout.on('data', (d) => {
       out += d;
       const main = /rostr listening on :(\d+)/.exec(out);
-      const tailscale = /rostr listening for tailscale serve on :(\d+)/.exec(out);
+      const tailscale = /rostr listening for tailscale serve on 127\.0\.0\.1:(\d+)/.exec(out);
       if (main && (tailscale || !env.ROSTR_TAILSCALE_PORT)) resolve({ main: Number(main[1]), tailscale: tailscale && Number(tailscale[1]) });
     });
     child.on('exit', (code) => reject(new Error(`exited ${code}`)));
@@ -65,7 +65,8 @@ test('ROSTR_TAILSCALE_PORT: a second listener where Tailscale-User-Login identif
   const boot = model.init({ owner: 'alice', spaces: [{ slug: 'personal', name: 'Personal' }] });
   model.linkTailscale(resolvePrincipal({ headers: { authorization: `Bearer ${boot.token}` } }, db), boot.principal_id, { login: 'alice@example.net' });
   db.close();
-  const { child, ports } = await serve({ ROSTR_DB: dbPath, ROSTR_TAILSCALE_PORT: '0' });
+  // HOST opens the main port to the network; the listener that trusts the header stays on loopback.
+  const { child, ports } = await serve({ ROSTR_DB: dbPath, ROSTR_TAILSCALE_PORT: '0', HOST: '0.0.0.0' });
   try {
     const me = (port) => fetch(`http://127.0.0.1:${port}/v1/me`, { headers: { 'tailscale-user-login': 'alice@example.net' } });
     const viaTailscale = await me(ports.tailscale);

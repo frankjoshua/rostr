@@ -73,7 +73,9 @@ function accessModel(ctx) {
     return !!first && first.id === callerId(caller) && caller.subject.scope == null;
   }
   const isAnySpaceOwner = (caller) => db.prepare('SELECT id FROM spaces').all().some((s) => canDo(caller, 'admin', { space: s.id }));
-  const isNodeOwner = (caller, nodeId) => nodeRow(nodeId)?.owner_id === callerId(caller);
+  // A token's scope caps everything its principal may do, what it owns included.
+  const scopeAllows = (caller, verb) => caller.subject.scope == null || roleAllows(caller.subject.scope, verb);
+  const isNodeOwner = (caller, nodeId, verb = 'admin') => scopeAllows(caller, verb) && nodeRow(nodeId)?.owner_id === callerId(caller);
 
   function insertPrincipal(type, name, actorId, id = uuidv7()) {
     const p = { id, type, name, created_at: now(), disabled_at: null };
@@ -238,6 +240,11 @@ function accessModel(ctx) {
     const cred = db.prepare("SELECT * FROM credentials WHERE id = ? AND provider = 'token'").get(id);
     if (!cred || cred.revoked_at) fail('not_found', 'unknown token');
     if (!tokenAllowed(caller, principalRow(cred.principal_id))) fail('forbidden', 'not your token');
+    // A scoped token ends itself or tokens no wider than it; never the ones it was scoped below.
+    const capped = caller.subject.scope;
+    if (capped != null && id !== caller.credential.id && (cred.scope == null || rank(cred.scope) > rank(capped))) {
+      fail('forbidden', `a ${capped}-scoped token can only revoke itself and tokens scoped ${capped} or lower`);
+    }
     m.tx(() => {
       db.prepare('UPDATE credentials SET revoked_at = ? WHERE id = ?').run(now(), id);
       m.append({ type: 'credential_revoked', actor_id: callerId(caller), data: { credential_id: id, principal_id: cred.principal_id } });
@@ -357,7 +364,7 @@ function accessModel(ctx) {
   }
 
   return {
-    canDo, agentTarget, spaceRow, principalRow, nodeRow, isNodeOwner, roleAllows,
+    canDo, scopeAllows, agentTarget, spaceRow, principalRow, nodeRow, isNodeOwner, roleAllows,
     insertPrincipal, insertToken, init, me, createPrincipal, linkTailscale, unlinkTailscale, createToken, revokeToken, credentialValid,
     listSpaces, createSpace, issueGrant, listGrants, revokeGrant,
   };

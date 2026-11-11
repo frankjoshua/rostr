@@ -86,6 +86,7 @@ function nodesModel(ctx) {
 
   function createNode(caller, body = {}) {
     if (caller.principal.type !== 'person') fail('forbidden', 'only a person can enrol a node');
+    if (!m.scopeAllows(caller, 'admin')) fail('forbidden', 'enrolling a node needs an unscoped or owner-scoped token');
     const name = requireName(body.name);
     if (body.ssh_target != null && typeof body.ssh_target !== 'string') fail('bad_request', 'ssh_target must be a string');
     return m.tx(() => {

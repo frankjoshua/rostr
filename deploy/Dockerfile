@@ -18,6 +18,8 @@ COPY web ./web
 # The checkout's modes follow its umask (0600 files under umask 077); the node user must read them.
 RUN chmod -R a+rX /app && mkdir /data /backup && chown node:node /data /backup
 USER node
-ENV NODE_ENV=production ROSTR_DB=/data/rostr.db PORT=8787 HOST=0.0.0.0
+# In a container the published ports decide who reaches a listener, so both bind every interface; outside one the
+# Tailscale listener defaults to loopback.
+ENV NODE_ENV=production ROSTR_DB=/data/rostr.db PORT=8787 HOST=0.0.0.0 ROSTR_TAILSCALE_HOST=0.0.0.0
 EXPOSE 8787
 CMD ["node", "server/index.js"]

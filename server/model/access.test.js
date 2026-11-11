@@ -89,6 +89,29 @@ test('tokens: only for yourself, your nodes, or service principals as a space ow
   assert.equal(codeOf(() => model.revokeToken(laura.caller(), own.id)), 'not_found');
 });
 
+test('token scope caps node ownership too: a viewer-scoped token cannot enrol, mint node tokens, grant on its nodes or revoke wider tokens', () => {
+  const { model, alice, as } = setup();
+  const { id: nodeId } = model.createNode(alice(), { name: 'workstation' });
+  const full = alice().credential.id;
+  const scoped = model.createToken(alice(), { scope: 'viewer' });
+  const viewer = () => as(scoped.token);
+  const self = alice().principal.id;
+  assert.equal(codeOf(() => model.createNode(viewer(), { name: 'other' })), 'forbidden');
+  assert.equal(codeOf(() => model.createToken(viewer(), { principal: nodeId, scope: 'viewer' })), 'forbidden');
+  assert.equal(codeOf(() => model.issueGrant(viewer(), { subject_type: 'principal', subject: { principal: self }, role: 'owner', object_type: 'node', object: { node: nodeId } })), 'forbidden');
+  assert.equal(codeOf(() => model.listGrants(viewer(), `node:${nodeId}`)), 'forbidden');
+  assert.equal(codeOf(() => model.revokeToken(viewer(), full)), 'forbidden');
+  assert.ok(alice());
+  // What stays allowed: its own scope or lower, and ending itself.
+  const lower = model.createToken(viewer(), { scope: 'viewer' });
+  model.revokeToken(viewer(), lower.id);
+  model.revokeToken(viewer(), scoped.id);
+  assert.equal(viewer(), null);
+  // An owner-scoped token keeps the owner's node powers.
+  const owner = as(model.createToken(alice(), { scope: 'owner' }).token);
+  assert.equal(model.createToken(owner, { principal: nodeId, scope: 'owner' }).principal_id, nodeId);
+});
+
 test('principals: only space owners create them; only the server owner gives one a tailscale login, once', () => {
   const { model, alice, person, space } = setup();
   const { principal, token } = model.createPrincipal(alice(), { type: 'person', name: 'laura', tailscale_login: 'laura@example.com' });
