@@ -13,7 +13,7 @@ const CHANNEL_GRACE_MS = 300_000;
 const REFUSED_WINDOW_MS = 3600_000;
 const STATUSES = new Set(['idle', 'working', 'blocked', 'done', 'exited', 'unknown']);
 const UP = new Set(['idle', 'working', 'blocked', 'done', 'unknown']);
-const RESULT_TYPES = new Set(['launched', 'resumed', 'launch_failed', 'launch_refused', 'renamed', 'relabeled', 'exited']);
+const RESULT_TYPES = new Set(['launched', 'resumed', 'launch_failed', 'launch_refused', 'renamed', 'relabeled', 'exited', 'expire_failed']);
 const CONFIGURED_STATES = new Set(['attached', 'detached', 'failed']);
 // Events that carry a channel's settings, an address or an attach reason, and what is left of their data for a caller
 // who may see the agent but not contact it: enough to know what changed and refetch.
@@ -216,7 +216,7 @@ function nodesModel(ctx) {
       } else if (c.op === 'retire' && (c.reason === 'pane_closed' || c.reason === 'exited')) {
         const agent = liveOwn(c.agent_id);
         if (agent && str(c.pane_id) && (c.reason === 'pane_closed' || !agent.relaunch_on_exit)) m.retireRow(agent, nodeId, { by: 'node', reason: c.reason, pane_id: c.pane_id });
-      } else if (c.op === 'retire') {
+      } else if (c.op === 'retire' && c.reason !== 'expired') {
         const agent = liveOwn(c.agent_id);
         const root = cleanCwd(c.checkout_path);
         if (!agent || !root || (agent.cwd !== root && !agent.cwd.startsWith(`${root}/`))) continue;
@@ -277,6 +277,17 @@ function nodesModel(ctx) {
     const last = db.prepare('SELECT result_seq FROM report_cursors WHERE node_id = ?').get(nodeId)?.result_seq ?? 0;
     const fresh = results.filter((r) => Number.isSafeInteger(r?.seq) && r.seq > last).sort((a, b) => a.seq - b.seq);
     for (const r of fresh) {
+      if (r.type === 'expired') {
+        const agent = typeof r.agent_id === 'string' ? m.agentRow(r.agent_id) : null;
+        const detail = r.detail;
+        // Cleanup enforces the operator's exact scheduled intent, never a node-selected retirement.
+        if (!agent || agent.node_id !== nodeId || agent.retired_at || agent.expires_at === null || !isConfig(detail)
+          || detail.expires_at !== agent.expires_at || !(Date.parse(agent.expires_at) <= clock())
+          || !(detail.pane_id === null || str(detail.pane_id))) continue;
+        const data = { expires_at: agent.expires_at, pane_id: detail.pane_id };
+        m.retireRow(agent, nodeId, { by: 'node', reason: 'expired', ...data });
+        continue;
+      }
       // The detail goes into the log as the node sent it, so it is a small JSON object like a channel's config, or nothing.
       if (RESULT_TYPES.has(r.type) && (r.agent_id == null || own(r.agent_id))) event(r.type, r.agent_id ?? null, isConfig(r.detail) ? r.detail : {});
     }

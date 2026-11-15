@@ -1264,10 +1264,31 @@ components:
       description: '`online`: connected and a frame < 90 s ago; `stale`: otherwise, last frame < 10 min ago; `offline`.'
       type: string
       enum: [online, stale, offline]
+    AgentExpiration:
+      type: [string, 'null']
+      pattern: '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$'
+      default: null
+      description: |
+        Explicit scheduled cleanup intent, not a lease or renewable TTL. A valid ISO date-time with an explicit
+        zone, stored and returned as canonical ISO UTC; null means no expiration. Omission preserves on PATCH
+        and resets to null on PUT. The node checks its clock on subsequent passes, including offline cached state,
+        never launches an expired agent, and closes only safely identified agent panes, even while working.
+        Conflicts are reported, never resolved automatically; unrelated/shared panes and workspaces are preserved.
+        Close failures are retried and reported; an absent agent needs no pane closed. Successful cleanup retires
+        the agent only when its exact stored deadline is due on the server's clock. Editing or clearing the date
+        before cleanup changes that intent; retirement is permanent and history is kept. Ordinary retirement,
+        removal or moving an agent still leaves its running pane alone.
+    ExpiredDetail:
+      type: object
+      additionalProperties: false
+      required: [expires_at, pane_id]
+      properties:
+        expires_at: { type: string, format: date-time, description: Exact canonical timestamp configured on the agent. }
+        pane_id: { type: [string, 'null'], minLength: 1, description: 'Pane successfully closed, or null when no agent pane was present.' }
     AgentRecord:
       description: The fields a node receives for an agent (`desired.agents[]`); also part of every agent view.
       type: object
-      required: [id, space_id, space_slug, name, kind, launcher, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, enabled, tags, revision]
+      required: [id, space_id, space_slug, name, kind, launcher, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, expires_at, enabled, tags, revision]
       properties:
         id: { type: string }
         space_id: { type: string }
@@ -1281,6 +1302,10 @@ components:
         session_id: { type: [string, 'null'], description: The last session the node reported. }
         resume: { type: boolean }
         relaunch_on_exit: { type: boolean }
+        expires_at:
+          type: [string, 'null']
+          $ref: '#/components/schemas/AgentExpiration'
+          format: date-time
         enabled: { type: boolean }
         tags: { type: array, items: { type: string } }
         revision: { type: integer, description: Server-wide counter; raised by every change to the agent. }
@@ -1491,6 +1516,7 @@ components:
             person restarting it there wins). false: when its program ends while herdr runs and its node watches, the
             node retires it (`agent_retired` reason `exited`). A herdr stop, kill or restart, or an end the node did
             not watch, brings every agent back either way. Agents a node registers by itself are created with false.
+        expires_at: { $ref: '#/components/schemas/AgentExpiration' }
         tags: { type: array, maxItems: 64, items: { type: string, minLength: 1, maxLength: 64 }, default: [] }
         artifacts:
           $ref: '#/components/schemas/Artifacts'
@@ -1524,6 +1550,7 @@ components:
         space: { type: string, description: Space id or slug. }
         name: { type: string, minLength: 1, maxLength: 64 }
         profile: { type: string, minLength: 1, maxLength: 64 }
+        expires_at: { $ref: '#/components/schemas/AgentExpiration' }
 
     # ---- channels
     ChannelType:
@@ -1690,10 +1717,34 @@ components:
             agent_created, adopted, agent_changed, agent_retired, session_recorded, reports_to_changed,
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
             channel_gone, address_changed, links_changed, tokens_changed, inference_changed, status_changed, conflict, untracked_seen,
-            launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited,
+            launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited, expire_failed,
             node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed, schedule_removed]
-        data: { type: object, description: 'Type-specific. Reduced for channel events when the caller may not contact the agent: see `GET /v1/events`.' }
+        data:
+          type: object
+          description: |
+            Type-specific. Reduced for channel events when the caller may not contact the agent: see `GET /v1/events`.
+            Expiration cleanup writes `agent_retired` with `by: node`, `reason: expired`, the exact `expires_at`
+            and closed `pane_id` (null when absent). No separate successful cleanup event is emitted.
+            `expire_failed` records cleanup failure detail without retiring; the node retries on later passes.
       allOf:
+        - if:
+            properties:
+              type: { const: agent_retired }
+              data: { type: object, properties: { reason: { const: expired } }, required: [reason] }
+            required: [type, data]
+          then:
+            properties:
+              agent_id: { type: string }
+              node_id: { type: string }
+              space_id: { type: string }
+              data:
+                type: object
+                required: [by, reason, expires_at, pane_id]
+                properties:
+                  by: { const: node }
+                  reason: { const: expired }
+                  expires_at: { type: string, format: date-time }
+                  pane_id: { type: [string, 'null'], minLength: 1 }
         - if: { properties: { type: { const: inference_changed } }, required: [type] }
           then:
             properties:
@@ -1997,7 +2048,8 @@ components:
             `checkout_path` or under it (`agent_retired` reason `worktree_removed`), whose pane `pane_id` the node
             saw closed by hand (reason `pane_closed`), or, when its `relaunch_on_exit` is false, whose program the node
             saw end in pane `pane_id` (reason `exited`). The node repeats an item until its desired state shows the
-            result; items that do not hold are dropped.
+            result; items that do not hold are dropped. `reason: expired` is never accepted here: expiration
+            cleanup must use a numbered `expired` result, subject to exact-deadline and server-clock validation.
           type: array
           items:
             oneOf:
@@ -2034,7 +2086,14 @@ components:
                   reason: { enum: [pane_closed, exited] }
                   pane_id: { type: string }
         results:
-          description: Numbered outcomes; only those above the last recorded seq become events.
+          description: |
+            Numbered outcomes; only those above the last recorded seq are processed. `expired` accepts only this
+            node's live agent with a non-null stored expiry exactly equal to `detail.expires_at` and due on the
+            server clock. Successful cleanup retires it with `agent_retired` (`by: node`,
+            `reason: expired`, `expires_at`, `pane_id`) and pushes normal desired state. Resends are idempotent;
+            invalid/stale/future/foreign cleanup is dropped. `expire_failed` is logged without retirement.
+            These results use the existing durable report/ACK flow, not a separate queue. A node-initiated expiry
+            close must not also be reported as a hand-close retirement.
           type: array
           items:
             type: object
@@ -2042,8 +2101,15 @@ components:
             properties:
               seq: { type: integer }
               agent_id: { type: [string, 'null'] }
-              type: { type: string, enum: [launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited] }
-              detail: { type: object, description: 'The event''s `data`. At most 16384 bytes as JSON; a larger one, or anything but an object, is recorded as `{}`.' }
+              type: { type: string, enum: [launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited, expired, expire_failed] }
+              detail: { type: object, description: 'The event''s `data`. At most 16384 bytes as JSON; a larger one, or anything but an object, is recorded as `{}` (an invalid `expired` detail is dropped instead).' }
+            allOf:
+              - if: { properties: { type: { const: expired } }, required: [type] }
+                then:
+                  required: [agent_id, detail]
+                  properties:
+                    agent_id: { type: string }
+                    detail: { $ref: '#/components/schemas/ExpiredDetail' }
         usage:
           description: Token usage buckets that changed since the last delivered report.
           type: array

@@ -232,6 +232,31 @@ test('agent_changes push the node its new desired state: register (with its repo
   node.ws.close();
 });
 
+test('expiration results retire through the normal desired push and durable report acknowledgement', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const expires_at = '2020-01-01T00:00:00.000Z';
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id, { expires_at }))).body.agent;
+  const node = connect(s.url, s.office.token);
+  await node.opened;
+  node.hello();
+  const before = await node.next('desired');
+  assert.equal(before.agents[0].expires_at, expires_at);
+  const result = { seq: 1, agent_id: a.id, type: 'expired', detail: { expires_at, pane_id: null } };
+  const report = (report_id) => ({ type: 'report', report_id, revision: before.revision, instances: [], conflicts: [],
+    channels: [], sessions: [], results: [result] });
+  node.send(report(1));
+  assert.equal((await node.next('report_ack')).report_id, 1);
+  const after = await node.next('desired');
+  assert.deepEqual(after.agents, []);
+  assert.ok(after.revision > before.revision);
+  node.send(report(2));
+  assert.equal((await node.next('report_ack')).report_id, 2);
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE type = 'agent_retired' AND agent_id = ?").get(a.id).n, 1);
+  assert.equal((await s.call('GET', `/v1/agents/${a.id}`)).body.agent.status, 'retired');
+  node.ws.close();
+});
+
 test('frames before hello, unparseable frames and revoked tokens get an error frame and a close', async (t) => {
   const s = await start();
   t.after(s.stop);

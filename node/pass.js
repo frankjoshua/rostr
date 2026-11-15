@@ -9,6 +9,7 @@ const { CHANNEL_TYPES, getChannelType } = require('./channels');
 const { keyOf } = require('./usage');
 const { fillLink } = require('../shared/links');
 const { cleanInference } = require('../shared/inference');
+const { isExpired } = require('../shared/reconcile');
 
 const REFUSAL_REPEAT_MS = 30 * 60_000;             // keeps /health's "launch_refused in the last hour" true while it lasts
 const MAX_PENDING_RESULTS = 500;                   // bound the unsent buffer while the server is unreachable
@@ -21,12 +22,12 @@ const MAX_REPORT_USAGE = 2000;
 // this computer never acts for a space it did not accept, a profile it does not have or a kind it does not know
 // (a newer server's). Folders and session references are cleaned as herdr's are (node/observe.js), so the two
 // compare equal however the server spelled them, and a session never reads as an option of the agent's command.
-function buildInput(desiredFrame, cfg, observed, localBindings) {
+function buildInput(desiredFrame, cfg, observed, localBindings, now = Date.now()) {
   const accepted = new Set(cfg.accepted_spaces);
   const runnable = [], refused = [];
   for (const a of desiredFrame.agents) {
     const why = !accepted.has(a.space_slug) ? { reason: 'space_not_accepted', space: a.space_slug }
-      : !Object.hasOwn(cfg.profiles, a.profile) ? { reason: 'unknown_profile', profile: a.profile }
+      : !isExpired(a, now) && !Object.hasOwn(cfg.profiles, a.profile) ? { reason: 'unknown_profile', profile: a.profile }
       : !isKind(a.kind) ? { reason: 'unknown_kind', kind: a.kind } : null;
     if (!why) runnable.push(a);
     else if (a.enabled) refused.push({ agent_id: a.id, type: 'launch_refused', detail: why });
@@ -36,7 +37,7 @@ function buildInput(desiredFrame, cfg, observed, localBindings) {
   const bindings = {};
   for (const a of runnable) {
     const b = localBindings[a.id] || serverBindings[a.id];
-    if (b) bindings[a.id] = { pane_id: b.pane_id };
+    if (b) bindings[a.id] = { pane_id: b.pane_id, ...(b.terminal_id && { terminal_id: b.terminal_id }) };
   }
   const boundPanes = new Set(Object.values(bindings).map((b) => b.pane_id));
   const taken = new Set(observed.filter((p) => p.agent_name && !boundPanes.has(p.pane_id)).map((p) => p.agent_name));
@@ -46,11 +47,11 @@ function buildInput(desiredFrame, cfg, observed, localBindings) {
     const profile = cfg.profiles[a.profile];
     return {
       id: a.id, name, kind: a.kind, cwd: cleanCwd(a.cwd) ?? a.cwd, workspace_label: a.workspace_label || name,
-      session_id: cleanSession(a.session_id), resume: a.resume, enabled: a.enabled,
-      launch: profile.argv, env: profile.env,
+      session_id: cleanSession(a.session_id), resume: a.resume, enabled: a.enabled, expires_at: a.expires_at ?? null,
+      launch: profile?.argv, env: profile?.env,
     };
   });
-  return { desired, bindings, refused, observed: markExited(observed, bindings, desired) };
+  return { desired, bindings, refused, observed: markExited(observed, bindings, desired.filter((a) => !isExpired(a, now))) };
 }
 
 // herdr 0.8.2 has no `exited` status: when an agent exits, its pane drops back to a plain shell (no

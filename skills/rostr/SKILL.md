@@ -192,6 +192,8 @@ rostr agent edit reviewer --reports-to lead     # an agent, or a person's princi
 rostr agent edit reviewer --tag review --tag app
 rostr agent edit reviewer --disable             # --enable
 rostr agent edit reviewer --no-relaunch         # --relaunch
+rostr agent edit reviewer --expires 2026-12-01T18:00:00Z
+rostr agent edit reviewer --expires none        # removes the expiration date
 rostr agent edit reviewer --artifacts '[{"url":"https://example.net/report/","metadata":{"title":"Report","kind":"html"}}]'
 rostr agent retire reviewer
 rostr channel add reviewer --type buzz --config '{"identity":"reviewer"}'
@@ -206,6 +208,13 @@ rostr channel rm reviewer <channel id>
   populate artifacts unless asked; storing pointers does not publish them or grant access to their URLs.
 - `--disable`: the agent stays registered and is not launched again; a running one is left alone.
 - `--no-relaunch`: when its program ends it is retired instead of relaunched; `--relaunch` the opposite.
+- `--expires <ISO timestamp>` on add, edit or adopt sets `expires_at`; `none` clears it. No date means no
+  expiration. At expiry the client closes the verified agent pane, even if working, and retires the agent
+  (history kept); it never launches an expired agent again. This is explicit permission to stop the agent.
+  It uses the client's clock and last received date, including offline cache; extend or clear it before expiry.
+  Computer/herdr downtime delays cleanup. Conflicted or unverifiable panes are not closed; failures retry.
+  Set an explicit date for task workers when the user wants expiration; don't add one to long-running agents
+  or infer a date from their parent, status, tags or who authenticated the request.
 - `retire`: rostr forgets it (history kept); its pane is left alone, and it is never relaunched.
 - `channel add` / `rm`: the client attaches or detaches that channel on the agent's pane.
 - Profiles are names in the computer's `~/.config/rostr/node.toml`; `rostr get /v1/nodes` lists each

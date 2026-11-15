@@ -229,3 +229,22 @@ test('exit: not when started again in time, relaunched on exit, never seen runni
   assert.deepEqual(watch({ seen: idle, exited: new Set(['w1:p1']), ends: new Set(['a']), now: later }).gone.size, 0);
   assert.deepEqual(watch({ seen: new Map(), observed: shell, ends: new Set(['a']), now: later }).confirmed, []);
 });
+
+test('expiry cleanup is never reclassified as a hand close or program exit, including a pending confirmation', () => {
+  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
+  const gone = new Map([['a', { ...seen.get('a'), reason: 'pane_closed', at: 0 }]]);
+  for (const exited of [new Set(), new Set(['w1:p1'])]) {
+    const r = watchPanes({ seen, gone, observed: [], exited, ends: new Set(['a']), ignored: new Set(['a']), now: CONFIRM_MS * 2 });
+    assert.deepEqual(r.confirmed, []);
+    assert.equal(r.seen.size, 0);
+    assert.equal(r.gone.size, 0);
+  }
+});
+
+test('expiry intent blocks stale generic retire changes and registration of its held pane', () => {
+  const result = run({
+    ignored: new Set([CTO.id]), held: new Set(['w8:p1']),
+    removed: { '/agents/cto': 1 }, closed: { [CTO.id]: { pane_id: 'w8:p1' } }, exits: { [CTO.id]: { pane_id: 'w8:p1' } },
+  });
+  assert.deepEqual(result.changes, []);
+});

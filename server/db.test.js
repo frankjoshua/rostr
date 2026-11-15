@@ -63,6 +63,7 @@ test('migration: older databases gain agent metadata and node columns on open, r
   let db = openDb(file);
   db.exec('ALTER TABLE agents DROP COLUMN reports_to'); // the agents table as released before the column
   db.exec('ALTER TABLE agents DROP COLUMN artifacts');
+  db.exec('ALTER TABLE agents DROP COLUMN expires_at');
   db.exec('ALTER TABLE instances DROP COLUMN links');
   db.exec('ALTER TABLE instances DROP COLUMN inference');
   db.exec('ALTER TABLE nodes DROP COLUMN may_sleep');
@@ -77,7 +78,8 @@ test('migration: older databases gain agent metadata and node columns on open, r
   assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('agents') WHERE name = 'reports_to'").get().n, 0);
   db.close();
   db = openDb(file);
-  assert.deepEqual(db.prepare("SELECT name, reports_to, artifacts FROM agents WHERE id = 'a'").get(), { name: 'cio', reports_to: null, artifacts: '[]' });
+  assert.deepEqual(db.prepare("SELECT name, reports_to, artifacts, expires_at FROM agents WHERE id = 'a'").get(),
+    { name: 'cio', reports_to: null, artifacts: '[]', expires_at: null });
   assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('instances') WHERE name = 'links'").get().n, 1);
   assert.equal(db.prepare("SELECT may_sleep FROM nodes WHERE id = 'n'").get().may_sleep, 0);
   assert.deepEqual(db.prepare("SELECT pane_id, session_id, inference FROM instances WHERE agent_id = 'a'").get(),
@@ -86,12 +88,15 @@ test('migration: older databases gain agent metadata and node columns on open, r
   assert.throws(() => db.prepare("UPDATE agents SET reports_to = 'nobody' WHERE id = 'a'").run(), /FOREIGN KEY/);
   const artifacts = JSON.stringify([{ url: 'https://example.net/report/', metadata: { custom: { revision: 1 } } }]);
   db.prepare("UPDATE agents SET artifacts = ? WHERE id = 'a'").run(artifacts);
+  const expiresAt = '2026-11-15T12:00:00.000Z';
+  db.prepare("UPDATE agents SET expires_at = ? WHERE id = 'a'").run(expiresAt);
   const inference = JSON.stringify({ model: { id: null, provider: 'custom', source: 'codex-session', reported_at: null }, effort: null });
   db.prepare("UPDATE instances SET inference = ? WHERE agent_id = 'a'").run(inference);
   db.close();
   db = openDb(file); // a second open finds the column and changes nothing
   assert.equal(db.prepare("SELECT reports_to FROM agents WHERE id = 'a'").get().reports_to, 'p');
   assert.equal(db.prepare("SELECT artifacts FROM agents WHERE id = 'a'").get().artifacts, artifacts);
+  assert.equal(db.prepare("SELECT expires_at FROM agents WHERE id = 'a'").get().expires_at, expiresAt);
   assert.equal(db.prepare("SELECT inference FROM instances WHERE agent_id = 'a'").get().inference, inference);
   db.close();
 });

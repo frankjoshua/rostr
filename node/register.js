@@ -45,11 +45,12 @@ function pruneRemoved(removed, agents, now) {
 // down (a stopping herdr refuses requests and a killed one closes the event socket, which ends the client). A restart
 // or a client that was not watching starts with nothing seen, so neither can close or end anything.
 // Returns {seen, gone, confirmed: [{agent_id, pane_id, reason}]}; the caller adds this pass's bound panes to seen.
-function watchPanes({ seen, gone, observed, exited, ends = new Set(), now, confirmMs = CONFIRM_MS }) {
+function watchPanes({ seen, gone, observed, exited, ends = new Set(), ignored = new Set(), now, confirmMs = CONFIRM_MS }) {
   const panes = new Map();
   for (const p of observed) { panes.set(p.pane_id, p); if (p.terminal_id) panes.set(p.terminal_id, p); }
   const nextSeen = new Map(), nextGone = new Map(), confirmed = [];
   for (const [agentId, pane] of seen) {
+    if (ignored.has(agentId)) continue;
     const p = panes.get(pane.pane_id) ?? (pane.terminal_id ? panes.get(pane.terminal_id) : undefined);
     const was = gone.get(agentId);
     const ending = pane.running && ends.has(agentId);
@@ -114,12 +115,12 @@ const nameFor = (p) => p.agent_name || p.workspace_label || (p.cwd ? path.posix.
 // released (releasedPanes);
 // removed: removed worktrees; closed: closed-panes.json; exits: exited-agents.json.
 // Returns {changes, missingProfiles: kinds seen in an untracked pane with no register.profiles entry}.
-function agentChanges({ register, agents, all, observed, matches, held = new Set(), removed = {}, closed = {}, exits = {} }) {
+function agentChanges({ register, agents, all, observed, matches, held = new Set(), removed = {}, closed = {}, exits = {}, ignored = new Set() }) {
   const changes = [], missingProfiles = new Set();
-  for (const [agent_id, checkout_path] of Object.entries(retiring(all, removed))) changes.push({ op: 'retire', agent_id, checkout_path });
+  for (const [agent_id, checkout_path] of Object.entries(retiring(all, removed))) if (!ignored.has(agent_id)) changes.push({ op: 'retire', agent_id, checkout_path });
   const byId = new Map(all.map((a) => [a.id, a]));
-  for (const [agent_id, c] of Object.entries(closed)) if (byId.has(agent_id)) changes.push({ op: 'retire', agent_id, reason: 'pane_closed', pane_id: c.pane_id });
-  for (const [agent_id, e] of Object.entries(exits)) if (byId.has(agent_id)) changes.push({ op: 'retire', agent_id, reason: 'exited', pane_id: e.pane_id });
+  for (const [agent_id, c] of Object.entries(closed)) if (byId.has(agent_id) && !ignored.has(agent_id)) changes.push({ op: 'retire', agent_id, reason: 'pane_closed', pane_id: c.pane_id });
+  for (const [agent_id, e] of Object.entries(exits)) if (byId.has(agent_id) && !ignored.has(agent_id)) changes.push({ op: 'retire', agent_id, reason: 'exited', pane_id: e.pane_id });
   if (!register) return { changes, missingProfiles };
 
   const agentOn = new Map(Object.entries(matches).map(([id, paneId]) => [paneId, id]));
@@ -129,7 +130,7 @@ function agentChanges({ register, agents, all, observed, matches, held = new Set
     if (!boundId && !p.kind) continue;
     const manager = p.checkout_path ? managerFor(p, register, agents) : null; // only a worktree's agents report to someone
     if (boundId) {
-      if (manager && boundId !== manager.id && byId.get(boundId)?.reports_to === null) changes.push({ op: 'link', agent_id: boundId, reports_to: manager.id });
+      if (!ignored.has(boundId) && manager && boundId !== manager.id && byId.get(boundId)?.reports_to === null) changes.push({ op: 'link', agent_id: boundId, reports_to: manager.id });
       continue;
     }
     const profile = register.profiles[p.kind];

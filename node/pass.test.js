@@ -22,7 +22,7 @@ test('profile → launch argv and env; herdr name; label defaults to the herdr n
   const { desired, refused } = buildInput({ agents: [row({ session_id: 'S1' })], bindings: {} }, cfg, [], {});
   assert.deepEqual(refused, []);
   assert.deepEqual(desired, [{
-    id: A, name: 'cio', kind: 'claude', cwd: '/a', workspace_label: 'cio', session_id: 'S1', resume: true, enabled: true,
+    id: A, name: 'cio', kind: 'claude', cwd: '/a', workspace_label: 'cio', session_id: 'S1', resume: true, enabled: true, expires_at: null,
     launch: ['pl'], env: { CLAUDE_CONFIG_DIR: '/home/j/.claude-work' },
   }]);
   assert.equal(buildInput({ agents: [row({ workspace_label: 'CIO desk' })], bindings: {} }, cfg, [], {}).desired[0].workspace_label, 'CIO desk');
@@ -231,4 +231,29 @@ test('hello carries profile names only, never argv or env; plugins = launcher + 
   });
   assert.equal(helloFrame({ ...cfg, may_sleep: true }, {}, 0).may_sleep, true);
   assert.ok(h.plugins.includes('herdr-pane') && h.plugins.includes('buzz'));
+});
+
+test('expired cached agents reach cleanup without a launch profile, but never without an accepted space', () => {
+  const expires_at = new Date(1000).toISOString();
+  const frame = { agents: [row({ expires_at, profile: 'removed', enabled: false })], bindings: { [A]: { pane_id: 'w1:p1' } } };
+  const shell = pane({ kind: null, agent_name: null, session_id: null });
+  const input = buildInput(frame, cfg, [shell], { [A]: { pane_id: 'w1:p1', terminal_id: 't1' } }, 1000);
+  assert.equal(input.desired[0].expires_at, expires_at);
+  assert.deepEqual(input.refused, []);
+  assert.equal(input.observed[0].kind, null, 'cleanup receives the real shell identity');
+  assert.equal(input.bindings[A].terminal_id, 't1');
+  assert.deepEqual(reconcile(input.desired, input.observed, input.bindings, { now: 1000 }).actions.map((a) => [a.type, a.pane_id]), [['expire', 'w1:p1']]);
+  assert.equal(buildInput(frame, { ...cfg, accepted_spaces: [] }, [shell], {}, 1000).desired.length, 0);
+  assert.equal(buildInput(frame, cfg, [], {}, 999).desired.length, 0, 'an unexpired agent still needs its profile');
+});
+
+test('expiry results use the existing numbered durable report and acknowledgement buffer', () => {
+  const expires_at = new Date(1000).toISOString();
+  const pending = { sessions: {}, results: [] };
+  queueResults(pending, [{ agent_id: A, type: 'expired', detail: { expires_at, pane_id: null } }], 1000);
+  const restored = JSON.parse(JSON.stringify(pending));
+  const frame = buildReport({ observed: [], bindings: {}, conflicts: [], pending: restored, herdr: {}, node: {}, revision: 1 });
+  assert.deepEqual(frame.results[0], { agent_id: A, type: 'expired', detail: { expires_at, pane_id: null }, seq: 1000001 });
+  markSent(restored, frame);
+  assert.deepEqual(restored.results, []);
 });

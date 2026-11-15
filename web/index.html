@@ -674,7 +674,9 @@ function renderAgents() {
       h('div', {}, h('button', { class: 'name', type: 'button', 'aria-pressed': String(state.selected === a.id) }, a.name), h('div', { class: 'meta' }, a.enabled ? `${a.kind} · ${a.profile}` : `${a.kind} · disabled`,
         a.reports_to ? h('br') : null, a.reports_to ? `reports to ${reportsTo(a.reports_to)}` : null),
         h('div', { class: 'meta' }, `Last reported: ${modelText(a)}`),
-        h('div', { class: 'meta' }, `Effort (last reported): ${effortText(a.inference?.effort)}`)),
+        h('div', { class: 'meta' }, `Effort (last reported): ${effortText(a.inference?.effort)}`),
+        a.expires_at ? h('div', { class: 'meta' }, Date.parse(a.expires_at) <= Date.now() ? 'Expired; cleanup pending · ' : 'Expires ',
+          h('time', { datetime: a.expires_at, title: a.expires_at }, new Date(a.expires_at).toLocaleString())) : null),
       h('div', { class: 'meta' }, a.node_name, h('br'), a.workspace_label ? `label ${a.workspace_label}` : ''),
       h('div', { class: 'chips' }, (a.channels || []).map((c) => h('span', { class: `chip s-${c.state}`, title: `${c.source} ${c.type}: ${c.state}` }, `${c.type} ${c.state}`)),
         // the agent's links (from its node's [links]); a click opens the link, not the agent's detail
@@ -725,6 +727,8 @@ async function renderDetail() {
       h('dt', {}, 'workspace'), h('dd', {}, a.workspace_label || '(herdr name)'),
       h('dt', {}, 'session'), h('dd', {}, a.session_id || (a.resume ? 'none recorded: relaunch continues the newest session in the folder' : 'none (resume off)')),
       h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'retired on exit'].join(' · ')),
+      h('dt', {}, 'expires'), h('dd', {}, a.expires_at
+        ? h('time', { datetime: a.expires_at, title: a.expires_at }, new Date(a.expires_at).toLocaleString()) : 'never'),
       h('dt', {}, 'reports to'), h('dd', {}, a.reports_to ? reportsTo(a.reports_to, true) : 'nobody'),
     ),
     h('h2', {}, 'Last reported inference'),

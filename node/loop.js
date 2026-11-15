@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
-const { reconcile } = require('../shared/reconcile');
+const { reconcile, isExpired } = require('../shared/reconcile');
 const { loadConfig, readToken, timings } = require('./config');
 const { readJson, writeJson, statePath, stateDir, lockLoop } = require('./state');
 const { makeHerdr, socketPathFor } = require('./herdr');
@@ -32,7 +32,7 @@ const sys = require('./sys');
 const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.closed', 'workspace.renamed', 'workspace.metadata_updated', 'worktree.removed'];
 const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 10_000;  // spec §6.3; herdr announces no session-wide status change, so this bounds status lag
 const DESIRED_WAIT_MS = 15_000; // how long the first pass waits for the server's desired state before using the cached one
-const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel']);
+const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel', 'expire']);
 
 const describe = (a) => `${a.type}:${a.name || a.label || a.pane_id || a.id}`;
 
@@ -176,6 +176,7 @@ function main() {
       const revision = desired.revision; // the desired state this pass works from; a push may replace it meanwhile
       const snapshot = observe(herdr.cli);
       const now = Date.now();
+      const expiring = new Set(desired.agents.filter((a) => isExpired(a, now) || backoff[a.id]?.expiring).map((a) => a.id));
       const kept = pruneRemoved(removed, desired.agents, now);
       if (Object.keys(kept).length !== Object.keys(removed).length) { removed = kept; writeJson('removed-worktrees.json', removed); }
       const stillClosed = keepDesired(closed, desired.agents);
@@ -190,7 +191,7 @@ function main() {
       // ended there: closed by hand or ended once a second look confirms it (a removed worktree's agents are retired
       // for that instead)
       const present = new Set(snapshot.observed.flatMap((p) => [p.pane_id, p.terminal_id].filter(Boolean)));
-      const watch = watchPanes({ seen: new Map([...seen].filter(([id]) => !leaving[id])), gone, observed: snapshot.observed, exited: exitedPanes, ends, now });
+      const watch = watchPanes({ seen: new Map([...seen].filter(([id]) => !leaving[id])), gone, observed: snapshot.observed, exited: exitedPanes, ends, ignored: expiring, now });
       ({ seen, gone } = watch);
       for (const id of exitedPanes) if (!present.has(id)) exitedPanes.delete(id);
       for (const c of watch.confirmed) {
@@ -203,8 +204,9 @@ function main() {
       if (gone.size) confirmTimer = setTimeout(() => request('confirm end'), CONFIRM_MS);
       // agents of a removed worktree, a closed pane or an ended program stay out of reconcile until the server
       // retires them, and so do those whose end awaits the second look
-      const out = new Set([...Object.keys(leaving), ...Object.keys(closed), ...Object.keys(exits), ...gone.keys()]);
-      const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !out.has(a.id)) }, cfg, snapshot.observed, bindings);
+      const out = new Set([...Object.keys(leaving), ...Object.keys(closed), ...Object.keys(exits), ...gone.keys()]
+        .filter((id) => !expiring.has(id)));
+      const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !out.has(a.id)) }, cfg, snapshot.observed, bindings, now);
       const refused = new Set([...input.refused.map((r) => r.agent_id), ...out]);
       const plan = reconcile(input.desired, input.observed, input.bindings, { now, backoff });
       const runnable = new Set(input.desired.map((d) => d.id));
@@ -212,10 +214,11 @@ function main() {
         ...desired.agents.filter((a) => !runnable.has(a.id)).map((a) => (bindings[a.id] || desired.bindings?.[a.id])?.pane_id).filter(Boolean),
         ...plan.conflicts.flatMap((c) => c.pane_ids),
         ...Object.keys(released),
+        ...desired.agents.filter((a) => expiring.has(a.id)).map((a) => (bindings[a.id] || desired.bindings?.[a.id])?.pane_id).filter(Boolean),
       ]);
       const work = agentChanges({
         register: cfg.register, agents: desired.agents.filter((a) => runnable.has(a.id)), all: desired.agents,
-        observed: snapshot.observed, matches: plan.matches, held, removed, closed, exits,
+        observed: snapshot.observed, matches: plan.matches, held, removed, closed, exits, ignored: expiring,
       });
       for (const kind of work.missingProfiles) {
         if (!noProfileLogged.has(kind)) { noProfileLogged.add(kind); log(`[register] no profile for kind "${kind}": its agents are not registered`); }
@@ -234,6 +237,8 @@ function main() {
       const applied = await applyActions(plan.actions, {
         cli: herdr.cli, observed: snapshot.observed, workspaces: snapshot.workspaces,
         desired: input.desired, bindings: input.bindings, backoff, log, holdMs: knobs.holdMs, pollMs: knobs.detectPollMs,
+        getAgent: (id) => desired.agents.find((a) => a.id === id),
+        beforeExpire: (nextBackoff) => { backoff = nextBackoff; writeJson('backoff.json', backoff); },
       });
       bindings = applied.bindings;
       const ids = new Set(input.desired.map((d) => d.id));
@@ -242,19 +247,24 @@ function main() {
 
       const refusal = dueRefusals(input.refused, refusals, Date.now());
       refusals = refusal.seen;
-      const exit = exitResults(input.observed, plan.matches, exited);
+      const exit = exitResults(input.observed, Object.fromEntries(Object.entries(plan.matches).filter(([id]) => !expiring.has(id))), exited);
       exited = exit.exited;
       for (const s of applied.sessions) {
         pending.sessions[s.agent_id] = s.session_id;
         const row = desired.agents.find((a) => a.id === s.agent_id);
         if (row) row.session_id = s.session_id; // until the server echoes it, so the next pass does not re-record it
       }
-      queueResults(pending, [...refusal.results, ...exit.results, ...applied.results]);
-      writeJson('bindings.json', bindings);
+      queueResults(pending, [...refusal.results, ...exit.results, ...applied.results.filter((r) => r.type !== 'expired'
+        || !pending.results.some((p) => p.type === 'expired' && p.agent_id === r.agent_id && p.detail.expires_at === r.detail.expires_at))]);
       writeJson('backoff.json', backoff);
       if (applied.sessions.length) writeJson('desired.json', desired);
 
       const after = plan.actions.some((a) => HERDR_CHANGES.has(a.type)) ? observe(herdr.cli).observed : snapshot.observed;
+      for (const [id, b] of Object.entries(bindings)) {
+        const p = after.find((p) => p.pane_id === b.pane_id);
+        if (!isExpired(desired.agents.find((a) => a.id === id) || {}, now) && p?.terminal_id && b.terminal_id !== p.terminal_id) bindings[id] = { ...b, terminal_id: p.terminal_id };
+      }
+      writeJson('bindings.json', bindings);
       // usage after the launches, so `after` has a fresh agent's session ref; readers log, never throw
       const meter = { left: PASS_BYTES };
       queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log, meter }));
@@ -266,8 +276,9 @@ function main() {
       if (usageText !== savedUsage) { writeJson('usage.json', usage, { compact: true }); savedUsage = usageText; }
       // watch the bound panes for hand closes and ends; one bound at the start of the pass and gone since stays watched
       const afterById = new Map(after.map((p) => [p.pane_id, p]));
-      const watching = new Map([...seen].filter(([id]) => gone.has(id)));
+      const watching = new Map([...seen].filter(([id]) => !expiring.has(id) && gone.has(id)));
       for (const [id, b] of Object.entries(bindings)) {
+        if (expiring.has(id) || backoff[id]?.expiring) continue;
         const p = afterById.get(b.pane_id);
         if (p) watching.set(id, { pane_id: p.pane_id, terminal_id: p.terminal_id ?? null, running: !!p.kind });
         else if (seen.get(id)?.pane_id === b.pane_id) watching.set(id, seen.get(id));

@@ -102,7 +102,7 @@ const send = (method, params) => new Promise((resolve) => {
 if (!process.env.FAKE_AGENT_SILENT) {
   (async () => {
     await send('pane.report_agent_session', { pane_id: pane, source, agent: kind, seq: ++seq, session_start_source: resume ? 'resume' : 'startup', ...ref });
-    await send('pane.report_agent', { pane_id: pane, source, agent: kind, state: 'idle', seq: ++seq, ...ref });
+    await send('pane.report_agent', { pane_id: pane, source, agent: kind, state: process.env.FAKE_AGENT_WORKING ? 'working' : 'idle', seq: ++seq, ...ref });
   })();
 }
 console.log(`${kind} (fake): session ${Object.values(ref)[0]}`);

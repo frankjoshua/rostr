@@ -334,3 +334,139 @@ test('a failed launch does not block its agent after another agent has taken its
   assert.deepEqual(out.bindings, { [other]: { pane_id: 'w1:p1' }, [ID]: { pane_id: 'w1:p2' } });
   assert.equal(out.results[0].type, 'launched');
 });
+
+const expiryAt = new Date(1000).toISOString();
+const expireAction = {
+  type: 'expire', id: ID, expires_at: expiryAt, pane_id: 'w1:p1',
+  identity: { kind: 'claude', agent_name: 'cio', cwd: '/a', session_id: 'S1', terminal_id: 't1' },
+};
+function expiryHerdr({ shell = false, busy = false, session = 'S1', terminal = 't1', name = 'cio', duplicate = false, missing = false, closeFails = false } = {}) {
+  return fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace list') return { workspaces: [{ workspace_id: 'w1', label: 'shared' }] };
+    if (c === 'pane list') return { panes: missing ? [] : [
+      { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: terminal, cwd: '/a', agent: shell ? null : 'claude' },
+      { pane_id: 'w1:p2', workspace_id: 'w1', terminal_id: 'sibling', cwd: '/unrelated', agent: 'claude' },
+      ...(duplicate ? [{ pane_id: 'w2:p1', workspace_id: 'w2', terminal_id: 'duplicate', cwd: '/a', agent: 'claude' }] : []),
+    ] };
+    if (c === 'agent list') return { agents: shell || missing ? [] : [
+      { pane_id: 'w1:p1', agent: 'claude', name, agent_status: 'working', agent_session: { value: session } },
+      ...(duplicate ? [{ pane_id: 'w2:p1', agent: 'claude', agent_session: { value: session } }] : []),
+    ] };
+    if (c === 'pane process-info') return busy ? BUSY : SHELL;
+    if (c === 'pane close' && closeFails) throw new Error('close refused');
+  });
+}
+const expiryContext = (cli, over = {}) => ({
+  ...base, cli, clock: () => 1000, desired: [{ id: ID, expires_at: expiryAt }],
+  bindings: { [ID]: { pane_id: 'w1:p1', terminal_id: 't1' } }, ...over,
+});
+
+test('expiry rechecks identity then closes only the working agent pane; intent is persisted before close', async () => {
+  const h = expiryHerdr();
+  let saved = false;
+  const out = await applyActions([expireAction], expiryContext(h.cli, {
+    beforeExpire: (backoff) => {
+      assert.deepEqual(backoff[ID].expiring, { expires_at: expiryAt, pane_id: 'w1:p1' });
+      assert.ok(!h.calls.includes('pane close w1:p1'));
+      saved = true;
+    },
+  }));
+  assert.equal(saved, true);
+  assert.deepEqual(h.calls, ['workspace list', 'pane list', 'agent list', 'pane close w1:p1']);
+  assert.deepEqual(out.bindings, {});
+  assert.deepEqual(out.results, [{ agent_id: ID, type: 'expired', detail: { expires_at: expiryAt, pane_id: 'w1:p1' } }]);
+});
+
+test('expiry closes a known free shell only, never its unrelated foreground program', async () => {
+  for (const busy of [false, true]) {
+    const h = expiryHerdr({ shell: true, busy });
+    const out = await applyActions([expireAction], expiryContext(h.cli));
+    assert.equal(out.results[0].type, busy ? 'expire_failed' : 'expired');
+    assert.equal(h.calls.includes('pane close w1:p1'), !busy);
+  }
+});
+
+test('expiry recheck refuses replacement terminals, native sessions, new conflicts and shared bindings', async () => {
+  for (const options of [{ terminal: 'replacement' }, { session: 'replacement' }, { name: 'replacement' }, { duplicate: true }]) {
+    const h = expiryHerdr(options);
+    const out = await applyActions([expireAction], expiryContext(h.cli));
+    assert.equal(out.results[0].type, 'expire_failed');
+    assert.ok(!h.calls.some((c) => c.startsWith('pane close')));
+  }
+  const h = expiryHerdr();
+  const out = await applyActions([expireAction], expiryContext(h.cli, { bindings: { other: { pane_id: 'w1:p1' } } }));
+  assert.equal(out.results[0].type, 'expire_failed');
+  assert.ok(!h.calls.includes('pane close w1:p1'));
+});
+
+test('expiry tolerates already absent panes and agents without issuing any close', async () => {
+  const h = expiryHerdr({ missing: true });
+  const out = await applyActions([expireAction], expiryContext(h.cli));
+  assert.equal(out.results[0].type, 'expired');
+  assert.ok(!h.calls.includes('pane close w1:p1'));
+  const noPane = await applyActions([{ ...expireAction, pane_id: null, identity: null }], expiryContext(() => assert.fail('no herdr call needed')));
+  assert.deepEqual(noPane.results[0].detail, { expires_at: expiryAt, pane_id: null });
+});
+
+test('expiry close or durable-intent failures report failure, preserve the binding, and retry successfully', async () => {
+  for (const writeFails of [false, true]) {
+    const h = expiryHerdr({ closeFails: !writeFails });
+    const logs = [];
+    const out = await applyActions([expireAction], expiryContext(h.cli, {
+      log: (s) => logs.push(s), beforeExpire: () => { if (writeFails) throw new Error('disk full'); },
+    }));
+    assert.equal(out.results[0].type, 'expire_failed');
+    assert.equal(out.bindings[ID].pane_id, 'w1:p1');
+    assert.equal(logs.length, 1);
+    if (writeFails) assert.ok(!h.calls.includes('pane close w1:p1'));
+    const retry = expiryHerdr();
+    const done = await applyActions([expireAction], expiryContext(retry.cli, { bindings: out.bindings, backoff: out.backoff }));
+    assert.equal(done.results[0].type, 'expired');
+  }
+});
+
+test('a changed deadline invalidates queued expiry; expired launch, rename and relabel actions do nothing', async () => {
+  const h = expiryHerdr();
+  const changed = await applyActions([expireAction], expiryContext(h.cli, {
+    getAgent: () => ({ id: ID, expires_at: new Date(1001).toISOString() }),
+  }));
+  assert.deepEqual(changed.results, []);
+  assert.deepEqual(h.calls, []);
+  const expired = await applyActions([
+    launchCio, { type: 'rename', id: ID, pane_id: 'w1:p1', name: 'new' },
+    { type: 'relabel', id: ID, workspace_id: 'w1', label: 'new' },
+  ], expiryContext(h.cli));
+  assert.deepEqual(expired.results, []);
+  assert.deepEqual(h.calls, []);
+});
+
+test('a launch waiting behind another launch rechecks its deadline immediately before starting', async () => {
+  let now = 999;
+  const h = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w1' }, root_pane: { pane_id: 'w1:p1' } };
+    if (c === 'agent list') { now = 1000; return { agents: [{ pane_id: 'w1:p1', agent: 'claude' }] }; }
+  });
+  const out = await applyActions([{ ...launchCio, id: 'first' }, launchCio], {
+    ...base, cli: h.cli, clock: () => now, desired: [{ id: 'first' }, { id: ID, expires_at: expiryAt }],
+  });
+  assert.equal(h.calls.filter((c) => c.startsWith('pane run')).length, 1);
+  assert.equal(out.results.length, 1);
+});
+
+test('expiry reached while a failed resume is being detected prevents its fresh-start retry', async () => {
+  let now = 999;
+  const h = fakeHerdr((args) => {
+    const c = args.slice(0, 2).join(' ');
+    if (c === 'workspace create') return { workspace: { workspace_id: 'w1' }, root_pane: { pane_id: 'w1:p1' } };
+    if (c === 'agent list') return { agents: [] };
+    if (c === 'pane process-info') return SHELL;
+  });
+  await applyActions([{ ...launchCio, argv: ['cl', '--resume', 'S1'], resume_args: ['--resume', 'S1'] }], {
+    ...base, cli: h.cli, clock: () => now, sleep: async () => { now = 1000; },
+    desired: [{ id: ID, expires_at: expiryAt, session_id: 'S1' }],
+  });
+  assert.deepEqual(h.calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p1 'cl' '--resume' 'S1'"]);
+  assert.ok(!h.calls.some((c) => c.startsWith('agent rename')));
+});

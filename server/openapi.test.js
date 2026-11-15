@@ -106,6 +106,33 @@ test('inference schemas retain provider-only and unknown effort, constrain prove
   assert.equal(valid('Event', { ...event, data: { old: null, new: observation } }), false);
 });
 
+test('expiration schemas cover explicit optional intent, cleanup results and retirement events', () => {
+  const valid = (schema, body) => ajv.validate(`${SPEC_ID}${schemaOf(schema)}`, body);
+  for (const expires_at of [null, '2026-11-15T12:00:00Z', '2026-11-15T14:00:00+02:00']) {
+    assert.equal(valid('AgentPatch', { expires_at }), true);
+    assert.equal(valid('AdoptRequest', { node: 'node', pane_id: 'w1:p1', space: 'work', name: 'agent', profile: 'omp', expires_at }), true);
+  }
+  for (const expires_at of [0, false, {}, 'soon', '2026-11-15', '2026-11-15T12:00:00']) {
+    assert.equal(valid('AgentPatch', { expires_at }), false);
+  }
+  const detail = { expires_at: '2026-11-15T12:00:00.000Z', pane_id: null };
+  const result = { seq: 1, agent_id: 'agent', type: 'expired', detail };
+  const report = (r) => ({ type: 'report', results: [r] });
+  assert.equal(valid('NodeReport', report(result)), true);
+  assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, pane_id: 'w1:p1' } })), true);
+  assert.equal(valid('NodeReport', report({ ...result, agent_id: null })), false);
+  assert.equal(valid('NodeReport', report({ ...result, detail: {} })), false);
+  assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, expires_at: null } })), false);
+  assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, pane_id: '' } })), false);
+  assert.equal(valid('NodeReport', report({ ...result, type: 'expire_failed', detail: { ...detail, error: 'close failed' } })), true);
+  const event = { seq: 1, at: detail.expires_at, space_id: 'work', node_id: 'node', agent_id: 'agent', actor_id: 'node',
+    type: 'agent_retired', data: { ...detail, by: 'node', reason: 'expired' } };
+  assert.equal(valid('Event', event), true);
+  assert.equal(valid('Event', { ...event, data: { ...event.data, expires_at: null } }), false);
+  assert.equal(valid('Event', { ...event, data: { ...event.data, by: 'person' } }), false);
+  assert.equal(valid('Event', { ...event, data: { by: 'node', reason: 'expired' } }), false);
+});
+
 // ---- conformance: a real server, a real node WebSocket, every operation at least once
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -262,16 +289,20 @@ test('responses conform to openapi.yaml', async (t) => {
   // -- agents
   const agentBody = (o = {}) => ({ space: 'work', name: 'reviewer', kind: 'claude', node: office.id, profile: 'claude', cwd: '/home/alice/src/app', ...o });
   const artifacts = [{ url: 'https://example.net/artifacts/report/', metadata: { title: 'Report', custom: { tags: ['review'], score: 0.9 } } }];
-  const reviewer = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ tags: ['review'], workspace_label: 'app', artifacts }) })).agent;
+  const reviewer = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ tags: ['review'], workspace_label: 'app', artifacts,
+    expires_at: '2099-11-15T14:00:00+02:00' }) })).agent;
+  assert.equal(reviewer.expires_at, '2099-11-15T12:00:00.000Z');
   assert.deepEqual(reviewer.artifacts, artifacts);
   const twin = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'twin', kind: 'omp', profile: 'omp', cwd: '/home/alice/src/twin' }) })).agent;
   assert.deepEqual(twin.artifacts, []);
+  assert.equal(twin.expires_at, null);
   const twin2 = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'twin', space: 'personal', kind: 'omp', profile: 'omp' }) })).agent;
   const ambiguous = await expect(409, 'GET', '/v1/agents/{ref}', { params: { ref: 'twin' } });
   assert.equal(ambiguous.error, 'ambiguous');
   await expect(404, 'GET', '/v1/agents/{ref}', { params: { ref: 'nobody' } });
   await expect(422, 'POST', '/v1/agents', { body: agentBody({ name: 'x', kind: 'gemini' }) });
   await expect(400, 'POST', '/v1/agents', { body: agentBody({ name: 'x', cwd: 'relative' }) });
+  await expect(400, 'POST', '/v1/agents', { body: agentBody({ name: 'invalid-expiration', expires_at: '2026-02-30T12:00:00Z' }) });
 
   // -- the node: hello, desired, report (instances, an untracked pane, a conflict, an observed channel), ack
   const unauthorized = await new Promise((resolve) => {
@@ -420,13 +451,18 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(200, 'GET', '/metrics', { token: null });
 
   // -- adopt the untracked pane
-  const adopted = (await expect(201, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w1:p2', space: 'work', name: 'other', profile: 'omp' } })).agent;
+  const adopted = (await expect(201, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w1:p2', space: 'work',
+    name: 'other', profile: 'omp', expires_at: '2099-11-16T00:00:00Z' } })).agent;
+  assert.equal(adopted.expires_at, '2099-11-16T00:00:00.000Z');
   assert.equal(adopted.session_id, 'S2');
   await expect(409, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w1:p2', space: 'work', name: 'other', profile: 'omp' } });
   await expect(404, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w9:p9', space: 'work', name: 'ghost', profile: 'omp' } });
 
   // -- edits
   await expect(200, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { notes: 'reviews pull requests', tags: ['review', 'ci'] } });
+  assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id } })).agent.expires_at, reviewer.expires_at);
+  assert.equal((await expect(200, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { expires_at: null } })).agent.expires_at, null);
+  await expect(400, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { expires_at: 'soon' } });
   assert.deepEqual((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: reviewer.id } })).agent.artifacts, artifacts);
   await expect(400, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { artifacts: [{ url: 'javascript:alert(1)' }] } });
   await expect(200, 'PUT', '/v1/agents/{ref}', { params: { ref: twin2.id }, body: agentBody({ name: 'twin', space: 'personal', kind: 'omp', profile: 'omp', enabled: false }) });
@@ -540,13 +576,27 @@ test('responses conform to openapi.yaml', async (t) => {
     { op: 'retire', agent_id: agentNamed('notes').id, reason: 'pane_closed', pane_id: 'w4:p1' }] }));
   await waitFor(() => agentNamed('CTO-68').retired_at && agentNamed('notes').retired_at);
 
+  // -- explicit expiration: failed cleanup stays live, successful cleanup uses the normal durable ACK flow
+  const deadline = '2020-01-01T00:00:00.000Z';
+  const expiring = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'expiring', expires_at: deadline }) })).agent;
+  node.send('NodeReport', report({ sessions: [], report_id: 1, results: [
+    { seq: 3, agent_id: expiring.id, type: 'expire_failed', detail: { expires_at: deadline, pane_id: null, error: 'cleanup failed' } },
+  ] }));
+  assert.equal((await node.next('report_ack')).report_id, 1);
+  assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: expiring.id } })).agent.retired_at, null);
+  node.send('NodeReport', report({ sessions: [], report_id: 2, results: [
+    { seq: 4, agent_id: expiring.id, type: 'expired', detail: { expires_at: deadline, pane_id: null } },
+  ] }));
+  assert.equal((await node.next('report_ack')).report_id, 2);
+  assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: expiring.id } })).agent.status, 'retired');
+
   // -- events: the page and the stream
   const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });
   const types = new Set(page.events.map((e) => e.type));
   for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
     'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed',
-    'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed']) assert.ok(types.has(type), type);
+    'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed', 'expire_failed']) assert.ok(types.has(type), type);
   await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
   await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
   const newest = await expect(200, 'GET', '/v1/events', { query: '?order=desc&limit=3' });

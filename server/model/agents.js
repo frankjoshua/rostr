@@ -40,7 +40,7 @@ function agentStatus(row, state, instance) {
 
 // Fields the API accepts on create/PUT/PATCH; keys a client may echo back from GET are ignored.
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
-const DEFAULTS = { workspace_label: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
+const DEFAULTS = { workspace_label: null, expires_at: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
   'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
@@ -60,6 +60,7 @@ function agentsModel(ctx) {
       id: row.id, space_id: row.space_id, space_slug: db.prepare('SELECT slug FROM spaces WHERE id = ?').get(row.space_id).slug,
       name: row.name, kind: row.kind, launcher: row.launcher, profile: row.profile, cwd: row.cwd,
       workspace_label: row.workspace_label, session_id: row.session_id, resume: !!row.resume,
+      expires_at: row.expires_at,
       relaunch_on_exit: !!row.relaunch_on_exit, enabled: !!row.enabled, tags: parse(row.tags), revision: row.revision,
       reports_to: row.reports_to ?? null,
     };
@@ -220,6 +221,20 @@ function agentsModel(ctx) {
         case 'workspace_label':
           if (v !== null && (typeof v !== 'string' || !v || v.length > MAX_LABEL)) fail('bad_request', `workspace_label must be null or 1..${MAX_LABEL} characters`);
           out.workspace_label = v; break;
+        case 'expires_at': {
+          if (v === null) { out.expires_at = null; break; }
+          const parts = typeof v === 'string' && /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)$/.exec(v);
+          if (!parts) fail('bad_request', 'expires_at must be an ISO date-time or null');
+          const [, year, month, day, hour, minute, second, zone] = parts;
+          const y = Number(year);
+          const days = +month === 2 ? (y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28)
+            : [4, 6, 9, 11].includes(+month) ? 30 : 31;
+          if (+month < 1 || +month > 12 || +day < 1 || +day > days || +hour > 23 || +minute > 59 || +second > 59
+            || (zone !== 'Z' && (+zone.slice(1, 3) > 23 || +zone.slice(4) > 59)) || !Number.isFinite(Date.parse(v))) {
+            fail('bad_request', 'expires_at must be a valid ISO date-time');
+          }
+          out.expires_at = new Date(v).toISOString(); break;
+        }
         case 'enabled': case 'resume': case 'relaunch_on_exit':
           if (typeof v !== 'boolean') fail('bad_request', `${key} must be true or false`);
           out[key] = v ? 1 : 0; break;
@@ -271,8 +286,8 @@ function agentsModel(ctx) {
     const p = m.insertPrincipal('agent', cols.name, callerId(caller));
     const row = { ...DEFAULTS, session_id: null, reports_to: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
     db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, launcher, profile, cwd, workspace_label, session_id, resume,
-      relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
-      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to)`).run(row);
+      relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to, expires_at) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
+      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to, @expires_at)`).run(row);
     const stored = agentRow(row.id);
     m.append({ type: eventType, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { ...eventData, agent: desiredRow(stored) } });
     if (stored.reports_to) reportsToEvent(stored, null, callerId(caller), reportsToData);
@@ -346,7 +361,8 @@ function agentsModel(ctx) {
     if (!inst || !inst.kind) fail('not_found', `no observed agent in pane ${body.pane_id}`);
     if (inst.agent_id) fail('conflict', `pane ${body.pane_id} is already bound to ${inst.agent_id}`);
     if (!cleanCwd(inst.cwd)) fail('invalid', 'observed pane has no absolute cwd');
-    const cols = normalize({ name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd, workspace_label: observedLabel(inst.workspace_label) });
+    const cols = normalize({ name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd, workspace_label: observedLabel(inst.workspace_label),
+      ...(Object.hasOwn(body, 'expires_at') ? { expires_at: body.expires_at } : {}) });
     const row = m.tx(() => adoptInstance(caller, inst, { ...place, ...cols, session_id: cleanSession(inst.session_id) }));
     return { agent: view(caller, row, { detail: true }) };
   }

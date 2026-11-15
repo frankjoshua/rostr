@@ -26,6 +26,13 @@ const replies = {
   'workspace create': { workspace: { workspace_id: 'w1' }, root_pane: { pane_id: 'w1:p1' } }, 'pane process-info': { process_info: busy },
   ...JSON.parse(fs.readFileSync(path.join(__dirname, 'replies.json'), 'utf8')),
 };
+if (args[0] === 'pane' && args[1] === 'close') {
+  replies['pane list'].panes = replies['pane list'].panes.filter(p => p.pane_id !== args[2]);
+  replies['agent list'].agents = replies['agent list'].agents.filter(p => p.pane_id !== args[2]);
+  fs.writeFileSync(path.join(__dirname, 'replies.json'), JSON.stringify(replies));
+  console.log(JSON.stringify({ id: 'cli', result: {} }));
+  process.exit(0);
+}
 const result = replies[args.slice(0, 2).join(' ')];
 if (result) console.log(JSON.stringify({ id: 'cli', result }));
 `;
@@ -228,4 +235,55 @@ test('`rostr-node run` points the Buzz bridge at the herdr session it serves, wh
   const asked = () => { try { return fs.readFileSync(path.join(box.dir, 'bridge.log'), 'utf8').split('\n'); } catch { return []; } };
   await until('the bridge to be asked', () => asked().length > 1, 8_000, loop);
   assert.equal(asked()[0], `status w1:p1 ${box.sock}`);
+});
+
+test('offline startup never launches an expired cached agent, including one whose profile was removed', async (t) => {
+  const expires_at = new Date(Date.now() - 1000).toISOString();
+  const box = await sandbox(t, {
+    cached: [{ ...AGENT, expires_at, profile: 'removed' }], server: false,
+    env: { ROSTR_DESIRED_WAIT_MS: '10' },
+  });
+  const loop = box.run('node/loop.js');
+  await until('durable expiry report', () => {
+    try { return JSON.parse(fs.readFileSync(path.join(box.state, 'report.json'), 'utf8')).results.some((r) => r.type === 'expired'); }
+    catch { return false; }
+  }, 8000, loop);
+  const result = JSON.parse(fs.readFileSync(path.join(box.state, 'report.json'), 'utf8')).results.find((r) => r.type === 'expired');
+  assert.deepEqual(result.detail, { expires_at, pane_id: null });
+  assert.equal(typeof result.seq, 'number');
+  assert.deepEqual(launches(box), []);
+});
+
+test('offline cleanup closes only the expired worker, persists its intent, and survives restart without hand-close retirement or registration', async (t) => {
+  const expires_at = new Date(Date.now() - 1000).toISOString();
+  const expired = { ...AGENT, expires_at, session_id: 'S1', relaunch_on_exit: false };
+  const box = await sandbox(t, {
+    cached: [expired], server: false, env: { ROSTR_DESIRED_WAIT_MS: '10' },
+    toml: '\n[register]\nspace = "personal"\nprofiles = { claude = "cl" }\n',
+    replies: {
+      'workspace list': { workspaces: [{ workspace_id: 'w1', label: 'shared' }] },
+      'pane list': { panes: [
+        { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 't1', cwd: '/a', agent: 'claude' },
+        { pane_id: 'w1:p2', workspace_id: 'w1', terminal_id: 't2', cwd: '/notes' },
+      ] },
+      'agent list': { agents: [
+        { pane_id: 'w1:p1', workspace_id: 'w1', name: 'cio', agent: 'claude', agent_status: 'working', cwd: '/a', agent_session: { value: 'S1' } },
+      ] },
+    },
+  });
+  const first = box.run('node/loop.js');
+  await until('cleanup report', () => /expired .*expires_at/.test(first.out()), 8000, first);
+  await until('persisted report', () => fs.existsSync(path.join(box.state, 'report.json')), 8000, first);
+  assert.deepEqual(box.calls().filter((c) => c.startsWith('pane close')), ['pane close w1:p1']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(box.state, 'backoff.json'), 'utf8'))[AGENT.id].expiring,
+    { expires_at, pane_id: 'w1:p1' });
+  first.child.kill('SIGTERM');
+  await until('first loop exit', () => first.code !== null, 8000, first);
+  const second = box.run('node/loop.js');
+  await until('restart expiry pass', () => /expired .*expires_at/.test(second.out()), 8000, second);
+  assert.deepEqual(launches(box), []);
+  assert.deepEqual(box.calls().filter((c) => c.startsWith('pane close')), ['pane close w1:p1']);
+  assert.doesNotMatch(first.out() + second.out(), /closed by hand|agent changes:|launch_failed/);
+  assert.ok(!fs.existsSync(path.join(box.state, 'closed-panes.json')));
+  assert.ok(!fs.existsSync(path.join(box.state, 'exited-agents.json')));
 });

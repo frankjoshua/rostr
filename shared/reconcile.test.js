@@ -200,3 +200,68 @@ test('a pane bound to one agent is not a rule-3 candidate for another', () => {
   assert.equal(r.matches['id-a'], 'w1:p1');
   assert.ok(r.actions.some((x) => x.type === 'launch' && x.id === 'id-b' && x.name === 'b'));
 });
+
+const expires = new Date(NOW).toISOString();
+test('expiry boundary: unset and future deadlines keep normal behavior; at the deadline only expire, including disabled', () => {
+  for (const expires_at of [null, new Date(NOW + 1).toISOString()]) {
+    assert.equal(types(run([agent({ expires_at })], []))[0], 'launch');
+  }
+  for (const enabled of [true, false]) {
+    const r = run([agent({ expires_at: expires, enabled, session_id: 'S1', name: 'changed', workspace_label: 'changed' })],
+      [pane({ agent_status: 'working' })], { 'id-cio': { pane_id: 'w1:p1' } });
+    assert.deepEqual(types(r), ['expire']);
+    assert.equal(r.actions[0].pane_id, 'w1:p1');
+    assert.equal(r.actions[0].expires_at, expires);
+  }
+});
+
+test('expiry never claims by cwd alone or a replacement native identity', () => {
+  const a = agent({ expires_at: expires, session_id: 'OLD' });
+  for (const bindings of [{}, { 'id-cio': { pane_id: 'w1:p1', terminal_id: 't1' } }]) {
+    const r = run([a], [pane({ session_id: 'NEW', terminal_id: 't1' })], bindings);
+    assert.equal(r.actions[0].type, 'expire');
+    assert.equal(r.actions[0].pane_id, null);
+    assert.deepEqual(r.matches, {});
+  }
+  assert.equal(run([a], [], { 'id-cio': { pane_id: 'gone' } }).actions[0].pane_id, null);
+});
+
+test('expiry binding without a native session needs the established terminal identity, even for an idle shell', () => {
+  const a = agent({ expires_at: expires });
+  const binding = { 'id-cio': { pane_id: 'w1:p1', terminal_id: 't1' } };
+  for (const kind of ['claude', null]) {
+    const r = run([a], [pane({ kind, session_id: null, terminal_id: 't1' })], binding);
+    assert.equal(r.actions[0].pane_id, 'w1:p1');
+    const replacement = run([a], [pane({ kind, session_id: null, terminal_id: 'other' })], binding);
+    assert.equal(replacement.actions[0].pane_id, null);
+  }
+  assert.match(run([a], [pane({ session_id: null })], { 'id-cio': { pane_id: 'w1:p1' } }).actions[0].error, /identity/);
+});
+
+test('expiry finds a unique native session after restart without taking its workspace or sibling panes', () => {
+  const r = run([agent({ expires_at: expires, session_id: 'S1' })], [
+    pane({ pane_id: 'w9:p2', workspace_id: 'w9', cwd: '/moved', agent_status: 'working' }),
+    pane({ pane_id: 'w9:p3', workspace_id: 'w9', session_id: 'OTHER' }),
+  ]);
+  assert.deepEqual(types(r), ['expire']);
+  assert.equal(r.actions[0].pane_id, 'w9:p2');
+});
+
+test('expiry preserves native-session conflicts even with a binding, and never takes another desired agent binding', () => {
+  const a = agent({ expires_at: expires, session_id: 'S1' });
+  const duplicate = run([a], [pane(), pane({ pane_id: 'w2:p1' })], { 'id-cio': { pane_id: 'w1:p1' } });
+  assert.equal(duplicate.conflicts.length, 1);
+  assert.deepEqual(duplicate.actions, []);
+  const shared = run([a, agent({ id: 'other', session_id: 'OTHER' })], [pane()],
+    { other: { pane_id: 'w1:p1' } });
+  assert.equal(shared.conflicts[0].id, a.id);
+  assert.ok(!shared.actions.some((a) => a.type === 'expire'));
+});
+
+test('expiry does not treat a different sessionless agent in the same terminal as the expired worker', () => {
+  const r = run([agent({ expires_at: expires })],
+    [pane({ terminal_id: 't1', agent_name: 'replacement', session_id: null })],
+    { 'id-cio': { pane_id: 'w1:p1', terminal_id: 't1' } });
+  assert.equal(r.actions[0].pane_id, null);
+  assert.deepEqual(r.matches, {});
+});

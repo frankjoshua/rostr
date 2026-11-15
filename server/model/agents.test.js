@@ -24,6 +24,7 @@ test('create: defaults, JSON booleans, revision, agent principal, agent_created 
   assert.equal(a.launcher, 'herdr');
   assert.equal(a.workspace_label, null);
   assert.equal(a.session_id, null);
+  assert.equal(a.expires_at, null);
   assert.equal(a.enabled, true);
   assert.equal(a.resume, true);
   assert.equal(a.relaunch_on_exit, true);
@@ -113,6 +114,45 @@ test('patch: bumps revision, writes agent_changed with old → new; no-op change
   assert.equal(c.revision, b.revision);
   assert.equal(w.events('agent_changed').length, 1);
   assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { session_id: 'S' })), 'no error'); // echoed read-only keys are ignored
+});
+
+test('expiration: explicit date canonicalizes, survives PATCH omission, edits, clears, and resets on PUT', () => {
+  const w = world();
+  const expiresAt = '2026-11-15T12:30:00.000Z';
+  const a = w.create({ expires_at: '2026-11-15T14:30:00+02:00' });
+  assert.equal(a.expires_at, expiresAt);
+  assert.equal(w.model.agentRow(a.id).expires_at, expiresAt);
+  assert.equal(w.model.listAgents(w.alice()).agents[0].expires_at, expiresAt);
+  assert.equal(w.model.desiredFor(w.office).agents[0].expires_at, expiresAt);
+  assert.equal(JSON.parse(w.events('agent_created')[0].data).agent.expires_at, expiresAt);
+  assert.equal(w.model.updateAgent(w.alice(), a.id, { notes: 'keep deadline' }).agent.expires_at, expiresAt);
+  const changedAt = '2026-11-16T12:30:00.000Z';
+  const changed = w.model.updateAgent(w.alice(), a.id, { expires_at: changedAt }).agent;
+  assert.ok(changed.revision > a.revision);
+  assert.deepEqual(JSON.parse(w.events('agent_changed').at(-1).data).changes.expires_at, { old: expiresAt, new: changedAt });
+  assert.equal(w.model.updateAgent(w.alice(), a.id, { expires_at: '2026-11-16T12:30:00Z' }).agent.revision, changed.revision);
+  assert.equal(w.model.updateAgent(w.alice(), a.id, { expires_at: null }).agent.expires_at, null);
+  w.model.updateAgent(w.alice(), a.id, { expires_at: expiresAt });
+  assert.equal(w.model.updateAgent(w.alice(), a.id, w.body(), { replace: true }).agent.expires_at, null);
+  assert.equal(w.model.updateAgent(w.alice(), a.id, w.body({ expires_at: expiresAt }), { replace: true }).agent.expires_at, expiresAt);
+  assert.equal(w.model.retireAgent(w.alice(), a.id).agent.expires_at, expiresAt);
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.expires_at, expiresAt);
+  assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { expires_at: null })), 'conflict');
+});
+
+test('expiration: invalid dates and non-timestamps reject create and PATCH without writes', () => {
+  const w = world();
+  const a = w.create();
+  for (const expires_at of [false, 0, {}, [], '', 'soon', '2026-11-15', '2026-11-15T12:00:00',
+    '2026-02-29T12:00:00Z', '2026-04-31T12:00:00Z', '2026-13-01T00:00:00Z', '2026-01-00T00:00:00Z',
+    '2026-11-15T24:00:00Z', '2026-11-15T12:60:00Z', '2026-11-15T12:00:60Z', '2026-11-15T12:00:00+24:00']) {
+    assert.equal(codeOf(() => w.create({ expires_at })), 'bad_request', JSON.stringify(expires_at));
+    assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { expires_at })), 'bad_request', JSON.stringify(expires_at));
+  }
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.expires_at, null);
+  assert.equal(w.events('agent_created').length, 1);
+  assert.equal(w.events('agent_changed').length, 0);
+  assert.equal(w.create({ name: 'leap', expires_at: '2028-02-29T00:00:00Z' }).expires_at, '2028-02-29T00:00:00.000Z');
 });
 
 test('patch: moving to another node needs placement there; the event names both nodes', () => {
@@ -263,6 +303,21 @@ test('adopt: record built from an untracked instance, which becomes bound', () =
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), body)), 'conflict');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, pane_id: 'w9:p9' })), 'not_found');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, profile: undefined })), 'bad_request');
+});
+
+test('adopt: optional expiration uses the same validation, canonicalization and default', () => {
+  const w = world();
+  const body = { node: w.office, pane_id: 'w3:p1', space: 'work', name: 'ops', profile: 'omp' };
+  const insert = (pane) => w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, cwd, kind, status, observed_at)
+    VALUES (?, ?, '{}', '/ops', 'omp', 'idle', ?)`).run(w.office, pane, iso(T0));
+  insert('w3:p1');
+  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, expires_at: '2026-02-30T00:00:00Z' })), 'bad_request');
+  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE pane_id = 'w3:p1'").get().agent_id, null);
+  const a = w.model.adoptAgent(w.alice(), { ...body, expires_at: '2026-11-15T14:00:00+02:00' }).agent;
+  assert.equal(a.expires_at, '2026-11-15T12:00:00.000Z');
+  assert.equal(w.model.desiredFor(w.office).agents.find((agent) => agent.id === a.id).expires_at, a.expires_at);
+  insert('w4:p1');
+  assert.equal(w.model.adoptAgent(w.alice(), { ...body, pane_id: 'w4:p1', name: 'forever' }).agent.expires_at, null);
 });
 
 test('configured channels: config is opaque; only type, JSON object, 16 KB and ord are checked', () => {

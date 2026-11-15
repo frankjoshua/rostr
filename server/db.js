@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS agents (
   principal_id TEXT NOT NULL REFERENCES principals(id),
   created_at TEXT NOT NULL,
   retired_at TEXT,
+  expires_at TEXT,
   reports_to TEXT REFERENCES principals(id)
 );
 CREATE INDEX IF NOT EXISTS agents_node ON agents(node_id);
@@ -192,6 +193,7 @@ CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
 // added on open when missing. Nullable or with a constant default: SQLite allows that ALTER with foreign keys on.
 const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'], ['instances', 'links', 'TEXT'], ['instances', 'tokens', 'TEXT'],
   ['agents', 'artifacts', "TEXT NOT NULL DEFAULT '[]'"],
+  ['agents', 'expires_at', 'TEXT'],
   ['instances', 'inference', 'TEXT'],
   ['nodes', 'may_sleep', 'INTEGER NOT NULL DEFAULT 0']];
 

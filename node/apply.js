@@ -1,7 +1,8 @@
 'use strict';
 const { KINDS } = require('../shared/kinds');
 const { idSuffixed } = require('../shared/names');
-const { sessionFor } = require('./observe');
+const { sessionFor, observe } = require('./observe');
+const { isExpired } = require('../shared/reconcile');
 
 const DETECT_WAIT_MS = 90_000, DETECT_POLL_MS = 3_000;    // spec §6.5: wait ≤ 90 s for detection
 const BACKOFF_BASE_MS = 30_000, BACKOFF_MAX_MS = 600_000; // spec §6.5: exponential, max 10 min
@@ -33,6 +34,8 @@ async function applyActions(actions, ctx) {
   } = ctx;
   const out = { bindings: { ...ctx.bindings }, backoff: { ...ctx.backoff }, sessions: [], results: [] };
   const sessionOf = new Map((ctx.desired || []).map((d) => [d.id, d.session_id ?? null]));
+  const desiredById = new Map((ctx.desired || []).map((d) => [d.id, d]));
+  const current = (id) => ctx.getAgent ? ctx.getAgent(id) : desiredById.get(id);
   const panes = ctx.observed.map((p) => ({ pane_id: p.pane_id, workspace_id: p.workspace_id, cwd: p.cwd, kind: p.kind }));
   const workspaces = ctx.workspaces.map((w) => ({ ...w }));
   const used = new Set(); // panes launched into during this call
@@ -40,12 +43,17 @@ async function applyActions(actions, ctx) {
 
   for (const a of actions) {
     try {
+      const agent = current(a.id);
+      if (a.type !== 'expire' && (ctx.getAgent && !agent || agent && isExpired(agent, clock()))) continue;
       if (a.type === 'unbind') delete out.bindings[a.id];
       else if (a.type === 'hold') {
         const b = out.backoff[a.id];
         out.backoff[a.id] = { ...b, until: Math.max(b?.until || 0, clock() + holdMs), fails: b?.fails || 0, held: true };
       } else if (a.type === 'release') delete out.backoff[a.id];
-      else if (a.type === 'bind') out.bindings[a.id] = { pane_id: a.pane_id };
+      else if (a.type === 'bind') {
+        const terminal = ctx.observed.find((p) => p.pane_id === a.pane_id)?.terminal_id;
+        out.bindings[a.id] = { pane_id: a.pane_id, ...(terminal && { terminal_id: terminal }) };
+      }
       else if (a.type === 'record_session') out.sessions.push({ agent_id: a.id, session_id: a.session_id });
       else if (a.type === 'rename') {
         const name = rename(a.pane_id, a.name, a.id);
@@ -55,15 +63,56 @@ async function applyActions(actions, ctx) {
         for (const w of workspaces) if (w.workspace_id === a.workspace_id) w.label = a.label;
         result(a.id, 'relabeled', { workspace_id: a.workspace_id, label: a.label });
       } else if (a.type === 'launch') await launch(a);
+      else if (a.type === 'expire') expire(a);
     } catch (e) {
       if (a.type === 'launch') fail(a, null, e.message);
-      else log(`${a.type} ${a.id} failed: ${e.message}`); // herdr refused a rename/relabel; the next pass retries
+      else if (a.type === 'expire') {
+        log(`expire ${a.id} failed: ${e.message}`);
+        result(a.id, 'expire_failed', { expires_at: a.expires_at, pane_id: a.pane_id, error: e.message });
+      } else log(`${a.type} ${a.id} failed: ${e.message}`); // herdr refused a rename/relabel; the next pass retries
     }
   }
   return out;
 
+  function expire(a) {
+    const agent = current(a.id);
+    if (ctx.getAgent && !agent || agent && (agent.expires_at !== a.expires_at || !isExpired(agent, clock()))) return;
+    if (a.error) throw new Error(a.error);
+    if (a.pane_id !== null) {
+      const fresh = observe(cli).observed;
+      const pane = fresh.find((p) => p.pane_id === a.pane_id);
+      if (pane) {
+        const identity = a.identity;
+        const sameTerminal = identity.terminal_id && identity.terminal_id === pane.terminal_id;
+        const sameSession = identity.session_id && identity.session_id === pane.session_id;
+        if (pane.cwd !== identity.cwd || (identity.terminal_id && !sameTerminal)
+          || (pane.kind ? pane.kind !== identity.kind || pane.agent_name !== identity.agent_name
+            || (identity.session_id ? !sameSession : !sameTerminal) : !sameTerminal)) {
+          throw new Error(`pane ${a.pane_id} no longer has the expired agent's identity`);
+        }
+        if (identity.session_id && fresh.filter((p) => p.kind === identity.kind && p.session_id === identity.session_id).length > 1) {
+          throw new Error(`native session is now present in multiple panes`);
+        }
+        if (Object.entries(out.bindings).some(([id, b]) => id !== a.id && b.pane_id === a.pane_id)) {
+          throw new Error(`pane ${a.pane_id} is bound to another agent`);
+        }
+        if (!pane.kind && !isFreeShell(cli(['pane', 'process-info', '--pane', a.pane_id]).process_info)) {
+          throw new Error(`pane ${a.pane_id} has unrelated foreground work`);
+        }
+        // Persist the reason before closing: a crash or an offline report must never turn this into a
+        // hand-close retirement, which would bypass the server's exact expiry validation.
+        out.backoff[a.id] = { ...out.backoff[a.id], expiring: { expires_at: a.expires_at, pane_id: a.pane_id } };
+        ctx.beforeExpire?.(out.backoff);
+        cli(['pane', 'close', a.pane_id]);
+      }
+    }
+    delete out.bindings[a.id];
+    result(a.id, 'expired', { expires_at: a.expires_at, pane_id: a.pane_id });
+  }
+
   // spec §6.5: workspace → free shell pane (or split) → pane run → wait for detection → rename → bind → session.
   async function launch(a) {
+    if (isExpired(current(a.id) || a, clock())) return;
     // A launch herdr never detected (a wrapper it does not know, a kind that is not the profile's program) left
     // its program running: starting it again on every retry would pile up copies.
     const left = out.backoff[a.id]?.pane_id;
@@ -90,7 +139,7 @@ async function applyActions(actions, ctx) {
     if (agent === EXITED) return fail(a, pane_id, `${a.kind} exited before herdr detected it`);
     if (!agent) return fail(a, pane_id, `no ${a.kind} agent detected within ${Math.round(waitMs / 1000)} s`, true);
     let herdr_name = null; // a refused rename must not undo a running agent; the next pass renames again
-    try { herdr_name = rename(pane_id, a.name, a.id); } catch (e) { log(`rename ${a.id} failed: ${e.message}`); }
+    try { if (!isExpired(current(a.id) || a, clock())) herdr_name = rename(pane_id, a.name, a.id); } catch (e) { log(`rename ${a.id} failed: ${e.message}`); }
     out.bindings[a.id] = { pane_id };
     delete out.backoff[a.id];
     const session = sessionFor(agent.agent_session, agent.agent);
@@ -105,6 +154,7 @@ async function applyActions(actions, ctx) {
   }
 
   async function run(paneId, argv, a) {
+    if (isExpired(current(a.id) || a, clock())) return EXITED;
     cli(['pane', 'run', paneId, shellLine(argv, a.env)]);
     return waitForAgent(paneId, KINDS[a.kind].herdrKind);
   }

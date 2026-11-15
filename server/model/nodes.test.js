@@ -71,7 +71,7 @@ test('desiredFor: contract row shape, live agents of this node only, bindings, r
     revision: w.cio.revision,
     agents: [{ id: w.cio.id, space_id: w.space.work, space_slug: 'work', name: 'CIO', kind: 'omp', launcher: 'herdr', profile: 'omp',
       cwd: '/a/cio', workspace_label: null, session_id: null, resume: true, relaunch_on_exit: true, enabled: true, tags: [], revision: w.cio.revision,
-      reports_to: null, channels: [] }],
+      expires_at: null, reports_to: null, channels: [] }],
     bindings: {},
   });
   w.hello();
@@ -392,6 +392,79 @@ test('report: results carry the node\'s sequence number; a resent report records
   w.report({ results: [r(11), r(10)] });          // out of order in one report: both are new
   const resumed = w.db.prepare("SELECT data FROM events WHERE type = 'resumed' ORDER BY seq").all().map((e) => JSON.parse(e.data).seq);
   assert.deepEqual(resumed, [5, 6, 7, 10, 11]);
+});
+
+test('report: due expiration cleanup retires once with history and an increased desired revision', () => {
+  for (const pane_id of ['w1:p1', null]) {
+    const w = world();
+    w.hello();
+    const expires_at = new Date(T0).toISOString();
+    const a = w.model.updateAgent(w.alice(), w.cio.id, { expires_at, notes: 'history' }).agent;
+    const s = w.seq();
+    const result = { seq: 1, agent_id: a.id, type: 'expired', detail: { expires_at, pane_id } };
+    w.report({ instances: [], channels: [], results: [result, result] });
+    const retired = w.model.getAgent(w.alice(), a.id).agent;
+    assert.equal(retired.retired_at, expires_at);
+    assert.equal(retired.status, 'retired');
+    assert.equal(retired.expires_at, expires_at);
+    assert.equal(retired.notes, 'history');
+    assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
+    assert.ok(w.model.desiredFor(w.office.id).revision > a.revision);
+    assert.deepEqual(w.after(s), [
+      { type: 'agent_retired', data: { by: 'node', reason: 'expired', expires_at, pane_id } },
+    ]);
+    const event = w.db.prepare("SELECT actor_id, node_id, space_id FROM events WHERE type = 'agent_retired'").get();
+    assert.deepEqual(event, { actor_id: w.office.id, node_id: w.office.id, space_id: w.space.work });
+    const done = w.seq();
+    w.report({ instances: [], channels: [], results: [result, { ...result, seq: 2 }] });
+    assert.deepEqual(w.after(done), []);
+    assert.equal(w.db.prepare('SELECT result_seq FROM report_cursors WHERE node_id = ?').get(w.office.id).result_seq, 2);
+  }
+});
+
+test('report: expiration rejects future, null, changed, foreign, malformed and unnumbered cleanup', () => {
+  const w = world();
+  w.hello();
+  const due = new Date(T0 - 1_000).toISOString();
+  const future = new Date(T0 + 60_000).toISOString();
+  let seq = 0;
+  const send = (expires_at, over = {}) => w.report({ instances: [], channels: [],
+    results: [{ seq: ++seq, agent_id: w.cio.id, type: 'expired', detail: { expires_at, pane_id: null }, ...over }] });
+  send(due); // no configured intent
+  w.model.updateAgent(w.alice(), w.cio.id, { expires_at: future });
+  send(future); // the node's clock cannot make a future server deadline due
+  w.model.updateAgent(w.alice(), w.cio.id, { expires_at: due });
+  send(new Date(T0 - 2_000).toISOString()); // a stale deadline, even though both are due
+  send(due.replace('.000Z', 'Z')); // the exact canonical configured timestamp is required
+  send(due, { detail: { expires_at: due } });
+  send(due, { detail: { expires_at: due, pane_id: 1 } });
+  send(due, { detail: { expires_at: due, pane_id: '' } });
+  send(due, { detail: { expires_at: due, pane_id: null, log: 'x'.repeat(20_000) } });
+  send(due, { seq: undefined });
+  send(due, { agent_id: null });
+  const foreign = w.model.createAgent(w.alice(), { space: 'work', name: 'other', kind: 'omp', node: w.laptop.id,
+    profile: 'omp', cwd: '/other', expires_at: due }).agent;
+  send(due, { agent_id: foreign.id });
+  w.model.updateAgent(w.alice(), w.cio.id, { expires_at: null });
+  send(due); // clearing cancels intent
+  assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
+  assert.equal(w.model.agentRow(foreign.id).retired_at, null);
+  assert.equal(w.types().includes('agent_retired'), false);
+});
+
+test('report: expiration failure is observable and retryable, never a generic retire change', () => {
+  const w = world();
+  w.hello();
+  const expires_at = new Date(T0).toISOString();
+  w.model.updateAgent(w.alice(), w.cio.id, { expires_at });
+  const detail = { expires_at, pane_id: 'w1:p1', error: 'close failed' };
+  const s = w.seq();
+  w.report({ instances: [], channels: [], results: [{ seq: 1, agent_id: w.cio.id, type: 'expire_failed', detail }],
+    agent_changes: [{ op: 'retire', agent_id: w.cio.id, reason: 'expired', pane_id: 'w1:p1', checkout_path: '/a/cio' }] });
+  assert.deepEqual(w.after(s), [{ type: 'expire_failed', data: detail }]);
+  assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
+  w.report({ instances: [], channels: [], results: [{ seq: 2, agent_id: w.cio.id, type: 'expired', detail: { expires_at, pane_id: 'w1:p1' } }] });
+  assert.ok(w.model.agentRow(w.cio.id).retired_at);
 });
 
 test('report: channel changes seen in herdr (by hand) add and remove configured channels of the node\'s own agents', () => {

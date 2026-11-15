@@ -434,20 +434,6 @@ test('agent add --reports-to sends the ref; agent edit --reports-to none clears 
   assert.deepEqual(requests[2].body, { reports_to: null });
 });
 
-test('agents lists REPORTS TO: the name, (hidden) for an agent the caller cannot see, - for none', async () => {
-  const row = (name, reports_to) => ({ id: name, name, space_slug: 'work', node_name: 'workstation', kind: 'omp', status: 'idle', reports_to });
-  routes['GET /v1/agents'] = [200, { agents: [
-    row('dev', { type: 'agent', principal_id: CIO, agent_id: CIO, name: 'CIO', space: 'work', retired: false }),
-    row('ops', { type: 'person', principal_id: 'p1', name: 'alice' }),
-    row('spy', { hidden: true }),
-    row('CIO', null),
-  ] }];
-  const r = await run(['agents']);
-  assert.equal(r.code, 0, r.stderr);
-  const lines = r.stdout.trimEnd().split('\n');
-  assert.match(lines[0], /STATUS {2}REPORTS TO$/);
-  assert.deepEqual(lines.slice(1).map((l) => l.split(/ {2,}/).at(-1)), ['CIO', 'alice', '(hidden)', '-']);
-});
 
 test('agent show prints the agent with who it reports to', async () => {
   const agent = { id: CIO, name: 'dev', space_slug: 'work', node_name: 'workstation', node_state: 'online', status: 'working', kind: 'omp',

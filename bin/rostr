@@ -21,12 +21,12 @@ const USAGE = `usage:
               [--by agent,space,node,role,name,model,hour,session] [--json]
   rostr agent show <ref> [--json]
   rostr agent add --space s --name n --kind k --node id --profile p --cwd dir
-                  [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref] [--disabled] [--no-resume] [--no-relaunch] [--json]
+                  [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref] [--expires iso|none] [--disabled] [--no-resume] [--no-relaunch] [--json]
   rostr agent edit <ref> [--name n] [--space s] [--kind k] [--node id] [--profile p] [--cwd dir]
                   [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref|none] [--enable|--disable]
-                  [--resume|--no-resume] [--relaunch|--no-relaunch] [--json]
+                  [--resume|--no-resume] [--relaunch|--no-relaunch] [--expires iso|none] [--json]
   rostr agent retire <ref> [--json]
-  rostr adopt --node id --pane pane_id --space s --name n --profile p [--json]
+  rostr adopt --node id --pane pane_id --space s --name n --profile p [--expires iso|none] [--json]
   rostr channel add <ref> --type t --config '<json object>' [--ord n] [--json]
   rostr channel rm <ref> <channel-id> [--json]
   rostr space add <slug> --name n [--json]
@@ -40,6 +40,7 @@ const USAGE = `usage:
   rostr grant rm <grant-id> [--json]
 --reports-to: an agent (id or name) or a person principal id; none clears it.
 --artifacts: replaces the list of {url, metadata} records; '[]' clears it.
+agent --expires: closes the agent's verified pane and retires it at expiry; none clears the date.
 schedule --config: registers or updates rostr's inventory only; never changes a native scheduler.
                   --location filters where defined, not where executed. Observations may be unknown or stale.
 schedule rm: removes rostr's record only; the native job is untouched.
@@ -221,7 +222,7 @@ function formatAgent(a) {
     ] : []),
     ['inference', 'Last reported main agent; not a guarantee of current provider compute'],
     ['label', a.workspace_label], ['reports to', to ? reportsTo(to) + where : null], ['tags', a.tags.join(', ') || null],
-    ['enabled', a.enabled], ['relaunch', a.relaunch_on_exit], ['revision', a.revision], ['notes', a.notes || null],
+    ['enabled', a.enabled], ['relaunch', a.relaunch_on_exit], ['expires', a.expires_at ?? 'never'], ['revision', a.revision], ['notes', a.notes || null],
     ...a.tokens.map((t) => ['token', `${t.source} ${t.name}: ${t.text}`]),
     ...Object.entries(a.links).map(([name, url]) => ['link', `${name} ${url}`]),
     ...a.artifacts.map((artifact) => ['artifact', JSON.stringify(artifact)]),
@@ -316,7 +317,7 @@ async function formatMe(me) {
 const AGENT_FIELDS = {
   space: str, name: str, kind: str, node: str, profile: str, cwd: str, label: str, notes: str, 'reports-to': str,
   tag: { type: 'string', multiple: true },
-  artifacts: str,
+  artifacts: str, expires: str,
 };
 
 function agentBody(values) {
@@ -329,6 +330,7 @@ function agentBody(values) {
     if (!Array.isArray(body.artifacts)) throw usage('--artifacts must be a JSON array');
   }
   if (values['reports-to'] !== undefined) body.reports_to = values['reports-to'] === 'none' ? null : values['reports-to'];
+  if (values.expires !== undefined) body.expires_at = values.expires === 'none' ? null : values.expires;
   return body;
 }
 
@@ -392,9 +394,9 @@ const COMMANDS = {
     for (const k of ['space', 'node', 'tag', 'status', 'name']) if (values[k] !== undefined) q.set(k, values[k]);
     const r = await api('GET', `/v1/agents${q.size ? `?${q}` : ''}`);
     if (values.json) return r;
-    return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'MODEL (LAST REPORTED)', 'EFFORT (LAST REPORTED)', 'STATUS', 'REPORTS TO'],
+    return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'MODEL (LAST REPORTED)', 'EFFORT (LAST REPORTED)', 'STATUS', 'REPORTS TO', 'EXPIRES'],
       r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, modelText(a), effortText(a.inference?.effort),
-        a.status, a.reports_to && reportsTo(a.reports_to)]));
+        a.status, a.reports_to && reportsTo(a.reports_to), a.expires_at]));
   },
   async schedules(args) {
     const filters = ['space', 'source', 'location', 'agent', 'freshness'];
@@ -489,10 +491,11 @@ const COMMANDS = {
   },
 
   async adopt(args) {
-    const { values } = parse(args, { node: str, pane: str, space: str, name: str, profile: str }, 0);
+    const { values } = parse(args, { node: str, pane: str, space: str, name: str, profile: str, expires: str }, 0);
     required(values, ['node', 'pane', 'space', 'name', 'profile']);
     const r = await api('POST', '/v1/agents/adopt', {
       node: values.node, pane_id: values.pane, space: values.space, name: values.name, profile: values.profile,
+      ...(values.expires !== undefined && { expires_at: values.expires === 'none' ? null : values.expires }),
     });
     return values.json ? r : esc(`adopted ${r.agent.id} ${r.agent.name}`);
   },

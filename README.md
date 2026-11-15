@@ -224,6 +224,8 @@ be left out where the server identifies you otherwise: through `tailscale serve`
 `rostr agent edit dev --reports-to CTO` records who an agent reports to (an agent, or a person's principal
 id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr agent show` in full.
 `rostr agent add|edit … --artifacts '<json array>'` stores artifact pointers with flexible metadata; `[]` clears the list.
+`rostr agent add|edit … --expires <ISO timestamp>` sets an expiration date; `--expires none` clears it.
+`adopt --expires …` can give an existing pane the same deadline. Lists, details and JSON show `expires_at`.
 `rostr schedules` lists inventory; `rostr schedule show <id>` shows one record. `schedule add|edit --config '<json object>'`
 registers or updates rostr's record only, not a cron entry or timer, and `schedule rm <id>` removes only that
 record. See [Schedules](#schedules).
@@ -272,6 +274,31 @@ retires it (`agent_retired` reason `exited`) and never relaunches it. A herdr st
 client did not watch, brings every agent back either way. Agents a node registers by itself start with false;
 agents made with `POST /v1/agents` or adopted through the API start with true. Change it with `rostr agent edit
 <ref> --relaunch|--no-relaunch`.
+
+**Expiration.** An agent's optional `expires_at` is an absolute date, not an inactivity timeout or a lease.
+It defaults to `null` (no expiration). API create, PATCH, PUT and adoption accept an ISO timestamp with a
+timezone and store UTC; PATCH omission keeps the date, `null` clears it, and PUT omission resets it to null.
+The CLI uses `--expires`, for example:
+
+```bash
+rostr agent add --space work --name review-task --kind omp --node <node-id> --profile omp --cwd ~/src/app --expires 2026-12-01T18:00:00Z
+rostr agent edit review-task --expires 2026-12-02T18:00:00Z
+rostr agent edit review-task --expires none
+```
+
+At or after the deadline the client closes the agent's verified pane, even when the program is working,
+and reports cleanup; the server retires it with reason `expired`, keeping its history. It is never launched
+again. This explicit date is permission to stop that agent, not a guess from activity or its reports-to link.
+Ordinary `agent retire` still leaves a running pane alone.
+
+Cleanup happens on a client pass (normally within 10 s when herdr is available), not at a guaranteed
+real-time instant. It uses the client's clock and latest received configuration, including its cache while
+offline; keep computer clocks accurate and extend or clear dates before they expire. An expired cached
+agent is not relaunched at startup. With the computer or herdr stopped, cleanup waits until the client runs.
+Expired agents with no remaining pane are retired without closing anything. Conflicts and panes whose
+identity cannot be verified are not closed automatically; cleanup failures are retried and reported.
+Other panes and shared workspaces stay intact. Expiration requires an updated client on that computer.
+
 
 **Links.** Agent views carry `links`: name → URL, the `[links]` templates of the agent's node filled for its bound
 pane (e.g. `web` → a web terminal on that pane; see [Configuration](#configuration)), `{}` when it has no bound pane.

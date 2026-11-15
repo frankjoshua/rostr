@@ -1,15 +1,20 @@
 'use strict';
 const { KINDS } = require('./kinds');
 
+const isExpired = (agent, now) => agent.expires_at != null && Date.parse(agent.expires_at) <= now;
+
 // Pure. No I/O, no Date.now(); time and backoff come in via opts.
 // Everything is keyed by agent id; `agent.name` is the herdr name the node derived (shared/names.js).
 // Reads as the spec: match by binding, then by session id, then by unique cwd; then act per agent.
 function reconcile(desired, observed, bindings, { now, backoff = {} }) {
-  const m = { byPane: new Map(observed.map((p) => [p.pane_id, p])), claimed: new Set(), matches: {}, conflicts: [], actions: [], bindActions: [] };
+  const m = { byPane: new Map(observed.map((p) => [p.pane_id, p])), claimed: new Set(), matches: {}, conflicts: [], actions: [], bindActions: [], expireErrors: new Map() };
 
-  for (const agent of desired) matchByBinding(m, agent, bindings[agent.id]);
-  for (const agent of desired) matchBySession(m, agent, observed);
-  for (const agent of desired) matchByCwd(m, agent, observed, desired);
+  const expired = desired.filter((a) => isExpired(a, now));
+  const running = desired.filter((a) => !isExpired(a, now));
+  for (const agent of expired) matchExpired(m, agent, observed, bindings, desired);
+  for (const agent of running) matchByBinding(m, agent, bindings[agent.id]);
+  for (const agent of running) matchBySession(m, agent, observed);
+  for (const agent of running) matchByCwd(m, agent, observed, desired);
   m.actions.push(...m.bindActions);
 
   const conflicted = new Set(m.conflicts.map((c) => c.id));
@@ -23,7 +28,13 @@ function reconcile(desired, observed, bindings, { now, backoff = {} }) {
   for (const agent of desired) {
     if (conflicted.has(agent.id)) continue;
     const pane = m.byPane.get(m.matches[agent.id]);
-    m.actions.push(...actionsFor(agent, pane, backoff[agent.id], now, labels.get(pane?.workspace_id)?.size === 1));
+    if (isExpired(agent, now)) {
+      m.actions.push({
+        type: 'expire', id: agent.id, expires_at: agent.expires_at, pane_id: pane?.pane_id ?? null,
+        identity: pane ? { kind: pane.kind, agent_name: pane.agent_name, cwd: pane.cwd, session_id: pane.session_id, terminal_id: pane.terminal_id ?? null } : null,
+        ...(m.expireErrors.has(agent.id) && { error: m.expireErrors.get(agent.id) }),
+      });
+    } else m.actions.push(...actionsFor(agent, pane, backoff[agent.id], now, labels.get(pane?.workspace_id)?.size === 1));
   }
   const untracked = observed.filter((p) => p.kind && !m.claimed.has(p.pane_id))
     .map((p) => ({ pane_id: p.pane_id, kind: p.kind, agent_name: p.agent_name, cwd: p.cwd }));
@@ -34,6 +45,29 @@ const claim = (m, agent, pane) => { m.matches[agent.id] = pane.pane_id; m.claime
 const conflict = (m, agent, panes) => m.conflicts.push({ id: agent.id, pane_ids: panes.map((p) => p.pane_id) });
 const isConflicted = (m, agent) => m.conflicts.some((c) => c.id === agent.id);
 const unclaimed = (m, observed, agent, pred) => observed.filter((p) => !m.claimed.has(p.pane_id) && p.kind === agent.kind && pred(p));
+
+// Expiration is destructive: cwd alone is never identity. A remembered terminal can also identify its
+// now-idle shell; a native session must be unique even when a binding exists.
+function matchExpired(m, agent, observed, bindings, desired) {
+  const binding = bindings[agent.id];
+  const sessions = agent.session_id ? observed.filter((p) => p.kind === agent.kind && p.session_id === agent.session_id) : [];
+  if (sessions.length > 1) { conflict(m, agent, sessions); return; }
+  const bound = m.byPane.get(binding?.pane_id);
+  const sameTerminal = bound?.terminal_id && bound.terminal_id === binding?.terminal_id;
+  const validBound = bound && bound.cwd === agent.cwd
+    && (bound.kind === agent.kind
+      ? (agent.session_id ? bound.session_id === agent.session_id : sameTerminal && bound.agent_name === agent.name)
+      : !bound.kind && sameTerminal);
+  const pane = sessions[0] || (validBound ? bound : null);
+  if (!pane && bound?.kind === agent.kind && bound.cwd === agent.cwd && !agent.session_id && !binding.terminal_id) {
+    m.expireErrors.set(agent.id, 'the bound pane has no saved terminal or native session identity');
+  }
+  if (!pane) return;
+  const rivals = desired.filter((d) => d.id !== agent.id && (bindings[d.id]?.pane_id === pane.pane_id
+    || (pane.session_id && d.kind === pane.kind && d.session_id === pane.session_id)));
+  if (rivals.length || m.claimed.has(pane.pane_id)) { conflict(m, agent, [pane]); return; }
+  claim(m, agent, pane);
+}
 
 // Rule 1: the remembered pane is still there with the same kind and cwd. Otherwise forget it.
 function matchByBinding(m, agent, binding) {
@@ -92,4 +126,4 @@ function launchAction(a) {
   };
 }
 
-module.exports = { reconcile };
+module.exports = { reconcile, isExpired };

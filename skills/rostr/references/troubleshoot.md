@@ -74,6 +74,17 @@ kind installed? does the agent's `kind` match the program its profile starts?). 
 stays in its pane and is not started a second time while that pane is busy: quit it or close the pane. Fix
 the cause; the next attempt at `retry_at` picks it up.
 
+## Expiration cleanup
+
+`rostr agent show <ref>` shows `expires`; JSON exposes `expires_at`. No date means no expiry.
+At the date, the node closes the verified agent pane and reports successful cleanup; `agent_retired` has
+`data.reason: "expired"`. Its history remains. Working status does not extend the deadline.
+
+If cleanup is delayed, check the computer's clock, the node's `loop.log` and the agent's recent events.
+The computer and herdr must be running; a stopped client cannot close panes. A restarted client honors
+expired dates in its cache without relaunching those agents. Failed closes retry; ambiguous identities and
+conflicts never justify closing an unrelated pane. Update old clients before relying on expiration.
+
 ## Buzz channels
 
 The client runs herdr-buzz's bridge on the agent's pane (`[channels.buzz] bridge` in `node.toml`) and reads
