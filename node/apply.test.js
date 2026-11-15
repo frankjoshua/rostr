@@ -378,6 +378,33 @@ test('expiry rechecks identity then closes only the working agent pane; intent i
   assert.deepEqual(out.results, [{ agent_id: ID, type: 'expired', detail: { expires_at: expiryAt, pane_id: 'w1:p1' } }]);
 });
 
+test('an expiry batch receives a deadline cancellation before closing the remaining agent', async () => {
+  const h = expiryHerdr();
+  const desired = [{ id: ID, expires_at: expiryAt }, { id: 'other', expires_at: expiryAt }];
+  const other = {
+    ...expireAction, id: 'other', pane_id: 'w1:p2',
+    identity: { kind: 'claude', agent_name: 'other', cwd: '/unrelated', session_id: 'S2', terminal_id: 'sibling' },
+  };
+  const cli = (args) => {
+    const value = h.cli(args);
+    if (args[0] === 'agent' && args[1] === 'list') {
+      value.agents.push({ pane_id: 'w1:p2', agent: 'claude', name: 'other', agent_status: 'working', agent_session: { value: 'S2' } });
+    }
+    return value;
+  };
+  const out = await applyActions([expireAction, other], expiryContext(cli, {
+    desired, getAgent: (id) => desired.find((a) => a.id === id),
+    bindings: {
+      [ID]: { pane_id: 'w1:p1', terminal_id: 't1' },
+      other: { pane_id: 'w1:p2', terminal_id: 'sibling' },
+    },
+    beforeExpire: () => { setImmediate(() => { desired[1].expires_at = null; }); },
+  }));
+  assert.deepEqual(h.calls.filter((c) => c.startsWith('pane close')), ['pane close w1:p1']);
+  assert.deepEqual(out.bindings, { other: { pane_id: 'w1:p2', terminal_id: 'sibling' } });
+  assert.deepEqual(out.results.map((r) => [r.agent_id, r.type]), [[ID, 'expired']]);
+});
+
 test('expiry closes a known free shell only, never its unrelated foreground program', async () => {
   for (const busy of [false, true]) {
     const h = expiryHerdr({ shell: true, busy });

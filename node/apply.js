@@ -1,4 +1,5 @@
 'use strict';
+const { setImmediate: yieldToIO } = require('node:timers/promises');
 const { KINDS } = require('../shared/kinds');
 const { idSuffixed } = require('../shared/names');
 const { sessionFor, observe } = require('./observe');
@@ -42,6 +43,8 @@ async function applyActions(actions, ctx) {
   const result = (agent_id, type, detail) => out.results.push({ agent_id, type, detail });
 
   for (const a of actions) {
+    // Synchronous herdr commands must not starve event subscriptions or the server link.
+    await yieldToIO();
     try {
       const agent = current(a.id);
       if (a.type !== 'expire' && (ctx.getAgent && !agent || agent && isExpired(agent, clock()))) continue;

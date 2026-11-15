@@ -298,6 +298,7 @@ agent is not relaunched at startup. With the computer or herdr stopped, cleanup 
 Expired agents with no remaining pane are retired without closing anything. Conflicts and panes whose
 identity cannot be verified are not closed automatically; cleanup failures are retried and reported.
 Other panes and shared workspaces stay intact. Expiration requires an updated client on that computer.
+Large cleanup batches keep processing herdr events and configuration updates between agents.
 
 
 **Links.** Agent views carry `links`: name → URL, the `[links]` templates of the agent's node filled for its bound
