@@ -47,6 +47,8 @@ For a named session use `…/sessions/<session>/loop.pid` and `herdr --session <
 reconcile --plugin rostr`. Agents keep running meanwhile; a restarted client never reads anything that
 happened while it was down as a decision. `bin/rostr-node run [--session <name>]` runs a loop in the
 foreground for debugging, and refuses when one already runs.
+Concurrent starters allow up to one second for SQLite's short-lived opening locks; a client already holding
+the session's lock still prevents a second loop from starting.
 
 ## `/health`
 

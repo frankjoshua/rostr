@@ -63,7 +63,9 @@ function lockLoop(socket) {
   const file = statePath('loop.pid'), mine = `${file}.${process.pid}`;
   if (!locks.has(file)) {
     const lock = new (require('node:sqlite').DatabaseSync)(statePath('loop.lock'));
-    try { lock.exec('BEGIN EXCLUSIVE'); } catch (e) {
+    // Concurrent openers briefly hold shared locks before either can become exclusive. Without a busy handler
+    // both can lose that promotion and exit, leaving no loop. A live owner's lock still refuses this starter.
+    try { lock.exec('PRAGMA busy_timeout = 1000; BEGIN EXCLUSIVE'); } catch (e) {
       lock.close();
       if (e.errcode !== 5) throw e; // SQLITE_BUSY
       const owner = liveLoop();
