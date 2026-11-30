@@ -15,6 +15,7 @@ const { readJson, writeJson, statePath, stateDir, lockLoop } = require('./state'
 const { makeHerdr, socketPathFor } = require('./herdr');
 const { observe } = require('./observe');
 const { applyActions } = require('./apply');
+const { observeScreens, readInputWakes } = require('./sleep-state');
 const { connect } = require('./link');
 const { planAttachments, runAttachments } = require('./attach');
 const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
@@ -32,7 +33,7 @@ const sys = require('./sys');
 const EVENTS = ['pane.agent_detected', 'pane.exited', 'pane.closed', 'workspace.closed', 'workspace.renamed', 'workspace.metadata_updated', 'worktree.removed'];
 const DEBOUNCE_MS = 2_000, IDLE_PASS_MS = 10_000;  // spec §6.3; herdr announces no session-wide status change, so this bounds status lag
 const DESIRED_WAIT_MS = 15_000; // how long the first pass waits for the server's desired state before using the cached one
-const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel', 'expire']);
+const HERDR_CHANGES = new Set(['launch', 'rename', 'relabel', 'expire', 'sleep_screen', 'wake_screen']);
 
 const describe = (a) => `${a.type}:${a.name || a.label || a.pane_id || a.id}`;
 
@@ -43,6 +44,9 @@ function main() {
   const idlePassMs = knobs.idlePassMs ?? IDLE_PASS_MS, desiredWaitMs = knobs.desiredWaitMs ?? DESIRED_WAIT_MS;
   const socketPath = path.resolve(socketPathFor(cfg.herdr_session));
   lockLoop(socketPath); // one loop per session; loop.pid identifies its holder
+  const desiredPath = path.resolve(statePath('desired.json'));
+  const canRunScreen = typeof process.execve === 'function';
+  const launchConfigPath = path.resolve(cfg.file);
   process.on('exit', () => {
     try { if (readJson('loop.pid', null)?.pid === process.pid) fs.unlinkSync(statePath('loop.pid')); } catch { /* best effort */ }
   });
@@ -58,6 +62,7 @@ function main() {
   };
 
   let desired = readJson('desired.json', { revision: 0, agents: [], bindings: {} });
+  let desiredSaved = true;
   let bindings = readJson('bindings.json', {});
   let backoff = readJson('backoff.json', {});
   const pending = readJson('report.json', { sessions: {}, results: [], usage: {} });
@@ -96,7 +101,7 @@ function main() {
   // A state file written from a socket or WebSocket handler, outside a pass: a full disk there must not end the
   // loop (nothing would start it again). The value stays in memory and the next write tries again.
   function save(name, value) {
-    try { writeJson(name, value); } catch (e) { log(`could not write ${name}: ${e.message}`); }
+    try { writeJson(name, value); return true; } catch (e) { log(`could not write ${name}: ${e.message}`); return false; }
   }
 
   // Nothing is decided from the cached desired state until the server has sent the current one: an agent retired
@@ -113,8 +118,8 @@ function main() {
     hello: () => helloFrame(cfg, versions, desired.revision),
     onDesired: (frame) => {
       // always the full set; revision may go down (an agent moved away), so never compare
-      desired = { revision: frame.revision, agents: frame.agents, bindings: frame.bindings || {} };
-      save('desired.json', desired);
+      desired = { revision: frame.revision, agents: frame.agents, bindings: frame.bindings || {}, sleep_after: frame.sleep_after ?? null };
+      desiredSaved = save('desired.json', desired);
       toAck = frame.revision;
       begin('desired');
     },
@@ -176,12 +181,19 @@ function main() {
       const revision = desired.revision; // the desired state this pass works from; a push may replace it meanwhile
       const snapshot = observe(herdr.cli);
       const now = Date.now();
+      const inputWakes = readInputWakes(desiredPath, desired.agents);
+      const locallyAwake = (a) => {
+        const wake = a && inputWakes[a.id];
+        return wake?.asleep_at && wake.asleep_at === a.asleep_at ? { ...a, asleep_at: null, last_wake_at: wake.woke_at } : a;
+      };
+      observeScreens(herdr.cli, snapshot.observed, bindings, desired, desiredPath);
+      const sleeping = new Set(desired.agents.filter((a) => a.asleep_at).map((a) => a.id));
       const expiring = new Set(desired.agents.filter((a) => isExpired(a, now) || backoff[a.id]?.expiring).map((a) => a.id));
       const kept = pruneRemoved(removed, desired.agents, now);
       if (Object.keys(kept).length !== Object.keys(removed).length) { removed = kept; writeJson('removed-worktrees.json', removed); }
       const stillClosed = keepDesired(closed, desired.agents);
       if (Object.keys(stillClosed).length !== Object.keys(closed).length) { closed = stillClosed; writeJson('closed-panes.json', closed); }
-      const ends = new Set(desired.agents.filter((a) => a.relaunch_on_exit === false).map((a) => a.id));
+      const ends = new Set(desired.agents.filter((a) => a.relaunch_on_exit === false && !sleeping.has(a.id)).map((a) => a.id));
       const stillExited = keepDesired(exits, desired.agents.filter((a) => ends.has(a.id)));
       if (Object.keys(stillExited).length !== Object.keys(exits).length) { exits = stillExited; writeJson('exited-agents.json', exits); }
       const nowReleased = releasedPanes(released, { bindings, agents: desired.agents, observed: snapshot.observed });
@@ -206,9 +218,17 @@ function main() {
       // retires them, and so do those whose end awaits the second look
       const out = new Set([...Object.keys(leaving), ...Object.keys(closed), ...Object.keys(exits), ...gone.keys()]
         .filter((id) => !expiring.has(id)));
-      const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !out.has(a.id)) }, cfg, snapshot.observed, bindings, now);
+      const input = buildInput({ ...desired, agents: desired.agents.filter((a) => !out.has(a.id)).map(locallyAwake) }, cfg, snapshot.observed, bindings, now);
       const refused = new Set([...input.refused.map((r) => r.agent_id), ...out]);
-      const plan = reconcile(input.desired, input.observed, input.bindings, { now, backoff });
+      const plan = reconcile(input.desired, input.observed, input.bindings, { now, backoff, sleepAfter: canRunScreen ? desired.sleep_after : null });
+      const sleepRequests = [];
+      const actions = plan.actions.filter((a) => {
+        if (a.type === 'request_sleep') {
+          sleepRequests.push({ agent_id: a.id, pane_id: a.pane_id, terminal_id: a.terminal_id, sleep_after: a.sleep_after, revision: a.revision });
+          return false;
+        }
+        return a.type !== 'wake_screen' || !inputWakes[a.id];
+      });
       const runnable = new Set(input.desired.map((d) => d.id));
       const held = new Set([
         ...desired.agents.filter((a) => !runnable.has(a.id)).map((a) => (bindings[a.id] || desired.bindings?.[a.id])?.pane_id).filter(Boolean),
@@ -225,8 +245,8 @@ function main() {
       }
       const changesText = JSON.stringify(work.changes);
       if (changesText !== lastChanges) { lastChanges = changesText; if (work.changes.length) log(`agent changes: ${work.changes.map((c) => `${c.op}:${c.name || c.agent_id}`).join(' ')}`); }
-      if (plan.actions.length) log(`${why}: ${plan.actions.map(describe).join(' ')}`);
-      if (plan.actions.some((a) => a.type === 'launch')) {
+      if (actions.length) log(`${why}: ${actions.map(describe).join(' ')}`);
+      if (actions.some((a) => a.type === 'launch' || a.type === 'wake_screen')) {
         // A launch waits up to 90 s per agent: first tell the server what is down now, with its channels
         // detached. State only; sessions and results go in the pass's final report.
         const matched = Object.fromEntries(Object.entries(plan.matches).map(([id, pane_id]) => [id, { pane_id }]));
@@ -234,10 +254,14 @@ function main() {
         const inference = reportedInference(inferenceAgents(input.desired, matched, snapshot.observed), usage);
         link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, revision, links: cfg.links, inference, ...step }));
       }
-      const applied = await applyActions(plan.actions, {
+      const applied = await applyActions(actions, {
         cli: herdr.cli, observed: snapshot.observed, workspaces: snapshot.workspaces,
         desired: input.desired, bindings: input.bindings, backoff, log, holdMs: knobs.holdMs, pollMs: knobs.detectPollMs,
-        getAgent: (id) => desired.agents.find((a) => a.id === id),
+        getAgent: (id) => locallyAwake(desired.agents.find((a) => a.id === id)),
+        desiredPath, configPath: launchConfigPath, herdrSession: cfg.herdr_session, canRunScreen, sleepAfter: () => desired.sleep_after,
+        persistDesired: () => {
+          if (!desiredSaved) { writeJson('desired.json', desired); desiredSaved = true; }
+        },
         beforeExpire: (nextBackoff) => { backoff = nextBackoff; writeJson('backoff.json', backoff); },
       });
       bindings = applied.bindings;
@@ -247,7 +271,7 @@ function main() {
 
       const refusal = dueRefusals(input.refused, refusals, Date.now());
       refusals = refusal.seen;
-      const exit = exitResults(input.observed, Object.fromEntries(Object.entries(plan.matches).filter(([id]) => !expiring.has(id))), exited);
+      const exit = exitResults(input.observed, Object.fromEntries(Object.entries(plan.matches).filter(([id]) => !expiring.has(id) && !sleeping.has(id))), exited);
       exited = exit.exited;
       for (const s of applied.sessions) {
         pending.sessions[s.agent_id] = s.session_id;
@@ -257,9 +281,11 @@ function main() {
       queueResults(pending, [...refusal.results, ...exit.results, ...applied.results.filter((r) => r.type !== 'expired'
         || !pending.results.some((p) => p.type === 'expired' && p.agent_id === r.agent_id && p.detail.expires_at === r.detail.expires_at))]);
       writeJson('backoff.json', backoff);
-      if (applied.sessions.length) writeJson('desired.json', desired);
+      if (applied.sessions.length) { writeJson('desired.json', desired); desiredSaved = true; }
 
-      const after = plan.actions.some((a) => HERDR_CHANGES.has(a.type)) ? observe(herdr.cli).observed : snapshot.observed;
+      const mutated = actions.some((a) => HERDR_CHANGES.has(a.type));
+      const after = mutated ? observe(herdr.cli).observed : snapshot.observed;
+      if (mutated) observeScreens(herdr.cli, after, bindings, desired, desiredPath);
       for (const [id, b] of Object.entries(bindings)) {
         const p = after.find((p) => p.pane_id === b.pane_id);
         if (!isExpired(desired.agents.find((a) => a.id === id) || {}, now) && p?.terminal_id && b.terminal_id !== p.terminal_id) bindings[id] = { ...b, terminal_id: p.terminal_id };
@@ -280,12 +306,14 @@ function main() {
       for (const [id, b] of Object.entries(bindings)) {
         if (expiring.has(id) || backoff[id]?.expiring) continue;
         const p = afterById.get(b.pane_id);
-        if (p) watching.set(id, { pane_id: p.pane_id, terminal_id: p.terminal_id ?? null, running: !!p.kind });
+        if (p) watching.set(id, { pane_id: p.pane_id, terminal_id: p.terminal_id ?? null, running: !!p.kind && !sleeping.has(id) });
         else if (seen.get(id)?.pane_id === b.pane_id) watching.set(id, seen.get(id));
       }
       seen = watching;
       const step = attachStep(after, bindings, refused);
-      const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, links: cfg.links, inference, ...step, agentChanges: work.changes });
+      const wakeRequests = [...Object.entries(inputWakes).map(([agent_id, w]) => ({ agent_id, asleep_at: w.asleep_at, reason: 'input' })), ...applied.wakeRequests];
+      const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, links: cfg.links,
+        inference, ...step, agentChanges: work.changes, sleepRequests, wakeRequests });
       link.send(frame, () => { markSent(pending, frame); save('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
     } catch (e) {

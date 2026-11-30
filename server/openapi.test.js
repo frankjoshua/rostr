@@ -133,6 +133,21 @@ test('expiration schemas cover explicit optional intent, cleanup results and ret
   assert.equal(valid('Event', { ...event, data: { by: 'node', reason: 'expired' } }), false);
 });
 
+test('sleep schemas distinguish a global policy, agent overrides, and node wake intents', () => {
+  const valid = (schema, value) => ajv.validate(`${SPEC_ID}${schemaOf(schema)}`, value);
+  assert.equal(valid('SleepPolicy', { sleep_after: '90m' }), true);
+  assert.equal(valid('SleepPolicy', { sleep_after: 'never' }), false);
+  assert.equal(valid('AgentPatch', { sleep_after: 'never' }), true);
+  for (const sleep_after of ['off', '1.5h', '1w', '01h', '1h\n']) {
+    assert.equal(valid('AgentPatch', { sleep_after }), false);
+  }
+  const wake = (reason) => ({ type: 'report', wake_requests: [
+    { agent_id: 'agent', asleep_at: '2026-11-30T00:00:00.000Z', reason },
+  ] });
+  assert.equal(valid('NodeReport', wake('input')), true);
+  assert.equal(valid('NodeReport', wake('operator')), false);
+});
+
 // ---- conformance: a real server, a real node WebSocket, every operation at least once
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -147,7 +162,8 @@ async function waitFor(fn, ms = 3000) {
 
 test('responses conform to openapi.yaml', async (t) => {
   const db = openDb(':memory:');
-  const model = createModel(db);
+  let clockOffset = 0;
+  const model = createModel(db, { clock: () => Date.now() + clockOffset });
   const boot = model.init({ owner: 'alice', spaces: [{ slug: 'personal', name: 'Personal' }, { slug: 'work', name: 'Work' }] });
   const server = createApp({ db, model });
   const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db) });
@@ -345,7 +361,7 @@ test('responses conform to openapi.yaml', async (t) => {
   });
   node.send('NodeReport', report());
   const desired = await node.next('desired');                         // the recorded session is pushed back
-  assert.deepEqual(desired.bindings, { [reviewer.id]: { pane_id: 'w1:p1' } });
+  assert.deepEqual(desired.bindings, { [reviewer.id]: { pane_id: 'w1:p1', terminal_id: 't-w1:p1' } });
   node.send('NodeAck', { type: 'ack', revision: desired.revision });
 
   // -- reads with a populated registry
@@ -590,13 +606,61 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal((await node.next('report_ack')).report_id, 2);
   assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: expiring.id } })).agent.status, 'retired');
 
+  // -- sleep policy, a node's confirmed sleep decision, and an explicit operator wake
+  const settings = '/v1/settings/sleep-after';
+  assert.deepEqual(await expect(200, 'GET', settings), { sleep_after: null });
+  await expect(401, 'GET', settings, { token: null });
+  await expect(403, 'GET', settings, { token: office.token });
+  await expect(403, 'PUT', settings, { token: bob.token.token, body: { sleep_after: '1s' } });
+  await expect(400, 'PUT', settings, { body: { sleep_after: '0s' } });
+  assert.deepEqual(await expect(200, 'PUT', settings, { body: { sleep_after: '60s' } }), { sleep_after: '60s' });
+  assert.deepEqual(await expect(200, 'GET', settings, { token: bob.token.token }), { sleep_after: '60s' });
+  const sleeper = (await expect(201, 'POST', '/v1/agents', {
+    body: agentBody({ name: 'sleeper', kind: 'omp', profile: 'omp', sleep_after: '1s' }),
+  })).agent;
+  const params = { ref: sleeper.id };
+  const agentPath = '/v1/agents/{ref}';
+  const edited = (await expect(200, 'PATCH', agentPath, { params, body: { notes: 'Keep my override' } })).agent;
+  assert.equal(edited.sleep_after, '1s');
+  const pane_id = 'w5:p1';
+  const instance = { agent_id: sleeper.id, pane_id, address: address(pane_id), kind: 'omp', cwd: sleeper.cwd,
+    status: 'idle', focused: false, session_id: 'sleep-session', herdr_name: 'sleeper' };
+  clockOffset = 2000;
+  const instances = [...report().instances, instance];
+  node.send('NodeReport', report({ instances, report_id: 3, sessions: [], results: [] }));
+  assert.equal((await node.next('report_ack')).report_id, 3);
+  node.send('NodeReport', report({ instances, report_id: 4, revision: model.desiredFor(office.id).revision, sessions: [], results: [], sleep_requests: [
+    { agent_id: sleeper.id, pane_id, terminal_id: instance.address.terminal_id, revision: edited.revision, sleep_after: '1s' },
+  ] }));
+  assert.equal((await node.next('report_ack')).report_id, 4);
+  await waitFor(() => node.frames.some((f) => f.type === 'desired' && f.sleep_after === '60s' &&
+    f.agents.some((a) => a.id === sleeper.id && a.asleep_at && a.sleep_terminal_id === instance.address.terminal_id)));
+  const sleeping = (await expect(200, 'GET', '/v1/agents', { query: '?status=asleep' })).agents;
+  assert.deepEqual(sleeping.map((a) => a.id), [sleeper.id]);
+  assert.equal(sleeping[0].sleep_reason, 'idle 1s');
+  assert.ok(sleeping[0].asleep_at && sleeping[0].idle_since);
+  await expect(409, 'PATCH', agentPath, { params, body: { cwd: '/elsewhere' } });
+  assert.deepEqual(await expect(200, 'PUT', settings, { body: { sleep_after: null } }), { sleep_after: null });
+  assert.equal((await expect(200, 'GET', agentPath, { params })).agent.asleep_at, sleeping[0].asleep_at);
+  const awake = (await expect(200, 'POST', `${agentPath}/wake`, { params })).agent;
+  assert.equal(awake.asleep_at, null);
+  assert.ok(awake.last_wake_at);
+  assert.equal((await expect(200, 'POST', `${agentPath}/wake`, { params })).agent.revision, awake.revision);
+  assert.equal((await expect(200, 'PATCH', agentPath, { params, body: { sleep_after: 'never' } })).agent.sleep_after, 'never');
+  assert.equal((await expect(200, 'PUT', agentPath, {
+    params, body: agentBody({ name: 'sleeper', kind: 'omp', profile: 'omp' }),
+  })).agent.sleep_after, null);
+  const sleepEvents = (await expect(200, 'GET', '/v1/events', { query: `?agent=${sleeper.id}` })).events;
+  assert.deepEqual(sleepEvents.filter((e) => e.type === 'slept' || e.type === 'woke').map((e) => [e.type, e.data.reason]),
+    [['slept', 'idle 1s'], ['woke', 'operator']]);
+
   // -- events: the page and the stream
   const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });
   const types = new Set(page.events.map((e) => e.type));
   for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
     'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed',
-    'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed', 'expire_failed']) assert.ok(types.has(type), type);
+    'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed', 'expire_failed', 'sleep_after_changed']) assert.ok(types.has(type), type);
   await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
   await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
   const newest = await expect(200, 'GET', '/v1/events', { query: '?order=desc&limit=3' });

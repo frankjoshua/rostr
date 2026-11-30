@@ -497,3 +497,38 @@ test('expiry reached while a failed resume is being detected prevents its fresh-
   assert.deepEqual(h.calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p1 'cl' '--resume' 'S1'"]);
   assert.ok(!h.calls.some((c) => c.startsWith('agent rename')));
 });
+
+test('sleep persists before TERM, waits 10 seconds for the verified omp, then sends KILL and installs the screen in its pane', async () => {
+  const at = new Date(10_000).toISOString();
+  const agent = { id: ID, name: 'cio', kind: 'omp', cwd: '/a', enabled: true, session_id: 'S1', created_at: new Date(0).toISOString(),
+    asleep_at: at, sleep_terminal_id: 'terminal-1', sleep_reason: 'idle 1s' };
+  const action = { ...launchCio, type: 'sleep_screen', name: 'cio', kind: 'omp', pane_id: 'w1:p1', terminal_id: 'terminal-1', asleep_at: at };
+  let now = 10_000, running = true, focused = true, policy = '1s';
+  const transitions = [];
+  const { cli, calls } = fakeHerdr(([noun, verb]) => {
+    if (noun === 'workspace') return { workspaces: [{ workspace_id: 'w1', label: 'cio' }] };
+    if (noun === 'agent') return { agents: running ? [{ pane_id: 'w1:p1', name: 'cio', agent: 'omp', agent_status: 'idle', agent_session: { value: 'S1' } }] : [] };
+    if (verb === 'list') return { panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'terminal-1', cwd: '/a', focused }] };
+    if (verb === 'process-info') return running ? {
+      process_info: { shell_pid: 100, foreground_process_group_id: 200, foreground_processes: [{ pid: 200, name: 'omp' }, { pid: 201, name: 'sh' }] },
+    } : SHELL;
+    if (verb === 'run') transitions.push('screen');
+  });
+  const ctx = {
+    ...base, cli, desired: [agent], desiredPath: '/state/desired.json', configPath: '/config/node.toml', herdrSession: 'default',
+    sleepAfter: () => policy, clock: () => now, sleep: async (ms) => { now += ms; }, persistDesired: () => transitions.push('persist'),
+    signal: (pid, sig) => { transitions.push([pid, sig, now]); if (sig === 'SIGKILL') running = false; },
+  };
+  const focusedResult = await applyActions([action], ctx);
+  assert.deepEqual(focusedResult.wakeRequests, [{ agent_id: ID, asleep_at: at, reason: 'activity' }]);
+  assert.deepEqual(transitions, []);
+  focused = false; policy = null;
+  const offResult = await applyActions([action], ctx);
+  assert.deepEqual(offResult.wakeRequests, [{ agent_id: ID, asleep_at: at, reason: 'policy_changed' }]);
+  assert.deepEqual(transitions, []);
+  policy = '1s';
+  const result = await applyActions([action], ctx);
+  assert.deepEqual(transitions, ['persist', [200, 'SIGTERM', 10_000], [200, 'SIGKILL', 20_000], 'persist', 'screen']);
+  assert.deepEqual(result.bindings, { [ID]: { pane_id: 'w1:p1', terminal_id: 'terminal-1' } });
+  assert.match(calls.find((c) => c.startsWith('pane run')), /sleep-screen\.js/);
+});

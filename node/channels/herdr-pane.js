@@ -5,6 +5,7 @@ const FIELDS = ['herdr_session', 'socket_path', 'pane_id', 'herdr_name'];
 function validate(config) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('herdr-pane config must be an object');
   for (const f of FIELDS) {
+    if (f === 'herdr_name' && config[f] === null) continue; // a bound sleep screen is a pane, not a named herdr agent
     if (typeof config[f] !== 'string' || config[f] === '') throw new Error(`herdr-pane config needs ${f} (non-empty string)`);
   }
 }
@@ -13,7 +14,13 @@ function validate(config) {
 function display(config, { node }) {
   const { herdr_session: session, pane_id: pane, herdr_name: name } = config;
   const base = session !== 'default' ? ['herdr', '--session', session] : ['herdr'];
-  const commands = {
+  const commands = name === null ? {
+    send_text: [...base, 'pane', 'send-text', pane, '<text>'],
+    submit: [...base, 'pane', 'send-keys', pane, 'enter'],
+    read: [...base, 'pane', 'read', pane, '--source', 'recent-unwrapped'],
+    status: [...base, 'pane', 'get', pane],
+    attach: [...base, 'terminal', 'session', 'control', pane],
+  } : {
     prompt: [...base, 'agent', 'prompt', name, '<text>'],
     read: [...base, 'agent', 'read', name, '--source', 'recent-unwrapped'],
     status: [...base, 'agent', 'get', name],

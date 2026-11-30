@@ -1,17 +1,28 @@
 'use strict';
 const { KINDS } = require('./kinds');
+const { parseSleepAfter, sleepDelay, idleSince } = require('./sleep');
 
 const isExpired = (agent, now) => agent.expires_at != null && Date.parse(agent.expires_at) <= now;
 
 // Pure. No I/O, no Date.now(); time and backoff come in via opts.
 // Everything is keyed by agent id; `agent.name` is the herdr name the node derived (shared/names.js).
 // Reads as the spec: match by binding, then by session id, then by unique cwd; then act per agent.
-function reconcile(desired, observed, bindings, { now, backoff = {} }) {
+function reconcile(desired, observed, bindings, { now, backoff = {}, sleepAfter = null }) {
   const m = { byPane: new Map(observed.map((p) => [p.pane_id, p])), claimed: new Set(), matches: {}, conflicts: [], actions: [], bindActions: [], expireErrors: new Map() };
+  const screens = new Set();
+  for (const p of observed) if (p.sleep_screen) screens.add(p.sleep_screen.agent_id);
 
   const expired = desired.filter((a) => isExpired(a, now));
   const running = desired.filter((a) => !isExpired(a, now));
   for (const agent of expired) matchExpired(m, agent, observed, bindings, desired);
+  for (const agent of running) {
+    if (agent.asleep_at || screens.has(agent.id)) {
+      matchSleeping(m, agent, observed, bindings, desired);
+    } else if (agent.kind === 'omp' && sleepDelay(sleepAfter, agent.sleep_after) && agent.session_id) {
+      const copies = observed.filter((p) => p.kind === agent.kind && p.session_id === agent.session_id);
+      if (copies.length > 1) conflict(m, agent, copies);
+    }
+  }
   for (const agent of running) matchByBinding(m, agent, bindings[agent.id]);
   for (const agent of running) matchBySession(m, agent, observed);
   for (const agent of running) matchByCwd(m, agent, observed, desired);
@@ -34,7 +45,15 @@ function reconcile(desired, observed, bindings, { now, backoff = {} }) {
         identity: pane ? { kind: pane.kind, agent_name: pane.agent_name, cwd: pane.cwd, session_id: pane.session_id, terminal_id: pane.terminal_id ?? null } : null,
         ...(m.expireErrors.has(agent.id) && { error: m.expireErrors.get(agent.id) }),
       });
-    } else m.actions.push(...actionsFor(agent, pane, backoff[agent.id], now, labels.get(pane?.workspace_id)?.size === 1));
+    } else {
+      m.actions.push(...actionsFor(agent, pane, backoff[agent.id], now, labels.get(pane?.workspace_id)?.size === 1));
+      if (canSleep(agent, pane, bindings[agent.id], sleepAfter, now)
+        && !desired.some((d) => d.id !== agent.id && (bindings[d.id]?.pane_id === pane.pane_id
+          || (agent.session_id && d.kind === agent.kind && d.session_id === agent.session_id)))) {
+        m.actions.push({ type: 'request_sleep', id: agent.id, pane_id: pane.pane_id, terminal_id: pane.terminal_id,
+          sleep_after: sleepDelay(sleepAfter, agent.sleep_after), revision: agent.revision });
+      }
+    }
   }
   const untracked = observed.filter((p) => p.kind && !m.claimed.has(p.pane_id))
     .map((p) => ({ pane_id: p.pane_id, kind: p.kind, agent_name: p.agent_name, cwd: p.cwd }));
@@ -52,12 +71,12 @@ function matchExpired(m, agent, observed, bindings, desired) {
   const binding = bindings[agent.id];
   const sessions = agent.session_id ? observed.filter((p) => p.kind === agent.kind && p.session_id === agent.session_id) : [];
   if (sessions.length > 1) { conflict(m, agent, sessions); return; }
-  const bound = m.byPane.get(binding?.pane_id);
-  const sameTerminal = bound?.terminal_id && bound.terminal_id === binding?.terminal_id;
+  const bound = m.byPane.get(binding?.pane_id) || (agent.asleep_at && observed.find((p) => p.sleep_screen?.agent_id === agent.id));
+  const sameTerminal = bound?.terminal_id && (bound.terminal_id === binding?.terminal_id || bound.sleep_screen?.agent_id === agent.id);
   const validBound = bound && bound.cwd === agent.cwd
     && (bound.kind === agent.kind
       ? (agent.session_id ? bound.session_id === agent.session_id : sameTerminal && bound.agent_name === agent.name)
-      : !bound.kind && sameTerminal);
+      : !bound.kind && sameTerminal && (!bound.sleep_screen || bound.sleep_screen.agent_id === agent.id));
   const pane = sessions[0] || (validBound ? bound : null);
   if (!pane && bound?.kind === agent.kind && bound.cwd === agent.cwd && !agent.session_id && !binding.terminal_id) {
     m.expireErrors.set(agent.id, 'the bound pane has no saved terminal or native session identity');
@@ -69,9 +88,40 @@ function matchExpired(m, agent, observed, bindings, desired) {
   claim(m, agent, pane);
 }
 
+// A sleep screen is not a herdr agent. Match it by its own identity, or a retained terminal
+// after its process ended. Never claim a running replacement by cwd while asleep.
+function matchSleeping(m, agent, observed, bindings, desired) {
+  const binding = bindings[agent.id];
+  const terminal = binding?.terminal_id || agent.sleep_terminal_id;
+  const panes = observed.filter((p) => p.sleep_screen?.agent_id === agent.id || (p.kind === agent.kind
+    && (agent.session_id ? p.session_id === agent.session_id
+      : !p.session_id && p.terminal_id === terminal && p.agent_name === agent.name)));
+  if (panes.length > 1) return conflict(m, agent, panes);
+  const candidate = panes[0] || (terminal && observed.find((p) => !p.kind && !p.sleep_screen && p.terminal_id === terminal));
+  if (!candidate || candidate.cwd !== agent.cwd) {
+    if (binding) m.actions.push({ type: 'unbind', id: agent.id });
+    return;
+  }
+  if (m.claimed.has(candidate.pane_id) || desired.some((d) => d.id !== agent.id && bindings[d.id]?.pane_id === candidate.pane_id)) {
+    return conflict(m, agent, [candidate]);
+  }
+  claim(m, agent, candidate);
+  if (binding?.pane_id !== candidate.pane_id) m.bindActions.push({ type: 'bind', id: agent.id, pane_id: candidate.pane_id });
+}
+
+function canSleep(agent, pane, binding, global, now) {
+  if (!agent.enabled || agent.kind !== 'omp' || agent.asleep_at || isExpired(agent, now)
+    || !pane || pane.kind !== 'omp' || pane.focused !== false || pane.cwd !== agent.cwd
+    || (pane.agent_status !== 'idle' && pane.agent_status !== 'done') || !pane.terminal_id
+    || binding?.terminal_id !== pane.terminal_id || binding?.pane_id !== pane.pane_id
+    || (agent.session_id ? pane.session_id !== agent.session_id : pane.agent_name !== agent.name || pane.session_id)) return false;
+  const delay = parseSleepAfter(sleepDelay(global, agent.sleep_after));
+  return delay !== null && now - Date.parse(idleSince(agent)) >= delay;
+}
+
 // Rule 1: the remembered pane is still there with the same kind and cwd. Otherwise forget it.
 function matchByBinding(m, agent, binding) {
-  if (!binding) return;
+  if (!binding || m.matches[agent.id] || isConflicted(m, agent) || agent.asleep_at) return;
   const pane = m.byPane.get(binding.pane_id);
   if (pane && pane.kind === agent.kind && pane.cwd === agent.cwd && !m.claimed.has(pane.pane_id)) claim(m, agent, pane);
   else m.actions.push({ type: 'unbind', id: agent.id });
@@ -79,7 +129,7 @@ function matchByBinding(m, agent, binding) {
 
 // Rule 2: herdr kept the native session id across restart; a unique match is the strongest signal.
 function matchBySession(m, agent, observed) {
-  if (m.matches[agent.id] || !agent.session_id) return;
+  if (m.matches[agent.id] || isConflicted(m, agent) || agent.asleep_at || !agent.session_id) return;
   const panes = unclaimed(m, observed, agent, (p) => p.session_id === agent.session_id);
   if (panes.length === 1) { claim(m, agent, panes[0]); m.bindActions.push({ type: 'bind', id: agent.id, pane_id: panes[0].pane_id }); }
   else if (panes.length > 1) conflict(m, agent, panes);
@@ -87,7 +137,7 @@ function matchBySession(m, agent, observed) {
 
 // Rule 3: exactly one pane with this kind and cwd, and no other unmatched desired agent wants the same cwd.
 function matchByCwd(m, agent, observed, desired) {
-  if (m.matches[agent.id] || isConflicted(m, agent)) return;
+  if (m.matches[agent.id] || isConflicted(m, agent) || agent.asleep_at) return;
   const panes = unclaimed(m, observed, agent, (p) => p.cwd === agent.cwd);
   const rivals = desired.filter((d) => d !== agent && !m.matches[d.id] && d.kind === agent.kind && d.cwd === agent.cwd);
   if (panes.length === 1 && rivals.length === 0) { claim(m, agent, panes[0]); m.bindActions.push({ type: 'bind', id: agent.id, pane_id: panes[0].pane_id }); }
@@ -98,6 +148,18 @@ function matchByCwd(m, agent, observed, desired) {
 // the pane's workspace agree on its label.
 function actionsFor(agent, pane, backoff, now, relabel) {
   const actions = [];
+  if (agent.asleep_at || pane?.sleep_screen) {
+    if (pane && relabel && pane.workspace_label !== agent.workspace_label) {
+      actions.push({ type: 'relabel', id: agent.id, workspace_id: pane.workspace_id, label: agent.workspace_label });
+    }
+    if (agent.asleep_at && !pane?.sleep_screen && (agent.enabled || pane?.kind) && (!backoff || backoff.until <= now)) {
+      actions.push({ ...launchAction(agent), type: 'sleep_screen', pane_id: pane?.pane_id ?? null, terminal_id: pane?.terminal_id ?? null,
+        asleep_at: agent.asleep_at });
+    } else if (!agent.asleep_at && pane?.sleep_screen) {
+      actions.push({ ...launchAction(agent), type: 'wake_screen', pane_id: pane.pane_id, terminal_id: pane.terminal_id });
+    }
+    return actions;
+  }
   if (pane) {
     if (pane.agent_name !== agent.name) actions.push({ type: 'rename', id: agent.id, pane_id: pane.pane_id, name: agent.name });
     if (relabel && pane.workspace_label !== agent.workspace_label) actions.push({ type: 'relabel', id: agent.id, workspace_id: pane.workspace_id, label: agent.workspace_label });
@@ -118,12 +180,13 @@ const afterHold = (agent, backoff, now) =>
 // resume_args: the tail appended to the profile's argv, so the launcher can retry without it when the
 // agent cannot resume (a session it never saved, nothing to continue in a new folder).
 function launchAction(a) {
-  const k = KINDS[a.kind];
-  const resume = !a.resume ? [] : a.session_id ? k.resumeArgs(a.session_id) : k.continueArgs;
+  const resume = resumeArgs(a.kind, a.resume, a.session_id);
   return {
     type: 'launch', id: a.id, name: a.name, kind: a.kind, cwd: a.cwd,
     workspace_label: a.workspace_label, argv: [...a.launch, ...resume], resume_args: resume, env: a.env || {},
   };
 }
 
-module.exports = { reconcile, isExpired };
+const resumeArgs = (kind, resume, session) => !resume ? [] : session ? KINDS[kind].resumeArgs(session) : KINDS[kind].continueArgs;
+
+module.exports = { reconcile, isExpired, canSleep, resumeArgs };

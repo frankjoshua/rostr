@@ -31,9 +31,11 @@ const transcripts = kind === 'omp'
   : path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects', cwd.replace(/[/_.]/g, '-'));
 
 const at = args.indexOf('--resume');
-const resume = kind === 'omp'
-  ? args.find((a) => a.startsWith('--resume='))?.slice('--resume='.length)
+const equalsResume = kind === 'omp' ? args.findIndex((a) => a.startsWith('--resume=')) : -1;
+const resume = equalsResume >= 0 ? args[equalsResume].slice('--resume='.length)
   : at >= 0 ? args[at + 1] : undefined;
+const promptAt = equalsResume >= 0 ? equalsResume + 1 : at + 2;
+const prompt = kind === 'omp' && resume ? args[args[promptAt] === '--' ? promptAt + 1 : promptAt] : undefined;
 if (resume && !fs.existsSync(kind === 'omp' ? resume : path.join(sessions, resume))) {
   console.error(`No conversation found with session ID: ${resume}`);
   process.exit(1);
@@ -65,6 +67,9 @@ if (kind === 'omp') {
   let parent = null;
   const entry = (row) => { const item = { ...row, id: crypto.randomUUID(), parentId: parent }; parent = item.id; return item; };
   const msg = (model, usage) => entry({ type: 'message', timestamp: now, message: { role: 'assistant', provider: 'harness', model, usage } });
+  if (prompt !== undefined) {
+    fs.appendFileSync(transcript, jsonl(entry({ type: 'message', timestamp: now, message: { role: 'user', content: prompt } })));
+  }
   fs.appendFileSync(transcript, jsonl(
     entry({ type: 'model_change', timestamp: now, role: 'default', model: 'harness/fake-opus' }),
     entry({ type: 'thinking_level_change', timestamp: now, configured: 'auto', thinkingLevel: 'high' }),
@@ -102,7 +107,8 @@ const send = (method, params) => new Promise((resolve) => {
 if (!process.env.FAKE_AGENT_SILENT) {
   (async () => {
     await send('pane.report_agent_session', { pane_id: pane, source, agent: kind, seq: ++seq, session_start_source: resume ? 'resume' : 'startup', ...ref });
-    await send('pane.report_agent', { pane_id: pane, source, agent: kind, state: process.env.FAKE_AGENT_WORKING ? 'working' : 'idle', seq: ++seq, ...ref });
+    const state = process.env.FAKE_AGENT_STATE || (process.env.FAKE_AGENT_WORKING ? 'working' : 'idle');
+    await send('pane.report_agent', { pane_id: pane, source, agent: kind, state, seq: ++seq, ...ref });
   })();
 }
 console.log(`${kind} (fake): session ${Object.values(ref)[0]}`);

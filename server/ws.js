@@ -2,11 +2,10 @@
 const { WebSocketServer } = require('ws');
 
 const PING_MS = 20_000;
-// Events after which a node's desired state changed. A move names the old node in data.changes.node_id.old;
-// channel_* edits name the agent's node. Report-driven events (channel_attached, …) are not here, except the
-// ones a report's agent_changes write (adopted, reports_to_changed, agent_retired): the node waits for those.
+// A move names the old node in data.changes.node_id.old. Observation events push only when they
+// change desired state, such as a working transition that resets the sleep timer.
 const PUSH_TYPES = new Set(['agent_created', 'agent_changed', 'agent_retired', 'adopted', 'session_recorded',
-  'channel_added', 'channel_changed', 'channel_removed', 'reports_to_changed']);
+  'channel_added', 'channel_changed', 'channel_removed', 'reports_to_changed', 'slept', 'woke']);
 const CLOSE_POLICY = 1008;
 const CLOSE_REPLACED = 4000;
 
@@ -40,7 +39,11 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
     if (e.type === 'credential_revoked') {
       for (const ws of conns.values()) if (ws.credentialId === e.data?.credential_id) closeWith(ws, 'revoked', 'token revoked or principal disabled');
     }
-    if (!PUSH_TYPES.has(e.type)) return;
+    if (e.type === 'sleep_after_changed') {
+      for (const nodeId of conns.keys()) schedule(nodeId);
+      return;
+    }
+    if (!PUSH_TYPES.has(e.type) && !(e.type === 'status_changed' && (e.data.old === 'working' || e.data.new === 'working'))) return;
     schedule(e.node_id);
     schedule(e.data?.changes?.node_id?.old);
   });

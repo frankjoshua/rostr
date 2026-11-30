@@ -94,6 +94,19 @@ const paneChannel = (commands) => ({
   channels: [{ ...CONTACT.channels[0], display: { text: 'pane w25:p4 on workstation', commands } }],
 });
 
+test('contact shows pane commands, not agent prompt, for an asleep agent', async () => {
+  routes['GET /v1/agents/cio/contact'] = [200, { ...paneChannel({
+    send_text: ['herdr', 'pane', 'send-text', 'w25:p4', '<text>'],
+    submit: ['herdr', 'pane', 'send-keys', 'w25:p4', 'enter'],
+  }), status: 'asleep' }];
+  const r = await run(['contact', 'cio']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /in work: asleep\n/);
+  assert.match(r.stdout, /send_text: herdr pane send-text w25:p4 '<text>'\n/);
+  assert.match(r.stdout, /submit: herdr pane send-keys w25:p4 enter\n/);
+  assert.doesNotMatch(r.stdout, /prompt:/);
+});
+
 test('contact prints a local command as it is and quotes every word of the ssh prefix', async () => {
   routes['GET /v1/agents/cio/contact'] = [200, paneChannel({ prompt: ['herdr', 'agent', 'prompt', 'cio', '<text>'] })];
   let r = await run(['contact', 'cio']);
@@ -457,6 +470,35 @@ const inferenceAgent = (inference, kind = 'omp') => ({
   id: CIO, name: 'dev', space_slug: 'work', node_name: 'workstation', node_state: 'online', status: 'idle', kind,
   profile: kind, cwd: '/home/alice/app', workspace_label: null, tags: [], enabled: true, relaunch_on_exit: true,
   revision: 1, notes: '', channels: [], tokens: [], links: {}, artifacts: [], last_active_at: null, reports_to: null, inference,
+});
+
+test('sleep-after reads policy, preserves duration spelling, and sends null for off', async () => {
+  routes['GET /v1/settings/sleep-after'] = [200, { sleep_after: null }];
+  routes['PUT /v1/settings/sleep-after'] = [200, { sleep_after: '90m' }];
+  assert.equal((await run(['sleep-after'])).stdout, 'off\n');
+  assert.deepEqual(JSON.parse((await run(['sleep-after', '--json', '90m'])).stdout), { sleep_after: '90m' });
+  routes['PUT /v1/settings/sleep-after'] = [200, { sleep_after: null }];
+  assert.equal((await run(['sleep-after', 'off'])).stdout, 'off\n');
+  assert.equal((await run(['sleep-after', 'off', '90m'])).code, 64);
+  assert.deepEqual(requests.map(({ method, body }) => [method, body]),
+    [['GET', null], ['PUT', { sleep_after: '90m' }], ['PUT', { sleep_after: null }]]);
+});
+
+test('asleep agents can be found, inspected, edited, and woken', async () => {
+  const now = '2026-11-30T00:00:00.000Z';
+  const agent = { ...inferenceAgent(null), status: 'asleep', asleep_at: now, sleep_reason: 'idle 24h', sleep_after: '24h' };
+  routes['GET /v1/agents?status=asleep'] = [200, { agents: [agent] }];
+  routes['GET /v1/agents/dev'] = [200, { agent }];
+  routes['PATCH /v1/agents/dev'] = [200, { agent }];
+  const awake = { agent: { ...agent, status: 'idle', asleep_at: null, sleep_reason: null, last_wake_at: now } };
+  routes['POST /v1/agents/dev/wake'] = [200, awake];
+  assert.match((await run(['agents', '--status', 'asleep'])).stdout, /\basleep\b/);
+  assert.match((await run(['agent', 'show', 'dev'])).stdout, /sleep reason {2}idle 24h/);
+  assert.equal((await run(['agent', 'edit', 'dev', '--sleep-after', 'never'])).code, 0);
+  assert.equal((await run(['agent', 'edit', 'dev', '--sleep-after', 'default'])).code, 0);
+  assert.deepEqual(requests.slice(2).map((r) => r.body), [{ sleep_after: 'never' }, { sleep_after: null }]);
+  const wake = await run(['agent', 'wake', 'dev', '--json']);
+  assert.deepEqual(JSON.parse(wake.stdout), awake);
 });
 const inferenceObservation = (fields, source = 'omp-selection', reported_at = '2026-10-23T12:34:56.000Z') => ({
   ...fields, source, reported_at,

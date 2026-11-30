@@ -53,6 +53,21 @@ test('create: validation errors', () => {
   assert.equal(w.events('agent_created').length, 0);
 });
 
+test('sleep override is writable; sleep state is not; PATCH omission preserves and PUT omission clears', () => {
+  const w = world();
+  const a = w.create({ sleep_after: '90m', asleep_at: iso(T0), sleep_reason: 'idle 1s', last_wake_at: iso(T0) });
+  assert.deepEqual([a.sleep_after, a.asleep_at, a.idle_since, a.sleep_reason, a.last_wake_at], ['90m', null, null, null, null]);
+  const patch = (body) => w.model.updateAgent(w.alice(), a.id, body).agent;
+  assert.equal(patch({ notes: 'unchanged' }).sleep_after, '90m');
+  assert.equal(patch({ sleep_after: 'never' }).sleep_after, 'never');
+  assert.equal(patch({ sleep_after: null }).sleep_after, null);
+  for (const sleep_after of ['off', 'default', '1.5h', '0s', '1h\n', '9999999999d', 1]) {
+    assert.equal(codeOf(() => patch({ sleep_after })), 'bad_request', String(sleep_after));
+  }
+  patch({ sleep_after: '3d' });
+  assert.equal(w.model.updateAgent(w.alice(), a.id, w.body(), { replace: true }).agent.sleep_after, null);
+});
+
 test('placement: operator on the space AND (node owner or operator on the node)', () => {
   const w = world();
   const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);

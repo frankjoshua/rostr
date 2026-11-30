@@ -30,6 +30,9 @@ environment, which stay out of this repo.
   the client was not watching never change what should be. Registering what
   it sees running adds agents (with `relaunch_on_exit` false); it never
   removes or changes one.
+- An operator can enable automatic sleep for idle omp agents. Persist the
+  sleep decision before ending the program; that exit is not a retirement.
+  The sleep screen only forwards input someone typed into the same pane.
 - A node runs agents only for spaces in its local `accepted_spaces`. Launch
   profiles, credentials and keys stay on the node.
 - `shared/reconcile` and `shared/access` are pure functions with a unit test

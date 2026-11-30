@@ -265,3 +265,67 @@ test('expiry does not treat a different sessionless agent in the same terminal a
   assert.equal(r.actions[0].pane_id, null);
   assert.deepEqual(r.matches, {});
 });
+
+const when = (offset) => new Date(NOW + offset).toISOString();
+const idleOmp = agent({ kind: 'omp', launch: ['omp'], session_id: 'S1', revision: 1, last_active_at: when(-3_600_000) });
+const ompPane = pane({ kind: 'omp', focused: false, terminal_id: 't7' });
+const boundOmp = { [idleOmp.id]: { pane_id: ompPane.pane_id, terminal_id: 't7' } };
+
+test('sleep requests only after the effective threshold; idle and done both qualify', () => {
+  const request = { type: 'request_sleep', id: idleOmp.id, pane_id: ompPane.pane_id, terminal_id: 't7', sleep_after: '1h', revision: 1 };
+  for (const agent_status of ['idle', 'done']) {
+    assert.deepEqual(run([idleOmp], [{ ...ompPane, agent_status }], boundOmp, { sleepAfter: '1h' }).actions, [request]);
+  }
+  assert.deepEqual(run([idleOmp], [ompPane], boundOmp, { sleepAfter: '1h', now: NOW - 1 }).actions, []);
+  assert.deepEqual(run([{ ...idleOmp, last_active_at: null, created_at: idleOmp.last_active_at }], [ompPane], boundOmp, { sleepAfter: '1h' }).actions, [request]);
+  assert.deepEqual(run([{ ...idleOmp, sleep_after: '1h' }], [ompPane], boundOmp, { sleepAfter: '3d' }).actions, [request]);
+});
+
+test('sleep vetoes work, blocked, exited, unknown, focus, unverified panes, disabled, expiry and off/never', () => {
+  const check = (label, editAgent = {}, editPane = {}, binding = boundOmp, sleepAfter = '1h') => {
+    const plan = run([{ ...idleOmp, ...editAgent }], [{ ...ompPane, ...editPane }], binding, { sleepAfter });
+    assert.equal(plan.actions.some((a) => a.type === 'request_sleep'), false, label);
+  };
+  for (const agent_status of ['working', 'blocked', 'exited', 'unknown']) check(agent_status, {}, { agent_status });
+  check('focused', {}, { focused: true });
+  check('focus unknown', {}, { focused: null });
+  check('missing terminal id', {}, { terminal_id: null });
+  check('changed terminal id', {}, { terminal_id: 'other' });
+  check('changed session', {}, { session_id: 'another' });
+  check('not yet bound', {}, {}, {});
+  check('other kind', { kind: 'claude' }, { kind: 'claude' });
+  check('disabled', { enabled: false });
+  check('expired', { expires_at: when(0) });
+  check('recently woke', { last_wake_at: when(-1000) });
+  check('no activity or creation time', { last_active_at: null, created_at: null });
+  check('longer override', { sleep_after: '90m' });
+  check('never', { sleep_after: 'never' });
+  check('off even with override', { sleep_after: '1s' }, {}, boundOmp, null);
+});
+
+test('duplicate native session remains a conflict even when one candidate is bound', () => {
+  const observed = [ompPane, { ...ompPane, pane_id: 'w2:p1', terminal_id: 't8' }];
+  const r = run([idleOmp], observed, boundOmp, { sleepAfter: '1h' });
+  assert.deepEqual(r.conflicts, [{ id: idleOmp.id, pane_ids: observed.map((p) => p.pane_id) }]);
+  assert.deepEqual(r.actions, []);
+});
+
+test('sleep lifecycle restores screens, keeps bindings, wakes in the same pane and expires it', () => {
+  const asleep = { ...idleOmp, asleep_at: when(0), sleep_terminal_id: 't7' };
+  const screen = { ...ompPane, agent_name: null, kind: null, session_id: null, agent_status: 'asleep',
+    sleep_screen: { agent_id: asleep.id, asleep_at: asleep.asleep_at } };
+  assert.deepEqual(run([asleep], [screen], boundOmp).actions, []);
+  for (const observed of [[], [ompPane], [{ ...screen, sleep_screen: undefined }]]) {
+    const r = run([asleep], observed, boundOmp);
+    assert.deepEqual(types(r), observed.length ? ['sleep_screen'] : ['unbind', 'sleep_screen']);
+    assert.equal(r.actions.at(-1).pane_id, observed.length ? ompPane.pane_id : null);
+  }
+  const awake = run([idleOmp], [screen], boundOmp).actions;
+  assert.equal(awake[0].type, 'wake_screen');
+  assert.deepEqual(awake[0].argv, ['omp', '--resume=S1']);
+  assert.equal(awake[0].pane_id, ompPane.pane_id);
+  assert.deepEqual(types(run([{ ...asleep, enabled: false }], [], boundOmp)), ['unbind']);
+  const expired = run([{ ...asleep, expires_at: when(0) }], [screen], boundOmp).actions;
+  assert.equal(expired[0].type, 'expire');
+  assert.equal(expired[0].pane_id, ompPane.pane_id);
+});

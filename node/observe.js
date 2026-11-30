@@ -30,6 +30,7 @@ function toObserved(panes, agents, workspaces) {
       tokens: cleanTokens([...(ws.get(p.workspace_id)?.tokens ?? []), ...paneTokens(p.tokens ?? a?.tokens)]),
       tab_id: p.tab_id ?? null,
       terminal_id: p.terminal_id ?? null,
+      focused: p.focused ?? a?.focused ?? null,
       cwd: cleanCwd(p.cwd ?? a?.cwd),
       kind,
       agent_name: a?.name ?? null,

@@ -174,6 +174,7 @@ pre{margin:0;background:var(--sunk);border-radius:6px;padding:7px 9px;font:12px/
     <button id="view-agents" type="button" aria-pressed="true" aria-controls="agent-inventory">Agents</button>
     <button id="view-schedules" type="button" aria-pressed="false" aria-controls="schedule-inventory">Schedules</button>
   </nav>
+  <p id="sleep-after" class="meta"></p>
   <div class="summary" id="summary"></div>
   <div class="summary" id="schedule-summary" aria-label="Schedule inventory summary" hidden></div>
   <main>
@@ -314,15 +315,18 @@ async function refresh() {
     loaded = await Promise.all([
       api('/v1/agents'), api('/v1/nodes'),
       api('/v1/schedules').catch((e) => { if (e instanceof AuthError) throw e; return { error: e.message }; }),
+      api('/v1/settings/sleep-after').catch((e) => { if (e instanceof AuthError) throw e; return { error: e.message }; }),
     ]);
   } catch (e) {
     if (generation === refreshGeneration) throw e; // nobody waits for a superseded refresh, so its failure is not news
     return;
   }
   if (generation !== refreshGeneration) return;
-  const [{ agents }, { nodes }, inventory] = loaded;
+  const [{ agents }, { nodes }, inventory, sleepPolicy] = loaded;
   state.agents = agents.filter((a) => !a.retired_at);
   state.nodes = nodes;
+  $('sleep-after').textContent = `Sleep after: ${sleepPolicy.error ? 'unavailable' : sleepPolicy.sleep_after ?? 'off'}`;
+  $('sleep-after').title = sleepPolicy.error ?? 'Server-wide default for omp agents';
   $('schedule-error').hidden = !inventory.error;
   $('schedule-error').textContent = inventory.error ? `Could not refresh schedules: ${inventory.error}. Retrying on the next update.` : '';
   if (!inventory.error) state.schedules = inventory.schedules;
@@ -409,7 +413,8 @@ const AGENT_EVENTS = /^(launched|resumed|renamed|relabeled|exited|launch_failed|
 function onEvent(e) {
   state.lastSeq = e.seq;
   addEvent(e, true);
-  if (AGENT_EVENTS.test(e.type) || e.type.startsWith('node_') || e.type.startsWith('schedule_')) refreshSoon();
+  if (AGENT_EVENTS.test(e.type) || e.type.startsWith('node_') || e.type.startsWith('schedule_') ||
+    ['slept', 'woke', 'sleep_after_changed'].includes(e.type)) refreshSoon();
 }
 // One SSE frame. Log events carry their type in `event:` and a seq; `usage` frames are live token deltas with neither,
 // which this page does not show. A frame that is not a log event is skipped, never taken for a dropped connection.
@@ -430,7 +435,7 @@ function onFrame(block) {
 function renderSummary() {
   const by = {};
   for (const a of state.agents) by[a.status] = (by[a.status] || 0) + 1;
-  const order = ['working', 'idle', 'blocked', 'unknown', 'missing', 'exited', 'node_offline'];
+  const order = ['working', 'idle', 'blocked', 'asleep', 'unknown', 'missing', 'exited', 'node_offline'];
   const rank = (s) => (order.indexOf(s) + 1) || 99;
   const statuses = Object.keys(by).sort((a, b) => rank(a) - rank(b));
   $('summary').replaceChildren(
@@ -729,6 +734,13 @@ async function renderDetail() {
       h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'retired on exit'].join(' · ')),
       h('dt', {}, 'expires'), h('dd', {}, a.expires_at
         ? h('time', { datetime: a.expires_at, title: a.expires_at }, new Date(a.expires_at).toLocaleString()) : 'never'),
+      h('dt', {}, 'sleep after'), h('dd', {}, observed.sleep_after ?? 'server default'),
+      h('dt', {}, 'idle since'), h('dd', {}, inferenceWhen(observed.idle_since)),
+      ...(observed.asleep_at ? [
+        h('dt', {}, 'asleep since'), h('dd', { 'data-sleep': 'asleep-at' }, inferenceWhen(observed.asleep_at)),
+        h('dt', {}, 'sleep reason'), h('dd', {}, observed.sleep_reason),
+      ] : []),
+      h('dt', {}, 'last wake'), h('dd', {}, inferenceWhen(observed.last_wake_at)),
       h('dt', {}, 'reports to'), h('dd', {}, a.reports_to ? reportsTo(a.reports_to, true) : 'nobody'),
     ),
     h('h2', {}, 'Last reported inference'),
@@ -745,6 +757,7 @@ async function renderDetail() {
       h('dt', {}, 'effort last reported'), h('dd', {}, inferenceWhen(effort?.reported_at)),
     ),
     h('h2', {}, 'How to reach it'),
+    a.status === 'asleep' ? h('p', { class: 'meta' }, 'Type into the pane and press Enter to wake this agent. If provided, use send_text then submit (or submit alone to wake without a message).') : null,
     contact.error ? h('div', { class: 'error' }, contact.error) : null,
     contact.forbidden ? h('div', { class: 'meta' }, 'Channels and the commands to reach this agent need the member role; your access lets you see it only.') : null,
     (contact.channels || []).map((c) => channelView(c)),
@@ -816,6 +829,7 @@ function describe(e) {
   if (d.type && (e.type.startsWith('channel_') || e.type === 'address_changed')) bits.push(d.new?.identity ? `${d.type} #${d.new.identity}` : d.type);
   if (d.from || d.to) bits.push(`${d.from ?? '–'} → ${d.to ?? '–'}`);
   if (e.type === 'status_changed') bits.push(`${d.old ?? '–'} → ${d.new ?? '–'}`);
+  if (e.type === 'sleep_after_changed') bits.push(`${d.old ?? 'off'} → ${d.new ?? 'off'}`);
   if (e.type === 'address_changed' && d.new?.pane_id) bits.push(`now ${d.new.pane_id}${d.old?.pane_id ? ` (was ${d.old.pane_id})` : ''}`);
   if (e.type === 'session_recorded') bits.push(d.old ? 'session changed' : 'first session recorded');
   if (d.continued) bits.push('continued its newest session');

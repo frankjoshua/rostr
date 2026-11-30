@@ -48,6 +48,9 @@ function buildInput(desiredFrame, cfg, observed, localBindings, now = Date.now()
     return {
       id: a.id, name, kind: a.kind, cwd: cleanCwd(a.cwd) ?? a.cwd, workspace_label: a.workspace_label || name,
       session_id: cleanSession(a.session_id), resume: a.resume, enabled: a.enabled, expires_at: a.expires_at ?? null,
+      ...(a.kind === 'omp' && { revision: a.revision, sleep_after: a.sleep_after, asleep_at: a.asleep_at,
+        sleep_terminal_id: a.sleep_terminal_id, last_active_at: a.last_active_at,
+        last_wake_at: a.last_wake_at, created_at: a.created_at }),
       launch: profile?.argv, env: profile?.env,
     };
   });
@@ -64,7 +67,8 @@ function markExited(observed, bindings, desired) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, byId.get(id)]));
   return observed.map((p) => {
     const agent = agentOn.get(p.pane_id);
-    return agent && !p.kind ? { ...p, kind: agent.kind, agent_name: agent.name, agent_status: 'exited' } : p;
+    return agent && !agent.asleep_at && !p.kind && !p.sleep_screen
+      ? { ...p, kind: agent.kind, agent_name: agent.name, agent_status: 'exited' } : p;
   });
 }
 
@@ -100,7 +104,8 @@ function dueRefusals(refused, seen, now) {
 // herdr tokens from observe().
 // Channels: one observed herdr-pane per bound pane that has a herdr name (an exited agent has none), built by
 // the herdr-pane plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
-function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, links = null, channelItems = [], channelChanges = [], agentChanges = [], inference = {} }) {
+function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, links = null, channelItems = [], channelChanges = [],
+  agentChanges = [], inference = {}, sleepRequests = [], wakeRequests = [] }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, id]));
   const linksFor = (p) => {
     const values = { pane_id: p.pane_id, herdr_name: p.agent_name, session: herdr.session, workspace_id: p.workspace_id };
@@ -111,17 +116,17 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, revi
     return value && value.pane_id === p.pane_id && value.kind === p.kind && p.session_id && value.session === p.session_id
       ? cleanInference(value.inference) : null;
   };
-  const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map((p) => ({
+  const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map(({ sleep_screen, ...p }) => ({
     ...p,
     address: { herdr_session: herdr.session, socket_path: herdr.socketPath, workspace_id: p.workspace_id, pane_id: p.pane_id, terminal_id: p.terminal_id },
     herdr_name: p.agent_name,
-    status: p.kind ? p.agent_status || 'unknown' : 'exited',
+    status: sleep_screen ? 'asleep' : p.kind ? p.agent_status || 'unknown' : 'exited',
     agent_id: agentOn.get(p.pane_id) ?? null,
     inference: inferenceFor(p),
     ...(links && { links: linksFor(p) }),
   }));
   const pane = getChannelType('herdr-pane');
-  const observedChannels = instances.filter((i) => i.agent_id && i.herdr_name).map((i) => {
+  const observedChannels = instances.filter((i) => i.agent_id && (i.herdr_name || i.status === 'asleep')).map((i) => {
     const config = { herdr_session: herdr.session, socket_path: herdr.socketPath, pane_id: i.pane_id, herdr_name: i.herdr_name };
     pane.validate(config);
     return { agent_id: i.agent_id, type: 'herdr-pane', source: 'observed', config, display: pane.display(config, { node }) };
@@ -136,6 +141,8 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, revi
     channel_changes: channelChanges,
     agent_changes: agentChanges,
     results: pending.results.slice(),
+    ...(sleepRequests.length && { sleep_requests: sleepRequests }),
+    ...(wakeRequests.length && { wake_requests: wakeRequests }),
     usage: Object.values(pending.usage || {}).slice(0, MAX_REPORT_USAGE),
   };
 }

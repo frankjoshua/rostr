@@ -7,9 +7,9 @@ const { createApp } = require('./app');
 const { attachNodeHub } = require('./ws');
 const { resolvePrincipal } = require('./auth');
 
-async function start({ pingMs } = {}) {
+async function start({ pingMs, clock } = {}) {
   const db = openDb(':memory:');
-  const model = createModel(db);
+  const model = createModel(db, { clock });
   const boot = model.init({ owner: 'alice', spaces: [{ slug: 'work', name: 'Work' }] });
   const server = createApp({ db, model });
   const hub = attachNodeHub(server, { model, auth: (req) => resolvePrincipal(req, db), pingMs });
@@ -160,7 +160,7 @@ test('report updates instances and observed channels; a recorded session is push
   });
   const d = await node.next('desired');
   assert.equal(d.agents[0].session_id, 'S1');
-  assert.deepEqual(d.bindings, { [a.id]: { pane_id: 'w25:p4' } });
+  assert.deepEqual(d.bindings, { [a.id]: { pane_id: 'w25:p4', terminal_id: 't4' } });
   const c = await s.call('GET', `/v1/agents/${a.id}/contact?type=herdr-pane`);
   assert.equal(c.status, 200);
   assert.equal(c.body.status, 'working');
@@ -168,6 +168,65 @@ test('report updates instances and observed channels; a recorded session is push
   assert.deepEqual(c.body.channels[0].display.commands.remote_prefix, ['ssh', 'alice@workstation']);   // as the node described it
   node.send({ type: 'ack', revision: d.revision });
   node.ws.close();
+});
+
+test('global policy broadcasts; working transitions, committed sleep and operator wake reach the agent node', async (t) => {
+  let now = Date.now();
+  const s = await start({ clock: () => now });
+  t.after(s.stop);
+  const settings = '/v1/settings/sleep-after';
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const ref = `/v1/agents/${a.id}`;
+  const office = connect(s.url, s.office.token);
+  const laptop = connect(s.url, s.laptop.token);
+  await Promise.all([office.opened, laptop.opened]);
+  office.hello();
+  laptop.hello();
+  assert.equal((await office.next('desired')).sleep_after, null);
+  assert.equal((await laptop.next('desired')).sleep_after, null);
+  await s.call('PUT', settings, { sleep_after: '2s' });
+  const policy = await office.next('desired');
+  assert.equal(policy.sleep_after, '2s');
+  assert.equal((await laptop.next('desired')).sleep_after, '2s');
+
+  const pane = { agent_id: a.id, pane_id: 'w1:p1', address: { terminal_id: 't1' }, kind: a.kind, cwd: a.cwd, focused: false };
+  const report = async (report_id, status, extra = {}) => {
+    office.send({ type: 'report', report_id, revision: policy.revision, instances: [{ ...pane, status }], ...extra });
+    assert.deepEqual(await office.next('report_ack'), { type: 'report_ack', report_id });
+  };
+  now += 3000;
+  await report(1, 'working');
+  const started = await office.next('desired');
+  assert.equal(started.agents[0].last_active_at, new Date(now).toISOString());
+  await report(2, 'working'); // same state must not cause a push/another pass
+  now += 1000;
+  await report(3, 'idle');
+  const ended = await office.next('desired');
+  assert.equal(ended.agents[0].last_active_at, new Date(now).toISOString());
+  now += 2000;
+  const sleep_request = { agent_id: a.id, pane_id: pane.pane_id, terminal_id: pane.address.terminal_id, sleep_after: '2s', revision: a.revision };
+  await report(4, 'idle', { sleep_requests: [sleep_request] });
+  const asleep = (await office.next('desired')).agents[0];
+  assert.equal(asleep.idle_since, ended.agents[0].last_active_at);
+  assert.equal(asleep.sleep_terminal_id, 't1');
+  assert.equal((await s.call('GET', ref)).body.agent.asleep_at, asleep.asleep_at);
+  assert.ok(asleep.asleep_at);
+  assert.ok(asleep.revision > a.revision);
+
+  await s.call('PUT', settings, { sleep_after: null });
+  assert.equal((await office.next('desired')).agents[0].asleep_at, asleep.asleep_at);
+  assert.equal((await laptop.next('desired')).sleep_after, null);
+  assert.equal((await s.call('PATCH', ref, { cwd: '/elsewhere' })).status, 409);
+  now += 1000;
+  const awake = (await s.call('POST', `${ref}/wake`)).body.agent;
+  assert.equal(awake.asleep_at, null);
+  assert.equal(awake.last_wake_at, new Date(now).toISOString());
+  assert.equal((await office.next('desired')).agents[0].last_wake_at, awake.last_wake_at);
+  now += 1000;
+  assert.equal((await s.call('POST', `${ref}/wake`)).body.agent.last_wake_at, awake.last_wake_at);
+  assert.deepEqual(laptop.frames, []);
+  office.ws.close();
+  laptop.ws.close();
 });
 
 test('configured channel changes push desired with channels to the agent node only; reported states show in contact', async (t) => {

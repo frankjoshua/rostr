@@ -2,6 +2,7 @@
 const { isKind } = require('../../shared/kinds');
 const { can } = require('../../shared/access');
 const { cleanCwd, cleanSession } = require('../../shared/clean');
+const { parseSleepAfter } = require('../../shared/sleep');
 const { uuidv7, UUID_RE } = require('../ids');
 const { fail } = require('./errors');
 const { requireName, subjectFor } = require('./access');
@@ -33,16 +34,18 @@ function nodeState(node, nowMs) {
 
 function agentStatus(row, state, instance) {
   if (row.retired_at) return 'retired';
+  if (row.asleep_at) return 'asleep';
   if (state === 'offline') return 'node_offline';
-  if (instance) return instance.status;
+  if (instance && instance.status !== 'asleep') return instance.status;
   return row.enabled ? 'missing' : 'disabled';
 }
 
 // Fields the API accepts on create/PUT/PATCH; keys a client may echo back from GET are ignored.
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
-const DEFAULTS = { workspace_label: null, expires_at: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
+const DEFAULTS = { workspace_label: null, expires_at: null, sleep_after: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
-  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at']);
+  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at',
+  'asleep_at', 'idle_since', 'sleep_reason', 'last_wake_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
 
 function agentsModel(ctx) {
@@ -54,7 +57,7 @@ function agentsModel(ctx) {
   const boundInstance = (row) => db.prepare('SELECT * FROM instances WHERE agent_id = ? AND node_id = ? ORDER BY observed_at DESC LIMIT 1')
     .get(row.id, row.node_id) || null;
 
-  // The row a node receives in `desired.agents[]`.
+  // Fields common to public agent views, agent events and node desired state.
   function desiredRow(row) {
     return {
       id: row.id, space_id: row.space_id, space_slug: db.prepare('SELECT slug FROM spaces WHERE id = ?').get(row.space_id).slug,
@@ -63,6 +66,8 @@ function agentsModel(ctx) {
       expires_at: row.expires_at,
       relaunch_on_exit: !!row.relaunch_on_exit, enabled: !!row.enabled, tags: parse(row.tags), revision: row.revision,
       reports_to: row.reports_to ?? null,
+      sleep_after: row.sleep_after, asleep_at: row.asleep_at, idle_since: row.idle_since,
+      sleep_reason: row.sleep_reason, last_wake_at: row.last_wake_at,
     };
   }
 
@@ -214,6 +219,9 @@ function agentsModel(ctx) {
         case 'profile':
           if (typeof v !== 'string' || !v || v.length > 64) fail('bad_request', 'profile must be 1..64 characters');
           out.profile = v; break;
+        case 'sleep_after':
+          if (v !== null && v !== 'never' && parseSleepAfter(v) === null) fail('bad_request', 'sleep_after must be a positive duration, never or null');
+          out.sleep_after = v; break;
         case 'cwd': // stored in the one spelling the node compares with what herdr reports
           out.cwd = cleanCwd(v);
           if (!out.cwd || out.cwd.length > MAX_CWD) fail('bad_request', `cwd must be an absolute path of at most ${MAX_CWD} characters`);
@@ -286,8 +294,9 @@ function agentsModel(ctx) {
     const p = m.insertPrincipal('agent', cols.name, callerId(caller));
     const row = { ...DEFAULTS, session_id: null, reports_to: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
     db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, launcher, profile, cwd, workspace_label, session_id, resume,
-      relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to, expires_at) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
-      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to, @expires_at)`).run(row);
+      relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to, expires_at, sleep_after)
+      VALUES (@id, @space_id, @name, @kind, @node_id, @launcher, @profile, @cwd, @workspace_label, @session_id, @resume,
+        @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to, @expires_at, @sleep_after)`).run(row);
     const stored = agentRow(row.id);
     m.append({ type: eventType, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { ...eventData, agent: desiredRow(stored) } });
     if (stored.reports_to) reportsToEvent(stored, null, callerId(caller), reportsToData);
@@ -315,6 +324,9 @@ function agentsModel(ctx) {
     if (cols.reports_to !== undefined) next.reports_to = reportsToTarget(caller, next, cols.reports_to);
     if (next.space_id !== row.space_id && !m.canDo(caller, 'manage', { space: next.space_id })) fail('forbidden', 'operator on the new space required');
     if (next.node_id !== row.node_id) requirePlacement(caller, next.space_id, next.node_id);
+    if (row.asleep_at && (next.kind !== row.kind || next.node_id !== row.node_id || next.cwd !== row.cwd)) {
+      fail('conflict', 'wake the agent before changing its kind, node or cwd');
+    }
     const changes = {};
     for (const k of Object.keys(cols)) {
       if (next[k] !== row[k]) changes[k] = ['tags', 'artifacts'].includes(k) ? { old: parse(row[k]), new: parse(next[k]) } : { old: row[k], new: next[k] };
@@ -333,6 +345,20 @@ function agentsModel(ctx) {
     return { agent: view(caller, updated, { detail: true }) };
   }
 
+  function wakeAgent(caller, ref) {
+    const row = manageable(caller, ref);
+    if (row.retired_at) fail('conflict', 'agent is retired');
+    const awake = row.asleep_at ? m.tx(() => wakeRow(row, callerId(caller), 'operator')) : row;
+    return { agent: view(caller, awake, { detail: true }) };
+  }
+
+  function wakeRow(row, actorId, reason) {
+    db.prepare(`UPDATE agents SET asleep_at = NULL, idle_since = NULL, sleep_reason = NULL, sleep_terminal_id = NULL,
+      last_wake_at = ?, revision = ? WHERE id = ?`).run(now(), nextRevision(), row.id);
+    m.append({ type: 'woke', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { reason } });
+    return agentRow(row.id);
+  }
+
   function retireAgent(caller, ref) {
     const row = resolveRef(caller, ref);
     if (!m.canDo(caller, 'manage', m.agentTarget(row))) fail('forbidden', 'operator on the agent required');
@@ -342,7 +368,8 @@ function agentsModel(ctx) {
 
   // Inside tx(): retire a live agent (API or node report).
   function retireRow(row, actorId, data = {}) {
-    db.prepare('UPDATE agents SET retired_at = ?, revision = ? WHERE id = ?').run(now(), nextRevision(), row.id);
+    db.prepare(`UPDATE agents SET retired_at = ?, revision = ?, asleep_at = NULL, idle_since = NULL, sleep_reason = NULL,
+      sleep_terminal_id = NULL WHERE id = ?`).run(now(), nextRevision(), row.id);
     m.append({ type: 'agent_retired', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data });
     return agentRow(row.id);
   }
@@ -440,8 +467,8 @@ function agentsModel(ctx) {
 
   return {
     agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, boundInstance, resolveRef, listAgents, getAgent,
-    createAgent, updateAgent, retireAgent, adoptAgent, addChannel, updateChannel, removeChannel,
-    normalize, adoptInstance, observedLabel, retireRow, reportsLoop, setReportsTo,
+    createAgent, updateAgent, retireAgent, wakeAgent, adoptAgent, addChannel, updateChannel, removeChannel,
+    normalize, adoptInstance, observedLabel, retireRow, wakeRow, reportsLoop, setReportsTo,
   };
 }
 

@@ -3,10 +3,13 @@ const { setImmediate: yieldToIO } = require('node:timers/promises');
 const { KINDS } = require('../shared/kinds');
 const { idSuffixed } = require('../shared/names');
 const { sessionFor, observe } = require('./observe');
-const { isExpired } = require('../shared/reconcile');
+const { isExpired, canSleep } = require('../shared/reconcile');
+const { sleepDelay } = require('../shared/sleep');
+const { SCREEN, infoFor, ompProcess, screenProcess } = require('./sleep-state');
 
 const DETECT_WAIT_MS = 90_000, DETECT_POLL_MS = 3_000;    // spec §6.5: wait ≤ 90 s for detection
 const BACKOFF_BASE_MS = 30_000, BACKOFF_MAX_MS = 600_000; // spec §6.5: exponential, max 10 min
+const TERM_GRACE_MS = 10_000, STOP_POLL_MS = 250;
 const HOLD_MS = 20_000; // an agent that quit in a pane left open: time for a person to restart it there
 const EXITED = Symbol('exited');
 
@@ -33,7 +36,8 @@ async function applyActions(actions, ctx) {
     cli, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {},
     waitMs = DETECT_WAIT_MS, pollMs = DETECT_POLL_MS, holdMs = HOLD_MS,
   } = ctx;
-  const out = { bindings: { ...ctx.bindings }, backoff: { ...ctx.backoff }, sessions: [], results: [] };
+  const signal = ctx.signal ?? process.kill;
+  const out = { bindings: { ...ctx.bindings }, backoff: { ...ctx.backoff }, sessions: [], results: [], wakeRequests: [] };
   const sessionOf = new Map((ctx.desired || []).map((d) => [d.id, d.session_id ?? null]));
   const desiredById = new Map((ctx.desired || []).map((d) => [d.id, d]));
   const current = (id) => ctx.getAgent ? ctx.getAgent(id) : desiredById.get(id);
@@ -66,6 +70,8 @@ async function applyActions(actions, ctx) {
         for (const w of workspaces) if (w.workspace_id === a.workspace_id) w.label = a.label;
         result(a.id, 'relabeled', { workspace_id: a.workspace_id, label: a.label });
       } else if (a.type === 'launch') await launch(a);
+      else if (a.type === 'sleep_screen') await sleepScreen(a, agent);
+      else if (a.type === 'wake_screen') await wakeScreen(a);
       else if (a.type === 'expire') expire(a);
     } catch (e) {
       if (a.type === 'launch') fail(a, null, e.message);
@@ -99,8 +105,11 @@ async function applyActions(actions, ctx) {
         if (Object.entries(out.bindings).some(([id, b]) => id !== a.id && b.pane_id === a.pane_id)) {
           throw new Error(`pane ${a.pane_id} is bound to another agent`);
         }
-        if (!pane.kind && !isFreeShell(cli(['pane', 'process-info', '--pane', a.pane_id]).process_info)) {
-          throw new Error(`pane ${a.pane_id} has unrelated foreground work`);
+        if (!pane.kind) {
+          const info = infoFor(cli, a.pane_id);
+          if (!isFreeShell(info) && !screenProcess(info, ctx.desiredPath, a.id)) {
+            throw new Error(`pane ${a.pane_id} has unrelated foreground work`);
+          }
         }
         // Persist the reason before closing: a crash or an offline report must never turn this into a
         // hand-close retirement, which would bypass the server's exact expiry validation.
@@ -113,14 +122,100 @@ async function applyActions(actions, ctx) {
     result(a.id, 'expired', { expires_at: a.expires_at, pane_id: a.pane_id });
   }
 
+  // Re-read the foreground job before every signal, including escalation. Never signal the shell,
+  // a successor job, or a screen that already exec'd the agent.
+  async function stopForeground(pane, identify, pid, stillWanted) {
+    const deadline = clock() + TERM_GRACE_MS;
+    for (let sig = 'SIGTERM'; ;) {
+      const info = infoFor(cli, pane);
+      if (isFreeShell(info)) return true;
+      if (identify(info)?.pid !== pid || !stillWanted()) return false;
+      if (sig) {
+        try { signal(pid, sig); } catch (e) { if (e.code !== 'ESRCH') throw e; }
+        if (sig === 'SIGKILL') {
+          await sleep(STOP_POLL_MS);
+          return isFreeShell(infoFor(cli, pane));
+        }
+      }
+      await sleep(STOP_POLL_MS);
+      sig = clock() >= deadline ? 'SIGKILL' : null;
+    }
+  }
+
+  function sleepCurrent(a, agent) {
+    return agent?.enabled && agent.asleep_at === a.asleep_at && agent.cwd === a.cwd;
+  }
+
+  async function sleepScreen(a, agent) {
+    if (!agent || agent.asleep_at !== a.asleep_at || agent.cwd !== a.cwd) return;
+    if (ctx.canRunScreen === false) throw new Error('sleep screens require Node.js with process.execve');
+    let paneId = a.pane_id;
+    const abort = (reason) => out.wakeRequests.push({ agent_id: a.id, asleep_at: a.asleep_at, reason });
+    if (paneId) {
+      const fresh = observe(cli).observed;
+      const pane = fresh.find((p) => p.pane_id === paneId);
+      if (!pane || pane.terminal_id !== a.terminal_id || pane.cwd !== a.cwd) return;
+      const info = infoFor(cli, paneId);
+      if (!isFreeShell(info)) {
+        if (screenProcess(info, ctx.desiredPath, a.id)) return;
+        if (pane.kind !== 'omp') throw new Error(`pane ${paneId} has unrelated foreground work`);
+        const policy = ctx.sleepAfter();
+        const duration = sleepDelay(policy, agent.sleep_after);
+        if (!agent.enabled || !duration || agent.sleep_reason !== `idle ${duration}`) return abort('policy_changed');
+        const verified = { pane_id: paneId, terminal_id: agent.sleep_terminal_id };
+        if (!canSleep({ ...agent, name: a.name, asleep_at: null }, pane, verified, policy, clock())
+          || (agent.session_id && fresh.filter((p) => p.kind === 'omp' && p.session_id === agent.session_id).length > 1)) {
+          return abort('activity');
+        }
+        const omp = ompProcess(info);
+        if (!omp) return abort('activity');
+        ctx.persistDesired();
+        if (!await stopForeground(paneId, ompProcess, omp.pid, () => {
+          const next = current(a.id);
+          return sleepCurrent(a, next) && !isExpired(next, clock());
+        })) return;
+      }
+    } else {
+      ({ pane_id: paneId } = placeFor(a));
+    }
+    const next = current(a.id);
+    if (!next?.enabled || next.cwd !== a.cwd || isExpired(next, clock())) return;
+    const terminal = observe(cli).observed.find((p) => p.pane_id === paneId);
+    if (!terminal || terminal.cwd !== a.cwd || (a.terminal_id && terminal.terminal_id !== a.terminal_id)
+      || !isFreeShell(infoFor(cli, paneId))) return;
+    if (!next.asleep_at) {
+      await launch(a, { pane_id: paneId, workspace_id: terminal.workspace_id });
+      return;
+    }
+    if (!sleepCurrent(a, next)) return;
+    ctx.persistDesired();
+    cli(['pane', 'run', paneId, shellLine([process.execPath, SCREEN, ctx.desiredPath, a.id, a.asleep_at, ctx.configPath, ctx.herdrSession])]);
+    used.add(paneId);
+    out.bindings[a.id] = { pane_id: paneId, terminal_id: terminal.terminal_id };
+    delete out.backoff[a.id];
+  }
+
+  async function wakeScreen(a) {
+    const pane = observe(cli).observed.find((p) => p.pane_id === a.pane_id);
+    if (!pane || pane.cwd !== a.cwd || pane.terminal_id !== a.terminal_id) return;
+    const identify = (info) => screenProcess(info, ctx.desiredPath, a.id);
+    const screen = identify(infoFor(cli, a.pane_id));
+    if (!screen || current(a.id)?.asleep_at
+      || !await stopForeground(a.pane_id, identify, screen.pid, () => current(a.id) && !current(a.id).asleep_at)) return;
+    const agent = current(a.id);
+    if (agent?.enabled && !agent.asleep_at && agent.cwd === a.cwd && isFreeShell(infoFor(cli, a.pane_id))) {
+      await launch(a, { pane_id: a.pane_id, workspace_id: pane.workspace_id });
+    }
+  }
+
   // spec §6.5: workspace → free shell pane (or split) → pane run → wait for detection → rename → bind → session.
-  async function launch(a) {
+  async function launch(a, placement) {
     if (isExpired(current(a.id) || a, clock())) return;
     // A launch herdr never detected (a wrapper it does not know, a kind that is not the profile's program) left
     // its program running: starting it again on every retry would pile up copies.
     const left = out.backoff[a.id]?.pane_id;
     if (left && stillBusy(a.id, left)) return fail(a, left, `the program started in ${left} is still running, undetected by herdr`, true);
-    const { workspace_id, pane_id } = placeFor(a);
+    const { workspace_id, pane_id } = placement || placeFor(a);
     used.add(pane_id);
     const known = sessionOf.get(a.id) ?? null;
     const tail = a.resume_args ?? [];

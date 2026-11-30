@@ -11,6 +11,7 @@ const USAGE = `usage:
   rostr get <path> [--json]        any JSON GET, e.g. /health, /v1/nodes, '/v1/events?agent=ref'
   rostr contact <ref> [--type herdr-pane|buzz] [--json]
   rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
+  rostr sleep-after [duration|off] [--json]
   rostr schedules [--space s] [--source kind] [--location ref] [--agent ref]
                   [--freshness fresh|stale|unknown] [--json]
   rostr schedule show <id> [--json]
@@ -21,11 +22,12 @@ const USAGE = `usage:
               [--by agent,space,node,role,name,model,hour,session] [--json]
   rostr agent show <ref> [--json]
   rostr agent add --space s --name n --kind k --node id --profile p --cwd dir
-                  [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref] [--expires iso|none] [--disabled] [--no-resume] [--no-relaunch] [--json]
+                  [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref] [--expires iso|none] [--sleep-after duration|never|default] [--disabled] [--no-resume] [--no-relaunch] [--json]
   rostr agent edit <ref> [--name n] [--space s] [--kind k] [--node id] [--profile p] [--cwd dir]
                   [--label l] [--tag t]... [--notes x] [--artifacts '<json array>'] [--reports-to ref|none] [--enable|--disable]
-                  [--resume|--no-resume] [--relaunch|--no-relaunch] [--expires iso|none] [--json]
+                  [--resume|--no-resume] [--relaunch|--no-relaunch] [--expires iso|none] [--sleep-after duration|never|default] [--json]
   rostr agent retire <ref> [--json]
+  rostr agent wake <ref> [--json]
   rostr adopt --node id --pane pane_id --space s --name n --profile p [--expires iso|none] [--json]
   rostr channel add <ref> --type t --config '<json object>' [--ord n] [--json]
   rostr channel rm <ref> <channel-id> [--json]
@@ -41,6 +43,8 @@ const USAGE = `usage:
 --reports-to: an agent (id or name) or a person principal id; none clears it.
 --artifacts: replaces the list of {url, metadata} records; '[]' clears it.
 agent --expires: closes the agent's verified pane and retires it at expiry; none clears the date.
+sleep-after: a positive whole number with s, m, h or d (e.g. 90m); off stops future sleeping server-wide.
+agent --sleep-after: never opts out; default inherits the server setting. Server-wide off overrides all agents.
 schedule --config: registers or updates rostr's inventory only; never changes a native scheduler.
                   --location filters where defined, not where executed. Observations may be unknown or stale.
 schedule rm: removes rostr's record only; the native job is untouched.
@@ -120,8 +124,9 @@ function parse(args, options, positionals) {
   } catch (err) {
     throw usage(err.message);
   }
-  if (parsed.positionals.length !== positionals) {
-    throw usage(`expected ${positionals} argument(s), got ${parsed.positionals.length}`);
+  const counts = Array.isArray(positionals) ? positionals : [positionals];
+  if (!counts.includes(parsed.positionals.length)) {
+    throw usage(`expected ${counts.join(' or ')} argument(s), got ${parsed.positionals.length}`);
   }
   return parsed;
 }
@@ -223,6 +228,8 @@ function formatAgent(a) {
     ['inference', 'Last reported main agent; not a guarantee of current provider compute'],
     ['label', a.workspace_label], ['reports to', to ? reportsTo(to) + where : null], ['tags', a.tags.join(', ') || null],
     ['enabled', a.enabled], ['relaunch', a.relaunch_on_exit], ['expires', a.expires_at ?? 'never'], ['revision', a.revision], ['notes', a.notes || null],
+    ['sleep after', a.sleep_after ?? 'default'], ['asleep at', a.asleep_at], ['idle since', a.idle_since],
+    ['sleep reason', a.sleep_reason], ['last wake at', a.last_wake_at],
     ...a.tokens.map((t) => ['token', `${t.source} ${t.name}: ${t.text}`]),
     ...Object.entries(a.links).map(([name, url]) => ['link', `${name} ${url}`]),
     ...a.artifacts.map((artifact) => ['artifact', JSON.stringify(artifact)]),
@@ -317,7 +324,7 @@ async function formatMe(me) {
 const AGENT_FIELDS = {
   space: str, name: str, kind: str, node: str, profile: str, cwd: str, label: str, notes: str, 'reports-to': str,
   tag: { type: 'string', multiple: true },
-  artifacts: str, expires: str,
+  artifacts: str, expires: str, 'sleep-after': str,
 };
 
 function agentBody(values) {
@@ -331,6 +338,9 @@ function agentBody(values) {
   }
   if (values['reports-to'] !== undefined) body.reports_to = values['reports-to'] === 'none' ? null : values['reports-to'];
   if (values.expires !== undefined) body.expires_at = values.expires === 'none' ? null : values.expires;
+  if (values['sleep-after'] !== undefined) {
+    body.sleep_after = values['sleep-after'] === 'default' ? null : values['sleep-after'];
+  }
   return body;
 }
 
@@ -386,6 +396,14 @@ const COMMANDS = {
     const q = values.type ? `?type=${enc(values.type)}` : '';
     const c = await api('GET', `/v1/agents/${enc(ref)}/contact${q}`);
     return values.json ? c : formatContact(c);
+  },
+
+  async 'sleep-after'(args) {
+    const { values, positionals: [duration] } = parse(args, {}, [0, 1]);
+    const endpoint = '/v1/settings/sleep-after';
+    const r = duration === undefined ? await api('GET', endpoint)
+      : await api('PUT', endpoint, { sleep_after: duration === 'off' ? null : duration });
+    return values.json ? r : esc(r.sleep_after ?? 'off');
   },
 
   async agents(args) {
@@ -488,6 +506,12 @@ const COMMANDS = {
     const { values, positionals: [ref] } = parse(args, {}, 1);
     const r = await api('POST', `/v1/agents/${enc(ref)}/retire`, {});
     return values.json ? r : esc(`retired ${r.agent.id} ${r.agent.name}`);
+  },
+
+  async 'agent wake'(args) {
+    const { values, positionals: [ref] } = parse(args, {}, 1);
+    const r = await api('POST', `/v1/agents/${enc(ref)}/wake`);
+    return values.json ? r : formatAgent(r.agent);
   },
 
   async adopt(args) {
