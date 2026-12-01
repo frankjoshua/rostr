@@ -69,14 +69,16 @@ test('desiredFor: contract row shape, live agents of this node only, bindings, r
   let d = w.model.desiredFor(w.office.id);
   assert.deepEqual(d, {
     revision: w.cio.revision,
+    sleep_after: null,
     agents: [{ id: w.cio.id, space_id: w.space.work, space_slug: 'work', name: 'CIO', kind: 'omp', launcher: 'herdr', profile: 'omp',
       cwd: '/a/cio', workspace_label: null, session_id: null, resume: true, relaunch_on_exit: true, enabled: true, tags: [], revision: w.cio.revision,
-      expires_at: null, reports_to: null, channels: [] }],
+      expires_at: null, reports_to: null, channels: [], sleep_after: null, asleep_at: null, idle_since: null, sleep_reason: null,
+      sleep_terminal_id: null, last_wake_at: null, last_active_at: null, created_at: w.cio.created_at }],
     bindings: {},
   });
   w.hello();
   w.report();
-  assert.deepEqual(w.model.desiredFor(w.office.id).bindings, { [w.cio.id]: { pane_id: 'w1:p1' } });
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings, { [w.cio.id]: { pane_id: 'w1:p1', terminal_id: 't1' } });
   const retired = w.model.retireAgent(w.alice(), w.cio.id).agent;
   d = w.model.desiredFor(w.office.id);
   assert.deepEqual(d.agents, []);
@@ -84,6 +86,286 @@ test('desiredFor: contract row shape, live agents of this node only, bindings, r
   assert.equal(d.revision, retired.revision);
   assert.ok(retired.revision > other.revision);
   assert.deepEqual(w.model.desiredFor(w.laptop.id).agents.map((a) => a.id), [other.id]);
+});
+
+function sleepWorld(patch = {}, global = '2s', session = 'S1') {
+  const w = world();
+  w.hello();
+  w.model.setSleepSettings(w.alice(), { sleep_after: global });
+  w.model.updateAgent(w.alice(), w.cio.id, { relaunch_on_exit: false, ...patch });
+  w.agent = () => w.model.getAgent(w.alice(), w.cio.id).agent;
+  if (session) w.report({ instances: [], channels: [], sessions: [{ agent_id: w.cio.id, session_id: session }] });
+  w.cio = w.agent();
+  w.idle = (o = {}) => w.inst({ status: 'idle', focused: false, session_id: session, ...o });
+  w.bound = () => w.report({ instances: [w.idle()] });
+  w.request = (o = {}) => ({ agent_id: w.cio.id, pane_id: 'w1:p1', terminal_id: 't1', sleep_after: '2s', revision: w.cio.revision, ...o });
+  w.trySleep = (o = {}, frame = {}, nodeId = w.office.id) => w.model.applyReport(nodeId, {
+    revision: w.model.desiredFor(nodeId).revision, instances: [w.idle()], channels: [w.chan()], sleep_requests: [w.request(o)], ...frame,
+  });
+  w.sleep = () => { w.bound(); w.clock.ms = T0 + 2000; w.trySleep(); return w.agent().asleep_at; };
+  return w;
+}
+
+test('sleep request: only a fresh, eligible, unfocused bound omp pane can sleep', async (t) => {
+  for (const [reason, opts] of Object.entries({
+    'globally off even with an override': { global: null, patch: { sleep_after: '2s' } },
+    'agent opted out': { patch: { sleep_after: 'never' } },
+    'disabled': { patch: { enabled: false } },
+    'other kind': { patch: { kind: 'claude' }, instance: { kind: 'claude' } },
+    'does not resume': { patch: { resume: false } },
+    'no stored session': { session: null },
+    'no reported session': { instance: { session_id: null } },
+    'different reported session': { instance: { session_id: 'another' } },
+    'configured Buzz, even when not attached': { buzz: true },
+    'expired at this instant': { patch: { expires_at: new Date(T0 + 2000).toISOString() } },
+    'effective duration changed': { patch: { sleep_after: '3s' }, seconds: 3 },
+    'stale row revision': { request: { revision: 1 } },
+    'stale frame revision': { frame: { revision: 1 } },
+    'future frame revision': { frame: { revision: 100 } },
+    'missing frame revision': { frame: { revision: undefined } },
+    'too soon': { seconds: 1 },
+    'not previously bound': { unbound: true },
+    'wrong pane': { request: { pane_id: 'w1:p9' } },
+    'wrong terminal': { request: { terminal_id: 'different' } },
+    'replaced terminal': { request: { terminal_id: 'different' }, instance: { address: { terminal_id: 'different' } } },
+    'wrong reported kind': { instance: { kind: 'codex' } },
+    'wrong reported cwd': { instance: { cwd: '/another' } },
+    'working': { instance: { status: 'working' } },
+    'blocked': { instance: { status: 'blocked' } },
+    'exited': { instance: { status: 'exited' } },
+    'unknown': { instance: { status: 'unknown' } },
+    'focused': { instance: { focused: true } },
+    'missing focus evidence': { instance: { focused: undefined } },
+    'conflict': { conflict: true },
+    'duplicate binding': { duplicate: 'agent' },
+    'same pane also reported unbound': { duplicate: 'pane' },
+    'duplicate native session': { duplicate: 'session' },
+    'non-accepting node': { accepts: false },
+    'different node': { foreign: true },
+  })) {
+    await t.test(reason, () => {
+      const w = sleepWorld(opts.patch, opts.global, opts.session);
+      if (opts.buzz) w.buzz('CIO', { config: {} });
+      if (opts.accepts === false) w.hello(w.office.id, { accepted_spaces: ['personal'] });
+      if (!opts.unbound) w.bound();
+      w.clock.ms = T0 + 1000 * (opts.seconds ?? 2);
+      const pane = w.idle({ session_id: 'S1', ...opts.instance });
+      const instances = [pane];
+      if (opts.duplicate === 'agent') instances.push(w.idle({ pane_id: 'w2:p1', address: { terminal_id: 't2' } }));
+      if (opts.duplicate === 'pane') instances.push(w.idle({ agent_id: null }));
+      if (opts.duplicate === 'session') instances.push(w.idle({ agent_id: null, pane_id: 'w2:p1', address: { terminal_id: 't2' }, session_id: 'S1' }));
+      const conflicts = opts.conflict ? [{ agent_id: w.cio.id, pane_ids: ['w1:p1', 'w2:p1'] }] : [];
+      const node = opts.foreign ? w.laptop.id : w.office.id;
+      if (opts.foreign) w.hello(node);
+      w.trySleep(opts.request, { instances, conflicts, ...opts.frame }, node);
+      assert.equal(w.agent().asleep_at, null);
+      assert.equal(w.types().filter((type) => type === 'slept').length, 0);
+    });
+  }
+});
+
+test('a sleep request cannot nominate a session recorded in the same report', () => {
+  const w = sleepWorld();
+  w.bound();
+  w.clock.ms = T0 + 2000;
+  const session_id = 'replacement';
+  w.trySleep({ revision: w.cio.revision + 1 }, {
+    instances: [w.idle({ session_id })], sessions: [{ agent_id: w.cio.id, session_id }],
+  });
+  assert.equal(w.agent().session_id, session_id);
+  assert.equal(w.agent().asleep_at, null);
+});
+
+test('sleep waits for the full delay after work ended, even when the REST activity event has expired', () => {
+  const w = sleepWorld({ sleep_after: '2s' }, '30m');
+  const stamp = (ms) => new Date(T0 + ms).toISOString();
+  w.clock.ms = T0 + 3000;
+  w.report(); // working
+  w.clock.ms = T0 + 4000;
+  w.trySleep();
+  assert.equal(w.agent().asleep_at, null);
+  assert.equal(w.agent().last_active_at, stamp(4000));
+  w.clock.ms = T0 + 5999;
+  w.model.pruneEvents(0);
+  assert.equal(w.agent().last_active_at, null);
+  assert.equal(w.model.desiredFor(w.office.id).agents[0].last_active_at, stamp(4000));
+  w.trySleep();
+  assert.equal(w.agent().asleep_at, null);
+  w.clock.ms = T0 + 6000;
+  w.trySleep();
+  const a = w.agent();
+  assert.deepEqual([a.status, a.asleep_at, a.idle_since, a.sleep_reason], ['idle', stamp(6000), stamp(4000), 'idle 2s']);
+  assert.equal(Object.hasOwn(a, 'sleep_terminal_id'), false);
+  assert.equal(w.model.desiredFor(w.office.id).agents[0].sleep_terminal_id, 't1');
+  assert.equal(w.types().filter((type) => type === 'slept').length, 1);
+});
+
+test('awake contact keeps last-known named prompt commands when the sleep policy is off', () => {
+  const w = world();
+  const contact = () => w.model.contact(w.alice(), w.cio.id, 'herdr-pane');
+  const commands = w.chan().display.commands;
+  w.hello();
+  w.report();
+  assert.deepEqual(contact().channels[0].display.commands, commands);
+  w.clock.ms += 91_000;
+  w.model.touchNode(w.office.id);
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'online but the pane report is old');
+  w.model.nodeDisconnected(w.office.id);
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'disconnected');
+  w.clock.ms += 601_000;
+  assert.equal(contact().status, 'node_offline');
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'offline');
+  w.hello();
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'connected but not yet reverified');
+});
+
+test('a pending sleep shows the live status; only a fresh screen report publishes wake commands', () => {
+  const w = sleepWorld();
+  const contact = () => w.model.contact(w.alice(), w.cio.id, 'herdr-pane');
+  const safe = { read: ['herdr', 'pane', 'read', 'w1:p1'], remote_prefix: ['ssh', 'alice@workstation'] };
+  const commands = { ...safe, send_text: ['herdr', 'pane', 'send-text', 'w1:p1', '<text>'], submit: ['herdr', 'pane', 'send-keys', 'w1:p1', 'enter'] };
+  const screen = { ...w.chan(), display: { text: 'sleep screen', commands } };
+  const observedBuzz = { ...w.chan(), type: 'buzz' }; // observed channels are not the configured Buzz veto
+  w.bound();
+  w.clock.ms = T0 + 2000;
+  w.trySleep({}, { channels: [screen, observedBuzz] });
+  const asleep = w.agent().asleep_at;
+  assert.ok(asleep);
+  assert.equal(w.agent().status, 'idle');
+  assert.equal(contact().status, 'idle');
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  assert.deepEqual(w.agent().channels.find((c) => c.type === 'herdr-pane').display.commands, safe);
+  assert.deepEqual(w.model.listAgents(w.alice(), { status: 'asleep' }).agents, []);
+  w.report({ instances: [], channels: [screen, observedBuzz] });
+  assert.equal(contact().status, 'asleep');
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  w.bound();
+  assert.equal(w.model.desiredFor(w.office.id).bindings[w.cio.id].terminal_id, 't1');
+
+  const showScreen = () => w.report({
+    instances: [w.idle({ status: 'asleep', kind: null, session_id: null })],
+    channels: [screen, observedBuzz],
+    agent_changes: [{ op: 'retire', reason: 'exited', agent_id: w.cio.id, pane_id: 'w1:p1' }],
+  });
+  showScreen();
+  assert.equal(w.agent().status, 'asleep');
+  assert.equal(contact().status, 'asleep');
+  assert.deepEqual(contact().channels[0].display.commands, commands);
+  assert.equal(w.model.metrics().agents.find((a) => a.agent_id === w.cio.id).up, false);
+  assert.deepEqual(w.model.health(), { status: 'ok', issues: [] });
+
+  w.clock.ms += 91_000;
+  w.model.touchNode(w.office.id); // a live socket's acknowledgement is not proof that the screen still runs
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  showScreen();
+  assert.deepEqual(contact().channels[0].display.commands, commands);
+  w.model.nodeDisconnected(w.office.id);
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  w.hello(); // a new connection must re-verify even when the old address was recent
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  showScreen();
+  assert.deepEqual(contact().channels[0].display.commands, commands);
+  w.model.updateAgent(w.alice(), w.cio.id, { enabled: false });
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  w.model.updateAgent(w.alice(), w.cio.id, { enabled: true });
+
+  w.model.nodeDisconnected(w.office.id);
+  w.clock.ms += 601_000;
+  assert.equal(w.agent().node_state, 'offline');
+  assert.equal(w.agent().status, 'node_offline');
+  assert.equal(w.agent().asleep_at, asleep);
+  assert.equal(w.agent().retired_at, null);
+  assert.equal(contact().status, 'node_offline');
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  assert.deepEqual(w.model.listAgents(w.alice(), { status: 'asleep' }).agents, []);
+  assert.deepEqual(w.model.health(), { status: 'critical', issues: [
+    { reason: 'node_offline', node: 'workstation', agent: 'CIO', agent_id: w.cio.id },
+  ] });
+});
+
+test('live status changes and verified session mtime delay sleep without changing REST activity', () => {
+  const w = sleepWorld();
+  const stamp = (ms) => new Date(T0 + ms).toISOString();
+  const activity = () => w.model.desiredFor(w.office.id).agents[0].last_active_at;
+  w.bound();
+  w.clock.ms = T0 + 3000;
+  w.trySleep({}, { instances: [w.idle({ status: 'done' })] });
+  assert.equal(w.agent().asleep_at, null, 'an idle → done transition is activity');
+  assert.equal(activity(), stamp(3000));
+  w.clock.ms = T0 + 4000;
+  w.trySleep();
+  assert.equal(w.agent().asleep_at, null, 'a done → idle transition is activity');
+  assert.equal(activity(), stamp(4000));
+
+  w.clock.ms = T0 + 7000;
+  const newer = stamp(6500);
+  for (const evidence of [
+    { session_mtime: '2026-02-30T00:00:00.000Z' },
+    { session_mtime: stamp(9000) },
+    { session_mtime: stamp(3000) },
+    { session_mtime: newer, session_id: null },
+    { session_mtime: newer, session_id: 'other-session' },
+    { session_mtime: newer, kind: 'codex' },
+    { session_mtime: newer, cwd: '/another' },
+  ]) {
+    w.report({ instances: [w.idle(evidence)] });
+    assert.equal(activity(), stamp(4000));
+  }
+  w.model.applyReport(w.laptop.id, { instances: [w.idle({ session_mtime: newer })] });
+  assert.equal(activity(), stamp(4000));
+  w.trySleep({}, { instances: [w.idle({ session_mtime: newer })] });
+  assert.equal(w.agent().asleep_at, null, 'a short turn while disconnected is activity in the same report as the sleep request');
+  assert.equal(activity(), newer);
+  assert.equal(w.agent().last_active_at, null);
+
+  w.clock.ms = T0 + 8500;
+  w.trySleep({}, { instances: [w.idle({ session_mtime: newer })] });
+  assert.equal(w.agent().idle_since, newer, 'a replayed mtime does not extend the idle period');
+});
+
+test('wake requests only match their own current sleep; a wake restarts the idle timer', () => {
+  const w = sleepWorld();
+  const asleep_at = w.sleep();
+  const wake = { agent_id: w.cio.id, asleep_at, reason: 'input' };
+  w.clock.ms += 3000;
+  w.hello(w.laptop.id);
+  w.model.applyReport(w.laptop.id, { wake_requests: [wake] });
+  w.report({ instances: [w.idle({ status: 'asleep' })], wake_requests: [
+    { ...wake, reason: 'operator' }, { ...wake, asleep_at: new Date(T0).toISOString() },
+  ] });
+  assert.equal(w.agent().asleep_at, asleep_at);
+  const seq = w.seq();
+  w.report({ instances: [w.idle({ status: 'asleep' })], wake_requests: [wake, wake] });
+  const awake = w.agent();
+  assert.deepEqual([awake.status, awake.asleep_at, awake.idle_since, awake.sleep_reason, awake.last_wake_at],
+    ['missing', null, null, null, new Date(T0 + 5000).toISOString()]);
+  assert.deepEqual(w.after(seq), [{ type: 'woke', data: { reason: 'input' } }]);
+  w.bound();
+  w.clock.ms = T0 + 6999;
+  w.trySleep({ revision: awake.revision });
+  assert.equal(w.agent().asleep_at, null);
+  w.clock.ms = T0 + 7000;
+  w.trySleep({ revision: awake.revision }, { wake_requests: [wake] });
+  const sleptAgain = w.agent();
+  assert.notEqual(sleptAgain.asleep_at, asleep_at);
+  assert.equal(sleptAgain.idle_since, awake.last_wake_at);
+  w.report({ instances: [w.idle({ status: 'asleep' })], wake_requests: [wake] });
+  assert.equal(w.agent().asleep_at, sleptAgain.asleep_at);
+});
+
+test('hand-closing and expiry still retire sleepers', () => {
+  for (const reason of ['pane_closed', 'expired']) {
+    const expires_at = new Date(T0 + 3000).toISOString();
+    const w = sleepWorld(reason === 'expired' ? { expires_at } : {});
+    assert.ok(w.sleep());
+    w.clock.ms = T0 + 3000;
+    w.report({ instances: [], ...(reason === 'expired'
+      ? { results: [{ type: reason, seq: 1, agent_id: w.cio.id, detail: { expires_at, pane_id: 'w1:p1' } }] }
+      : { agent_changes: [{ op: 'retire', reason, agent_id: w.cio.id, pane_id: 'w1:p1' }] }) });
+    assert.equal(w.agent().status, 'retired');
+    assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
+    assert.equal(JSON.parse(w.db.prepare("SELECT data FROM events WHERE type = 'agent_retired'").get().data).reason, reason);
+  }
 });
 
 test('desiredFor: each agent carries its configured channels (ord, then id); observed ones are never sent', () => {
@@ -915,7 +1197,7 @@ test('agent_changes register: an agent like adoption, bound to the pane, reporti
   const d = w.model.desiredFor(w.office.id);
   assert.equal(d.agents.find((x) => x.id === a.id).reports_to, w.cio.principal_id);
   assert.equal(d.agents.find((x) => x.id === w.cio.id).reports_to, null);
-  assert.deepEqual(d.bindings[a.id], { pane_id: 'w8:p1' });
+  assert.deepEqual(d.bindings[a.id], { pane_id: 'w8:p1', terminal_id: 't1' });
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.reports_to.name, 'CIO');
 });
 
@@ -987,7 +1269,7 @@ test('agent_changes register without a manager: into an accepted space where the
     [w.space.work, w.office.id, 'omp', 'omp', '/home/alice/notes', 'notes', 'S2', null, 0]);
   assert.deepEqual(w.after(seq).filter((e) => e.type === 'adopted' || e.type === 'reports_to_changed').map((e) => [e.type, e.data.pane_id, e.data.by, e.data.reason]),
     [['adopted', 'w2:p1', 'node', 'seen']]);
-  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[a.id], { pane_id: 'w2:p1' });
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[a.id], { pane_id: 'w2:p1', terminal_id: 't1' });
 });
 
 test('agent_changes register: two agents in one worktree (two sessions) become name and name-2; resent after the desired race, nothing new', () => {
@@ -1138,7 +1420,7 @@ test('agent_changes register: a name or label longer than rostr allows is cut, a
   const [a, b] = w.live().filter((x) => x.name.startsWith('n'));
   assert.deepEqual([a.name, b.name], ['n'.repeat(64), `${'n'.repeat(62)}-2`]);
   assert.deepEqual([a.workspace_label, b.workspace_label], ['L'.repeat(64), 'L'.repeat(64)]);
-  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[b.id], { pane_id: 'w8:p2' });
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[b.id], { pane_id: 'w8:p2', terminal_id: 't1' });
   const live = w.live().length;
   w.changes([item('w8:p1'), item('w8:p2')], [w.inst(), pane('w8:p1', a.id), pane('w8:p2', b.id)]);   // the node's next pass: nothing left to register
   assert.equal(w.live().length, live);

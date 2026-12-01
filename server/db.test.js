@@ -64,6 +64,10 @@ test('migration: older databases gain agent metadata and node columns on open, r
   db.exec('ALTER TABLE agents DROP COLUMN reports_to'); // the agents table as released before the column
   db.exec('ALTER TABLE agents DROP COLUMN artifacts');
   db.exec('ALTER TABLE agents DROP COLUMN expires_at');
+  for (const col of ['sleep_after', 'asleep_at', 'idle_since', 'sleep_reason', 'sleep_terminal_id', 'last_wake_at', 'sleep_activity_at']) {
+    db.exec(`ALTER TABLE agents DROP COLUMN ${col}`);
+  }
+  db.exec('DROP TABLE settings');
   db.exec('ALTER TABLE instances DROP COLUMN links');
   db.exec('ALTER TABLE instances DROP COLUMN inference');
   db.exec('ALTER TABLE nodes DROP COLUMN may_sleep');
@@ -75,11 +79,23 @@ test('migration: older databases gain agent metadata and node columns on open, r
   db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, profile, cwd, principal_id, created_at)
     VALUES ('a', 's', 'cio', 'omp', 'n', 'omp', '/a', 'a', 'now')`).run();
   db.prepare("INSERT INTO instances (node_id, pane_id, address, agent_id, session_id, observed_at) VALUES ('n', 'w1:p1', '{}', 'a', 'S1', 'now')").run();
+  const workedAt = '2026-11-15T10:00:00.000Z';
+  const status = db.prepare("INSERT INTO events (at, agent_id, actor_id, type, data) VALUES (?, 'a', 'n', 'status_changed', ?)");
+  status.run('2026-11-15T09:59:00.000Z', '{"old":"idle","new":"working"}');
+  status.run(workedAt, '{"old":"working","new":"done"}');
+  const activityAt = '2026-11-15T10:01:00.000Z';
+  status.run(activityAt, '{"old":"done","new":"idle"}');
   assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('agents') WHERE name = 'reports_to'").get().n, 0);
   db.close();
   db = openDb(file);
   assert.deepEqual(db.prepare("SELECT name, reports_to, artifacts, expires_at FROM agents WHERE id = 'a'").get(),
     { name: 'cio', reports_to: null, artifacts: '[]', expires_at: null });
+  assert.deepEqual(db.prepare(`SELECT sleep_after, asleep_at, idle_since, sleep_reason, sleep_terminal_id, last_wake_at, sleep_activity_at
+    FROM agents WHERE id = 'a'`).get(), {
+    sleep_after: null, asleep_at: null, idle_since: null, sleep_reason: null, sleep_terminal_id: null, last_wake_at: null, sleep_activity_at: activityAt,
+  });
+  db.prepare("INSERT INTO settings (key, value) VALUES ('sleep_after', '24h')").run();
+  db.prepare('DELETE FROM events').run();
   assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('instances') WHERE name = 'links'").get().n, 1);
   assert.equal(db.prepare("SELECT may_sleep FROM nodes WHERE id = 'n'").get().may_sleep, 0);
   assert.deepEqual(db.prepare("SELECT pane_id, session_id, inference FROM instances WHERE agent_id = 'a'").get(),
@@ -98,5 +114,7 @@ test('migration: older databases gain agent metadata and node columns on open, r
   assert.equal(db.prepare("SELECT artifacts FROM agents WHERE id = 'a'").get().artifacts, artifacts);
   assert.equal(db.prepare("SELECT expires_at FROM agents WHERE id = 'a'").get().expires_at, expiresAt);
   assert.equal(db.prepare("SELECT inference FROM instances WHERE agent_id = 'a'").get().inference, inference);
+  assert.equal(db.prepare("SELECT sleep_activity_at FROM agents WHERE id = 'a'").get().sleep_activity_at, activityAt);
+  assert.equal(db.prepare("SELECT value FROM settings WHERE key = 'sleep_after'").get().value, '24h');
   db.close();
 });

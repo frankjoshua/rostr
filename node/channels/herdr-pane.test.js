@@ -53,6 +53,13 @@ test('validate: every field is a required non-empty string', () => {
     assert.throws(() => herdrPane.validate({ ...CONFIG, [f]: '' }), new RegExp(f));
     assert.throws(() => herdrPane.validate({ ...CONFIG, [f]: 7 }), new RegExp(f));
   }
+
+  const asleep = { ...CONFIG, herdr_name: null };
+  herdrPane.validate(asleep);
+  const { commands } = herdrPane.display(asleep, { node: { name: 'workstation' } });
+  assert.equal(commands.prompt, undefined);
+  assert.deepEqual(commands.send_text, ['herdr', 'pane', 'send-text', 'w25:p4', '<text>']);
+  assert.deepEqual(commands.submit, ['herdr', 'pane', 'send-keys', 'w25:p4', 'enter']);
 });
 
 test('validate: rejects non-objects', () => {

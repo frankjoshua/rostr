@@ -40,13 +40,13 @@ test('observe maps herdr lists to the reconcile observed shape; panes carry thei
   ]);
   assert.deepEqual(observed, [
     { pane_id: 'w1:p1', workspace_id: 'w1', workspace_label: 'cio', checkout_path: null, repo_root: null, tokens: W1_TOKENS, tab_id: 'w1:t1', terminal_id: 't7',
-      cwd: '/home/alice/agents/CIO', kind: null, agent_name: null, agent_status: null, session_id: null },
+      focused: false, cwd: '/home/alice/agents/CIO', kind: null, agent_name: null, agent_status: null, session_id: null },
     { pane_id: 'w1:p2', workspace_id: 'w1', workspace_label: 'cio', checkout_path: null, repo_root: null, tokens: P2_TOKENS, tab_id: 'w1:t1', terminal_id: 't8',
-      cwd: '/home/alice/agents/CIO', kind: 'omp', agent_name: 'cio', agent_status: 'working', session_id: 'S-omp-1' },
+      focused: true, cwd: '/home/alice/agents/CIO', kind: 'omp', agent_name: 'cio', agent_status: 'working', session_id: 'S-omp-1' },
     { pane_id: 'w2:p1', workspace_id: 'w2', workspace_label: 'scratch', checkout_path: null, repo_root: null, tokens: [], tab_id: 'w2:t1', terminal_id: 't9',
-      cwd: '/tmp', kind: 'gemini', agent_name: null, agent_status: 'idle', session_id: null },
+      focused: false, cwd: '/tmp', kind: 'gemini', agent_name: null, agent_status: 'idle', session_id: null },
     { pane_id: 'w3:p1', workspace_id: 'w3', workspace_label: 'CIO-7', checkout_path: '/home/alice/.herdr/worktrees/app/w7', repo_root: '/home/alice/src/app', tokens: [],
-      tab_id: 'w3:t1', terminal_id: 't10', cwd: '/home/alice/.herdr/worktrees/app/w7', kind: null, agent_name: null, agent_status: null, session_id: null },
+      tab_id: 'w3:t1', terminal_id: 't10', focused: false, cwd: '/home/alice/.herdr/worktrees/app/w7', kind: null, agent_name: null, agent_status: null, session_id: null },
   ]);
 });
 

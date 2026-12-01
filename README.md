@@ -43,9 +43,11 @@ flowchart LR
   in herdr that rostr does not know yet is registered as an agent on that computer (a worktree's agent
   reporting to the agent the worktree belongs to). It comes back after herdr restarts like any other, but
   quitting it (or its pane dying) retires it: it was yours to start, so it is yours to end.
+- **Sleep and wake.** With auto-sleep enabled, idle omp agents can give up their process memory while keeping
+  their pane and session. Type into the pane or use `rostr agent wake` to bring one back.
 - **Address book.** `GET /v1/agents/:ref/contact` returns every channel of an agent with its state
-  and, for herdr panes, runnable commands (`herdr agent prompt …`; for another computer the whole command
-  is one quoted argument of `ssh <target>`).
+  and, for herdr panes, runnable commands (`herdr agent prompt …` when awake, pane commands when asleep).
+  For another computer the whole command is one quoted argument of `ssh <target>`.
 - **Channels.** A channel type is a plug-in on the client. `herdr-pane` is observed (the agent's
   current pane). `buzz` is configured: the node runs a [herdr-buzz](https://github.com/frankjoshua/herdr-buzz)
   bridge on the agent's pane, keeps it attached across restarts and relaunches, and reports its state. It
@@ -70,6 +72,7 @@ flowchart LR
   computers, copyable herdr commands, each agent's full `GET /v1/agents/:id` record as copyable JSON and the live event stream.
   The **Schedules** view groups records by definition location, with scheduler/location/search/attention filters,
   evidence-aware state labels and copyable details. Paste a token, or open through `tailscale serve` to sign in.
+  The page also shows the server-wide auto-sleep setting and lists asleep agents and their sleep details.
   A link ending in `#token=<token>` signs in with that token: the fragment is never sent to the server, the page
   removes it from the address bar at once and asks before replacing a different token stored in the browser.
   The page calls the API relative to its own address, so it also works under a path prefix behind a proxy (open
@@ -79,6 +82,7 @@ flowchart LR
 
 Use Node.js 22.13 or newer (or Docker) for the server, and herdr ≥ 0.8.2 plus Node.js 22.13 or newer on each
 computer that runs agents. The server can run anywhere the computers can reach; one computer can do both.
+Nodes that put omp agents to sleep require Node.js 22.15 or newer.
 
 ### 1. Run the server (once)
 
@@ -209,9 +213,9 @@ npx skills add ~/rostr --skill rostr -g -y
 
 ## CLI
 
-`bin/rostr` is a thin client of the REST API: `me`, `get`, `contact`, `agents`, `usage`, `schedules`,
-`agent show|add|edit|retire`, `schedule show|add|edit|rm`, `adopt`, `channel add|rm`, `space add`, `node add`,
-`principal add|tailscale`, `token create|rm`, `grant add|rm`.
+`bin/rostr` is a thin client of the REST API: `me`, `get`, `contact`, `agents`, `usage`, `schedules`, `sleep-after`,
+`agent show|add|edit|retire|wake`, `schedule show|add|edit|rm`, `adopt`, `channel add|rm`, `space add`,
+`node add`, `principal add|tailscale`, `token create|rm`, `grant add|rm`.
 It takes `ROSTR_URL` and `ROSTR_TOKEN` from the environment; when `ROSTR_URL` is unset, from `KEY=VALUE` lines in
 `~/.config/rostr/cli.env` (`$XDG_CONFIG_HOME/rostr/cli.env`; only those two keys, quotes stripped, the
 environment wins per key), so scripts and agents need no exported secret. The file holds a token, so create it
@@ -226,6 +230,9 @@ id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr 
 `rostr agent add|edit … --artifacts '<json array>'` stores artifact pointers with flexible metadata; `[]` clears the list.
 `rostr agent add|edit … --expires <ISO timestamp>` sets an expiration date; `--expires none` clears it.
 `adopt --expires …` can give an existing pane the same deadline. Lists, details and JSON show `expires_at`.
+`rostr sleep-after [duration|off]` reads or sets the global policy; `rostr agent edit <ref> --sleep-after
+<duration>|never|default` overrides it for one agent. `rostr agents --status asleep` finds sleepers; `rostr
+agent wake <ref>` wakes one without sending a message.
 `rostr schedules` lists inventory; `rostr schedule show <id>` shows one record. `schedule add|edit --config '<json object>'`
 registers or updates rostr's record only, not a cron entry or timer, and `schedule rm <id>` removes only that
 record. See [Schedules](#schedules).
@@ -249,6 +256,7 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 |---|---|
 | `GET /v1/me`, `GET/POST /v1/spaces` | the caller; spaces |
 | `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name); `reports_to` is set on create, PUT or PATCH |
+| `GET/PUT /v1/settings/sleep-after`, `POST /v1/agents/:ref/wake` | read or set the global sleep policy; wake one agent |
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
@@ -300,6 +308,38 @@ identity cannot be verified are not closed automatically; cleanup failures are r
 Other panes and shared workspaces stay intact. Expiration requires an updated client on that computer.
 Large cleanup batches keep processing herdr events and configuration updates between agents.
 
+**Idle sleep.** `rostr sleep-after` prints the server setting. Set it with `rostr sleep-after 24h`
+(also `90m`, `3d`, or any positive whole number followed by `s`, `m`, `h` or `d`). Settings reach connected
+nodes by the next pass without a restart. A signed-in caller can read the policy; changing it requires the
+bootstrap server owner with manage scope or operator access on every space. Agent-only and node-only grants
+do not qualify.
+
+The default is `off`: it stops new sleeps everywhere, including agents with their own durations. When the global
+setting is on, an agent may use its own duration, `never` to opt out, or `default` to inherit. Changes to the
+policy do not automatically wake agents already asleep. In the API use `{"sleep_after":null}` for global `off`
+or agent `default`. Agent create, PUT and PATCH accept the per-agent field; PATCH omission leaves it alone and
+PUT omission resets it to the default.
+
+Only enabled, unexpired **omp** agents in verified, unfocused panes can sleep. They need resume enabled and a
+recorded session that matches the pane. A configured Buzz channel or a running background job prevents sleep.
+The agent must be `idle` or `done`, with enough time elapsed since its latest live status change, session-file
+write or wake (its creation time if none is known). Focused, working, blocked, exited and unknown panes and other
+agent kinds do not sleep. rostr records the decision and detaches configured channels before ending omp. It
+keeps the pane, name, session, bindings and channel configuration. Restarts restore the sleep screen, not omp.
+
+Type or paste into the sleep screen and press Enter, or press Enter alone. The screen waits one second after
+Enter without further input so a multiline paste can arrive whole. The node only forwards what was typed
+into that pane, as the first message of the resumed session; it does not send a prompt of its own. This wake
+works with the server unreachable. For remote contact, confirm the sleep screen is still running in the
+foreground before using `send_text` or `submit` from `rostr contact`; never send raw input to an unverified
+pane. An operator can instead use `rostr agent wake`, wait for the live omp agent, and use normal `herdr agent
+prompt`. Wake is a no-op if already awake and does not enable a disabled agent. `Ctrl-D` does not close a valid
+sleep screen. Wake the agent before changing its node, kind or folder, disabling resume, or adding a Buzz channel.
+
+Expiry still closes the verified pane and retires the agent; disabling still means do not launch.
+Conflicts are not resolved automatically. Agent views include `sleep_after`, `asleep_at`, `idle_since`,
+`sleep_reason` and `last_wake_at`. The event log records `slept` (`idle <duration>`), `woke` (`input`,
+`operator`, `activity` or `policy_changed`) and `sleep_after_changed` (old and new global policy).
 
 **Links.** Agent views carry `links`: name → URL, the `[links]` templates of the agent's node filled for its bound
 pane (e.g. `web` → a web terminal on that pane; see [Configuration](#configuration)), `{}` when it has no bound pane.
@@ -572,6 +612,9 @@ overwriting or clearing one). A compromised node token can therefore add agents 
 computer within those spaces, but never elsewhere. Placing an agent on a computer needs
 `operator` on the space and ownership of (or `operator` on) the node, and the computer's own
 `accepted_spaces` is final: the server cannot make a computer run agents for a space it did not accept.
+With auto-sleep enabled, a node can also request sleep for an eligible agent it runs, or report that an
+agent woke on that computer. The server rechecks the report before recording sleep. The node cannot change
+the global policy; it gets the current value in its desired state.
 
 **What rostr doesn't hold, and why.** rostr isn't a transcript store: it keeps no conversations, outputs or
 messages, because that isn't its job, not as a privacy rule. Short display text that plugins put in herdr

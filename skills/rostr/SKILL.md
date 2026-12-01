@@ -32,9 +32,10 @@ the README of a rostr checkout (`~/development/workspace/rostr` on this machine)
 ## Statuses
 
 `idle` ready for input; `working`; `blocked` a question or permission prompt is waiting for a person; `done`
-finished in the background, not yet looked at; `exited` the program ended, pane still open; `unknown` herdr
-cannot tell; `missing` should run, no pane yet; `disabled`; `retired`; `node_offline`. Node state: `stale`
-after 90 s of silence, `offline` after 10 min; a node with `may_sleep = true` (a laptop) is neither while away.
+finished in the background, not yet looked at; `asleep` the omp session is saved and the pane can wake it;
+`exited` the program ended, pane still open; `unknown` herdr cannot tell; `missing` should run, no pane yet;
+`disabled`; `retired`; `node_offline`. Node state: `stale` after 90 s of silence, `offline` after 10 min; a
+node with `may_sleep = true` (a laptop) is neither while away.
 
 Model and effort (`inference` in `agent show --json`) are the last values the main session reported, not a
 promise about the next turn. A missing value is unknown, not off; only an explicit `off` means off.
@@ -56,6 +57,11 @@ command, replacing `<text>` and nothing else. When the computer has an ssh targe
 one quoted `ssh` argument, so the text must not contain a single quote; reword it. On that computer you may run
 the inner `herdr agent prompt <name> '<text>'` directly (a single quote is then written `'\''`). Do not guess
 pane ids or herdr names, and do not type into panes you were not asked to touch.
+
+An `asleep` agent may be waiting for its sleep screen, especially after a restart. Use `send_text` and `submit`
+only after verifying the sleep screen is still in the foreground of that pane; never type raw input into a
+shell. When you can't verify it, use `rostr agent wake`, wait for omp, then use normal `herdr agent prompt`.
+Typing directly into a visible sleep screen and pressing Enter also works while the server is unreachable.
 
 `contact` errors: `404` unknown or not visible, exit 2 missing `member`, `409 no_channel` nothing usable now.
 
@@ -81,6 +87,15 @@ computer within seconds. Side effects:
   and registers it sets an expiry on it (expected finish plus a margin) and extends it if the job runs long.
   Do not add one to agents an owner started or to long-running agents, and do not infer a date from a parent,
   status, tags or who authenticated the request.
+- `rostr sleep-after` reads the server-wide policy. `rostr sleep-after 24h` sets it; `off` stops new sleeps
+  including per-agent overrides. Changing the global setting needs the bootstrap server owner with manage
+  scope or operator access on every space. Agent-only or node-only grants do not qualify.
+- Only idle or done omp agents in verified, unfocused panes with a resumable session auto-sleep. A configured
+  Buzz channel or a running background job prevents sleep. `agent edit --sleep-after <duration>` overrides
+  the default, `never` opts out, `default` inherits. Policy changes do not wake sleepers.
+  `rostr agents --status asleep` lists them; `rostr agent wake <ref>` wakes one without a message and needs
+  operator access on that agent. Wake before changing its kind, node or folder, disabling resume, or adding
+  a Buzz channel. Expiry still retires the sleeper; wake does not enable a disabled agent.
 
 What herdr actions do to records:
 
@@ -88,7 +103,8 @@ What herdr actions do to records:
 - Agents the client registered by itself (started by hand in herdr) are retired when they quit. Added or
   adopted agents that quit in an open pane are relaunched there after a 20 s hold, so a person can restart
   them by hand first.
-- Nothing that happens while the client is down counts as a decision; restarts bring every agent back.
+- Nothing that happens while the client is down counts as a decision; restarts restore sleep screens for
+  asleep agents and otherwise bring back agents that should run.
 
 ## Schedules
 

@@ -7,14 +7,17 @@ const { LINK_NAME_RE, MAX_LINKS, startsHttp } = require('../../shared/links');
 const { cleanTokens } = require('../../shared/tokens');
 const { cleanInference, inferenceIdentity } = require('../../shared/inference');
 const { cleanCwd, cleanSession } = require('../../shared/clean');
+const { parseSleepAfter, sleepDelay, idleSince } = require('../../shared/sleep');
 
 const MISSING_MS = 300_000;
 const CHANNEL_GRACE_MS = 300_000;
 const REFUSED_WINDOW_MS = 3600_000;
-const STATUSES = new Set(['idle', 'working', 'blocked', 'done', 'exited', 'unknown']);
-const UP = new Set(['idle', 'working', 'blocked', 'done', 'unknown']);
+const STATUSES = new Set(['idle', 'working', 'blocked', 'done', 'exited', 'unknown', 'asleep']);
+const LIVE = new Set(['idle', 'working', 'blocked', 'done']);
+const UP = new Set([...LIVE, 'unknown']);
 const RESULT_TYPES = new Set(['launched', 'resumed', 'launch_failed', 'launch_refused', 'renamed', 'relabeled', 'exited', 'expire_failed']);
 const CONFIGURED_STATES = new Set(['attached', 'detached', 'failed']);
+const NODE_WAKE_REASONS = new Set(['input', 'activity', 'policy_changed']);
 // Events that carry a channel's settings, an address or an attach reason, and what is left of their data for a caller
 // who may see the agent but not contact it: enough to know what changed and refetch.
 const CHANNEL_EVENTS = new Set(['channel_added', 'channel_changed', 'channel_removed', 'channel_attached', 'channel_detached',
@@ -26,6 +29,14 @@ const MAX_VERSION_CHARS = 64;
 const parse = (s) => (s == null ? null : JSON.parse(s));
 const list = (v) => (Array.isArray(v) ? v : []);
 const str = (v) => (typeof v === 'string' && v ? v : null);
+
+function sessionMtime(value, at) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) return null;
+  const timestamp = Date.parse(value);
+  const iso = Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+  // Ignore future values rather than repeatedly advancing activity on resends while waiting for the clock to catch up.
+  return iso && iso <= at && iso.slice(0, 19) === value.slice(0, 19) ? iso : null;
+}
 const MAX_LINK_CHARS = 2048;
 // An instance's links as stored (JSON text, null for none): an object of at most 8 named http(s) URLs. A bad entry is
 // dropped; more than 8 drops them all. Never fails the report.
@@ -83,6 +94,7 @@ function healthRules({ nodes, agents, refused, channels = [] }, nowMs) {
   }
   const seen = new Set();
   for (const r of refused) {
+    if (agentById.get(r.agent_id)?.status === 'asleep') continue;
     if (seen.has(r.agent_id)) continue;
     seen.add(r.agent_id);
     add('degraded', 'launch_refused', nodeById.get(r.node_id), agentById.get(r.agent_id) || { id: r.agent_id, name: null });
@@ -105,6 +117,8 @@ function nodesModel(ctx) {
   const { db, now, clock, m } = ctx;
   const callerId = (caller) => caller.principal.id;
   const liveAgentsOn = (nodeId) => db.prepare('SELECT * FROM agents WHERE node_id = ? AND retired_at IS NULL ORDER BY id').all(nodeId);
+  const markActivity = db.prepare('UPDATE agents SET sleep_activity_at = ? WHERE id = ?');
+  const configuredBuzz = db.prepare("SELECT 1 FROM channels WHERE agent_id = ? AND source = 'configured' AND type = 'buzz'");
 
   function createNode(caller, body = {}) {
     if (caller.principal.type !== 'person') fail('forbidden', 'only a person can enrol a node');
@@ -127,6 +141,8 @@ function nodesModel(ctx) {
       db.prepare(`UPDATE nodes SET connected = 1, last_seen_at = ?, versions = ?, plugins = ?, profiles = ?, accepted_spaces = ?, may_sleep = ?,
         ssh_target = COALESCE(?, ssh_target) WHERE id = ?`).run(now(), JSON.stringify(versions), JSON.stringify(list(hello.plugins).map(String)),
         JSON.stringify(list(hello.profiles).map(String)), JSON.stringify(spaceIds), hello.may_sleep === true ? 1 : 0, str(hello.ssh_target), nodeId);
+      // A hello alone cannot confirm that a pane kept its foreground program across a reconnect.
+      db.prepare("UPDATE channels SET verified_at = NULL WHERE node_id = ? AND source = 'observed' AND type = 'herdr-pane'").run(nodeId);
       m.append({ type: 'node_connected', actor_id: nodeId, node_id: nodeId,
         data: { versions, last_revision: Number.isSafeInteger(hello.last_revision) ? hello.last_revision : null } });
     });
@@ -150,11 +166,17 @@ function nodesModel(ctx) {
     const rows = liveAgentsOn(nodeId);
     const ids = new Set(rows.map((r) => r.id));
     const bindings = {};
-    for (const i of db.prepare('SELECT agent_id, pane_id FROM instances WHERE node_id = ? AND agent_id IS NOT NULL ORDER BY pane_id').all(nodeId)) {
-      if (ids.has(i.agent_id) && !bindings[i.agent_id]) bindings[i.agent_id] = { pane_id: i.pane_id };
+    for (const i of db.prepare(`SELECT agent_id, pane_id, json_extract(address, '$.terminal_id') terminal_id FROM instances
+      WHERE node_id = ? AND agent_id IS NOT NULL ORDER BY pane_id`).all(nodeId)) {
+      if (ids.has(i.agent_id) && !bindings[i.agent_id]) {
+        bindings[i.agent_id] = { pane_id: i.pane_id, ...(str(i.terminal_id) && { terminal_id: i.terminal_id }) };
+      }
     }
     const revision = desiredRevision(nodeId);
-    return { revision, agents: rows.map((r) => ({ ...m.desiredRow(r), channels: m.desiredChannels(r.id) })), bindings };
+    return { revision, ...m.getSleepSettings(), bindings, agents: rows.map((r) => ({
+      ...m.desiredRow(r), sleep_terminal_id: r.sleep_terminal_id, last_active_at: r.sleep_activity_at,
+      created_at: r.created_at, channels: m.desiredChannels(r.id),
+    })) };
   }
 
   function applyReport(nodeId, report = {}) {
@@ -164,22 +186,24 @@ function nodesModel(ctx) {
       pane_id: i.pane_id, address: isConfig(i.address) ? i.address : {}, workspace_label: str(i.workspace_label),
       cwd: str(i.cwd), kind: str(i.kind), herdr_name: str(i.herdr_name), status: STATUSES.has(i.status) ? i.status : 'unknown',
       session_id: cleanSession(i.session_id), agent_id: own(i.agent_id), links: storedLinks(i.links), tokens: storedTokens(i.tokens),
+      focused: i.focused, session_mtime: i.session_mtime,
       inference: own(i.agent_id) && cleanSession(i.session_id) && i.kind === agents.get(i.agent_id).kind
         ? storedInference(i.inference) : null,
     }));
     const conflicts = list(report.conflicts).filter((c) => own(c?.agent_id) && Array.isArray(c.pane_ids))
       .map((c) => ({ agent_id: c.agent_id, pane_ids: c.pane_ids.map(String) }));
-    const usage = m.tx(() => {
+    const { usage, activityChanged } = m.tx(() => {
       // Registers only from a report built on the node's current desired state (before this report's own writes):
       // one built before the node received an agent registered from an earlier report still shows its pane unbound.
-      const current = Number.isInteger(report.revision) && report.revision >= desiredRevision(nodeId);
+      const revision = desiredRevision(nodeId);
+      const current = Number.isInteger(report.revision) && report.revision >= revision;
       const at = now();
       const event = (type, agentId, data) => m.append({ type, actor_id: nodeId, node_id: nodeId, agent_id: agentId,
         space_id: agentId ? agents.get(agentId).space_id : null, data });
-      const previousConflicts = parse(m.nodeRow(nodeId).conflicts);
+      const node = m.nodeRow(nodeId);
       db.prepare('UPDATE nodes SET last_seen_at = ?, conflicts = ? WHERE id = ?').run(at, JSON.stringify(conflicts), nodeId);
-      recordConflicts(previousConflicts, conflicts, event);
-      replaceInstances(nodeId, agents, instances, at, event);
+      recordConflicts(parse(node.conflicts), conflicts, event);
+      const { previous, activityChanged } = replaceInstances(nodeId, agents, instances, conflicts, at, event);
       const channels = list(report.channels).filter(isObject);
       replaceObservedChannels(nodeId, agents, channels.filter((c) => c.source === 'observed'), at, event);
       applyConfiguredChannels(nodeId, agents, channels.filter((c) => c.source === 'configured'), at, event);
@@ -187,9 +211,69 @@ function nodesModel(ctx) {
       recordResults(nodeId, list(report.results), own, event);
       applyChannelChanges(nodeId, agents, list(report.channel_changes), at, event);
       applyAgentChanges(nodeId, list(report.agent_changes), current);
-      return m.recordUsage(nodeId, agents, list(report.usage));
+      applyWakeRequests(nodeId, agents, list(report.wake_requests));
+      if (report.revision === revision) applySleepRequests(node, agents, list(report.sleep_requests), { instances, previous, conflicts, at, event });
+      return { usage: m.recordUsage(nodeId, agents, list(report.usage)), activityChanged };
     });
     if (usage) m.publishUsage(usage); // after the commit, like events
+    return activityChanged;
+  }
+
+  function applyWakeRequests(nodeId, agents, requests) {
+    for (const request of requests) {
+      if (!agents.has(request?.agent_id) || !NODE_WAKE_REASONS.has(request.reason)) continue;
+      const row = m.agentRow(request.agent_id);
+      if (!row.retired_at && row.asleep_at && row.asleep_at === request.asleep_at) m.wakeRow(row, nodeId, request.reason);
+    }
+  }
+
+  function applySleepRequests(node, agents, requests, { instances, previous, conflicts, at, event }) {
+    if (!requests.length || !node.connected) return;
+    const global = m.getSleepSettings().sleep_after;
+    if (global === null) return;
+    const panes = new Map();
+    const agentClaims = new Map(), terminalClaims = new Map(), sessionClaims = new Map();
+    const count = (counts, key) => { if (key) counts.set(key, (counts.get(key) || 0) + 1); };
+    for (const pane of instances) {
+      panes.set(pane.pane_id, panes.has(pane.pane_id) ? null : pane);
+      count(agentClaims, pane.agent_id);
+      count(terminalClaims, str(pane.address.terminal_id));
+      count(sessionClaims, pane.session_id);
+    }
+    const desiredSessions = new Map();
+    for (const row of agents.values()) count(desiredSessions, row.session_id);
+    const conflicted = new Set(conflicts.map((c) => c.agent_id));
+    const conflictPanes = new Set(conflicts.flatMap((c) => c.pane_ids));
+    const accepted = new Set(parse(node.accepted_spaces));
+    const nowMs = Date.parse(at);
+    for (const request of requests) {
+      const known = agents.get(request?.agent_id);
+      if (!known || request.revision !== known.revision || !str(request.pane_id) || !str(request.terminal_id)) continue;
+      // Reload after this report's writes: the validation must see the latest activity, session and retirement.
+      const row = m.agentRow(request.agent_id);
+      if (row.retired_at || row.asleep_at || row.kind !== 'omp' || !row.enabled || !row.resume || !row.session_id || !accepted.has(row.space_id)
+        || (row.expires_at && Date.parse(row.expires_at) <= nowMs) || row.revision !== request.revision) continue;
+      const delay = sleepDelay(global, row.sleep_after);
+      if (!delay || delay !== request.sleep_after) continue;
+      const since = idleSince({ last_active_at: row.sleep_activity_at, last_wake_at: row.last_wake_at, created_at: row.created_at });
+      if (!(nowMs - Date.parse(since) >= parseSleepAfter(delay))) continue;
+
+      // A report confirms an existing binding, not a claim on an arbitrary idle pane.
+      const pane = panes.get(request.pane_id);
+      const before = previous.get(row.id);
+      if (!pane || pane.agent_id !== row.id || pane.kind !== row.kind || cleanCwd(pane.cwd) !== row.cwd || pane.session_id !== row.session_id
+        || (pane.status !== 'idle' && pane.status !== 'done') || pane.focused !== false
+        || pane.address.terminal_id !== request.terminal_id || before?.pane_id !== pane.pane_id
+        || parse(before.address).terminal_id !== request.terminal_id
+        || conflicted.has(row.id) || conflictPanes.has(pane.pane_id)
+        || agentClaims.get(row.id) !== 1 || terminalClaims.get(request.terminal_id) !== 1) continue;
+      if (sessionClaims.get(row.session_id) !== 1 || desiredSessions.get(row.session_id) !== 1 || configuredBuzz.get(row.id)) continue;
+
+      const reason = `idle ${delay}`;
+      db.prepare(`UPDATE agents SET asleep_at = ?, idle_since = ?, sleep_reason = ?, sleep_terminal_id = ?, revision = ? WHERE id = ?`)
+        .run(at, since, reason, request.terminal_id, m.nextRevision(), row.id);
+      event('slept', row.id, { reason });
+    }
   }
 
   // What a node registers and retires by itself (its [register] setting, worktree removals, panes closed by hand,
@@ -215,7 +299,9 @@ function nodesModel(ctx) {
         m.setReportsTo(agent, target.principal_id, nodeId, { by: 'node', reason: 'worktree' });
       } else if (c.op === 'retire' && (c.reason === 'pane_closed' || c.reason === 'exited')) {
         const agent = liveOwn(c.agent_id);
-        if (agent && str(c.pane_id) && (c.reason === 'pane_closed' || !agent.relaunch_on_exit)) m.retireRow(agent, nodeId, { by: 'node', reason: c.reason, pane_id: c.pane_id });
+        if (agent && str(c.pane_id) && (c.reason === 'pane_closed' || (!agent.relaunch_on_exit && !agent.asleep_at))) {
+          m.retireRow(agent, nodeId, { by: 'node', reason: c.reason, pane_id: c.pane_id });
+        }
       } else if (c.op === 'retire' && c.reason !== 'expired') {
         const agent = liveOwn(c.agent_id);
         const root = cleanCwd(c.checkout_path);
@@ -255,7 +341,7 @@ function nodesModel(ctx) {
     const plugins = new Set(parse(m.nodeRow(nodeId).plugins) || []);
     for (const c of changes) {
       const agent = agents.get(c?.agent_id);
-      if (!agent) continue;
+      if (!agent || agent.asleep_at) continue;
       if (c.op === 'add' && isChannelType(c.type) && plugins.has(c.type) && isConfig(c.config)) {
         if (db.prepare("SELECT 1 FROM channels WHERE agent_id = ? AND type = ? AND source = 'configured'").get(agent.id, c.type)) continue;
         const id = uuidv7();
@@ -303,12 +389,13 @@ function nodesModel(ctx) {
     for (const c of current) if (before.get(c.agent_id) !== JSON.stringify(c.pane_ids)) event('conflict', c.agent_id, c);
   }
 
-  function replaceInstances(nodeId, agents, instances, at, event) {
+  function replaceInstances(nodeId, agents, instances, conflicts, at, event) {
     const old = db.prepare('SELECT * FROM instances WHERE node_id = ?').all(nodeId);
     const untrackedBefore = new Set(old.filter((i) => i.kind && !i.agent_id).map((i) => i.pane_id));
     const byAgent = (rows) => new Map(rows.filter((i) => i.agent_id).map((i) => [i.agent_id, i]));
     const oldByAgent = byAgent(old);
-    const newByAgent = byAgent([...instances].reverse()); // first instance wins when two claim one agent
+    const newByAgent = new Map();
+    const ambiguous = new Set(conflicts.map((c) => c.agent_id));
     db.prepare('DELETE FROM instances WHERE node_id = ?').run(nodeId);
     const insert = db.prepare(`INSERT INTO instances (node_id, pane_id, address, workspace_label, cwd, kind, herdr_name, status, session_id, agent_id, observed_at, links, tokens, inference)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -316,17 +403,36 @@ function nodesModel(ctx) {
     for (const i of instances) {
       if (seen.has(i.pane_id)) continue;
       seen.add(i.pane_id);
+      if (i.agent_id) {
+        if (newByAgent.has(i.agent_id)) ambiguous.add(i.agent_id);
+        else newByAgent.set(i.agent_id, i);
+      }
       insert.run(nodeId, i.pane_id, JSON.stringify(i.address), i.workspace_label, i.cwd, i.kind, i.herdr_name, i.status, i.session_id, i.agent_id, at, i.links, i.tokens, i.inference);
       if (i.kind && !i.agent_id && !untrackedBefore.has(i.pane_id)) {
         event('untracked_seen', null, { pane_id: i.pane_id, kind: i.kind, herdr_name: i.herdr_name, cwd: i.cwd });
       }
     }
-    for (const id of agents.keys()) {
+    let activityChanged = false;
+    for (const [id, agent] of agents) {
       const before = oldByAgent.get(id);
       const after = newByAgent.get(id);
       const o = before ? before.status : 'missing';
       const n = after ? after.status : 'missing';
-      if (o !== n) event('status_changed', id, { old: o, new: n, pane_id: (after || before).pane_id });
+      let latest = agent.sleep_activity_at;
+      if (o !== n) {
+        event('status_changed', id, { old: o, new: n, pane_id: (after || before).pane_id });
+        if (((LIVE.has(o) && LIVE.has(n)) || o === 'working' || n === 'working') && (!latest || at > latest)) {
+          latest = at;
+          activityChanged = true;
+        }
+      }
+      if (after?.session_mtime && agent.kind === 'omp' && after.kind === agent.kind && LIVE.has(n)
+        && after.session_id && after.session_id === agent.session_id && cleanCwd(after.cwd) === agent.cwd && !ambiguous.has(id)) {
+        const mtime = sessionMtime(after.session_mtime, at);
+        if (mtime && mtime >= agent.created_at && (!latest || mtime > latest)) latest = mtime;
+      }
+      // Journal writes can arrive on every pass. Persist them for sleep validation without requesting another pass.
+      if (latest !== agent.sleep_activity_at) markActivity.run(latest, id);
       // Links or tokens that change while the agent stays bound (a pane move, or the node restarted with other [links]
       // templates); gaining or losing a pane already shows as status_changed.
       if (before && after && before.links !== after.links) event('links_changed', id, { old: parse(before.links) ?? {}, new: parse(after.links) ?? {}, pane_id: after.pane_id });
@@ -335,6 +441,7 @@ function nodesModel(ctx) {
         event('inference_changed', id, { old: parse(before.inference), new: parse(after.inference), pane_id: after.pane_id });
       }
     }
+    return { previous: oldByAgent, activityChanged };
   }
 
   // Observed channels: one row per (agent, type) per node, kept across reports so changes are visible.
@@ -392,8 +499,7 @@ function nodesModel(ctx) {
     }
   }
 
-  // The only agent column a node writes. A change bumps the revision so the node is pushed a
-  // desired state that carries the new session id.
+  // A change bumps the revision so the node gets the new session id.
   function recordSessions(agents, sessions, event) {
     for (const s of sessions) {
       const agent = agents.get(s?.agent_id);
@@ -445,8 +551,11 @@ function nodesModel(ctx) {
   function contact(caller, ref, type = null) {
     const row = m.resolveRef(caller, ref);
     if (!m.canDo(caller, 'contact', m.agentTarget(row))) fail('forbidden', 'contact on the agent required');
-    const status = agentStatus(row, nodeState(m.nodeRow(row.node_id), clock()), m.boundInstance(row));
-    const channels = m.channelEntries(row).filter((c) => !type || c.type === type);
+    const nowMs = clock();
+    const state = nodeState(m.nodeRow(row.node_id), nowMs);
+    const instance = m.boundInstance(row);
+    const status = agentStatus(row, state, instance);
+    const channels = m.channelEntries(row, { state, instance, nowMs }).filter((c) => !type || c.type === type);
     if (!channels.length) fail('no_channel', `agent has no ${type ? `${type} ` : ''}channel`, { status });
     return { agent: { id: row.id, name: row.name, space: m.spaceRow(row.space_id).slug }, status, channels };
   }
@@ -468,6 +577,7 @@ function nodesModel(ctx) {
   // untracked panes (the node's owner and holders of a grant on it, like the node's `untracked`), and channel
   // events, which everyone who sees the agent gets but only with their full data when they may contact it.
   function eventFor(caller, e) {
+    if (e.type === 'sleep_after_changed') return e;
     if (e.type === 'grant_issued' || e.type === 'grant_revoked') return grantEventVisible(caller, e) ? e : null;
     // channel_gone rows written before the event named its agent carry the agent in data only
     const agentId = e.agent_id ?? (e.type === 'channel_gone' ? e.data.agent_id : null);
@@ -514,10 +624,10 @@ function nodesModel(ctx) {
     // This runs without a credential, so the log is read only where a rule needs it (a missing agent; a running
     // one with a channel not attached), newest event first, stopping at the first match.
     const missingSince = db.prepare(`SELECT at FROM events WHERE agent_id = ?
-      AND type IN ('agent_created', 'adopted', 'agent_changed', 'status_changed') ORDER BY seq DESC LIMIT 1`);
-    // When the agent's instance last appeared: its latest status change out of missing or exited.
+      AND type IN ('agent_created', 'adopted', 'agent_changed', 'status_changed', 'woke') ORDER BY seq DESC LIMIT 1`);
+    // When the agent's running instance last appeared.
     const runningSince = db.prepare(`SELECT at FROM events WHERE agent_id = ? AND type = 'status_changed'
-      AND json_extract(data, '$.old') IN ('missing', 'exited') ORDER BY seq DESC LIMIT 1`);
+      AND json_extract(data, '$.old') IN ('missing', 'exited', 'asleep') ORDER BY seq DESC LIMIT 1`);
     const agents = db.prepare('SELECT * FROM agents WHERE retired_at IS NULL AND enabled = 1 ORDER BY name, id').all().map((a) => {
       const status = agentStatus(a, stateOf.get(a.node_id), m.boundInstance(a));
       return { id: a.id, name: a.name, node_id: a.node_id, status,

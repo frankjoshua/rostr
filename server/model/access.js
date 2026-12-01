@@ -1,6 +1,7 @@
 'use strict';
 const { createHash, randomBytes } = require('node:crypto');
 const { can, roleAllows } = require('../../shared/access');
+const { parseSleepAfter } = require('../../shared/sleep');
 const { uuidv7 } = require('../ids');
 const { fail } = require('./errors');
 
@@ -68,14 +69,37 @@ function accessModel(ctx) {
   const spaceView = (s) => ({ id: s.id, name: s.name, slug: s.slug, join_rules: parse(s.join_rules), created_at: s.created_at });
 
   // ponytail: "server owner" (may create spaces) is the person `init` created: the oldest person principal.
-  function isServerOwner(caller) {
+  function isServerOwner(caller, verb = null) {
     const first = db.prepare("SELECT id FROM principals WHERE type = 'person' ORDER BY created_at, id LIMIT 1").get();
-    return !!first && first.id === callerId(caller) && caller.subject.scope == null;
+    return !!first && first.id === callerId(caller) && (verb ? scopeAllows(caller, verb) : caller.subject.scope == null);
   }
   const isAnySpaceOwner = (caller) => db.prepare('SELECT id FROM spaces').all().some((s) => canDo(caller, 'admin', { space: s.id }));
   // A token's scope caps everything its principal may do, what it owns included.
   const scopeAllows = (caller, verb) => caller.subject.scope == null || roleAllows(caller.subject.scope, verb);
   const isNodeOwner = (caller, nodeId, verb = 'admin') => scopeAllows(caller, verb) && nodeRow(nodeId)?.owner_id === callerId(caller);
+
+  const readSleepAfter = db.prepare("SELECT value FROM settings WHERE key = 'sleep_after'");
+  const getSleepSettings = () => ({ sleep_after: readSleepAfter.get()?.value ?? null });
+
+  function setSleepSettings(caller, body) {
+    if (caller.principal.type === 'node' || (!isServerOwner(caller, 'manage') &&
+      !db.prepare('SELECT id FROM spaces').all().every((s) => canDo(caller, 'manage', { space: s.id })))) {
+      fail('forbidden', 'operator on every space required');
+    }
+    if (!body || !Object.hasOwn(body, 'sleep_after') || Object.keys(body).length !== 1
+      || (body.sleep_after !== null && parseSleepAfter(body.sleep_after) === null)) {
+      fail('bad_request', 'sleep_after must be a positive duration (e.g. 24h) or null');
+    }
+    const old = getSleepSettings().sleep_after;
+    const value = body.sleep_after;
+    if (value !== old) {
+      m.tx(() => {
+        db.prepare("INSERT INTO settings (key, value) VALUES ('sleep_after', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(value);
+        m.append({ type: 'sleep_after_changed', actor_id: callerId(caller), data: { old, new: value } });
+      });
+    }
+    return { sleep_after: value };
+  }
 
   function insertPrincipal(type, name, actorId, id = uuidv7()) {
     const p = { id, type, name, created_at: now(), disabled_at: null };
@@ -378,6 +402,7 @@ function accessModel(ctx) {
     canDo, scopeAllows, agentTarget, spaceRow, principalRow, nodeRow, isNodeOwner, roleAllows,
     insertPrincipal, insertToken, init, me, createPrincipal, linkTailscale, unlinkTailscale, createToken, revokeToken, credentialValid,
     listSpaces, createSpace, issueGrant, listGrants, revokeGrant,
+    getSleepSettings, setSleepSettings,
   };
 }
 

@@ -37,6 +37,38 @@ paths:
               schema: { $ref: '#/components/schemas/Me' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/settings/sleep-after:
+    get:
+      tags: [agents]
+      operationId: getSleepAfter
+      summary: Read the server-wide auto-sleep policy
+      responses:
+        '200':
+          description: Current policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SleepPolicy' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [agents]
+      operationId: setSleepAfter
+      summary: Set the server-wide auto-sleep policy
+      description: Requires a bootstrap server owner with manage scope, or operator access on every space. Agent and node grants alone do not qualify.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SleepPolicy' }
+      responses:
+        '200':
+          description: Updated policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SleepPolicy' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /v1/spaces:
     get:
       tags: [access]
@@ -274,6 +306,7 @@ paths:
       tags: [agents]
       operationId: replaceAgent
       summary: Replace an agent (operator on the agent); omitted optional fields reset to their defaults
+      description: Wake an asleep agent before changing its kind, node or working directory, or disabling resume (otherwise 409).
       requestBody:
         required: true
         content:
@@ -295,6 +328,7 @@ paths:
       tags: [agents]
       operationId: updateAgent
       summary: Change some fields of an agent (operator on the agent)
+      description: Wake an asleep agent before changing its kind, node or working directory, or disabling resume (otherwise 409).
       requestBody:
         required: true
         content:
@@ -329,6 +363,24 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /v1/agents/{ref}/wake:
+    parameters:
+      - $ref: '#/components/parameters/AgentRef'
+    post:
+      tags: [agents]
+      operationId: wakeAgent
+      summary: Wake an agent without sending text (operator on the agent)
+      description: Clears persisted sleep state so the node can resume the agent. Already awake is a no-op. Does not enable a disabled agent.
+      responses:
+        '200':
+          description: The agent after clearing sleep state, without waiting for the node to resume it.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /v1/agents/{ref}/contact:
     parameters:
       - $ref: '#/components/parameters/AgentRef'
@@ -336,7 +388,12 @@ paths:
       tags: [channels]
       operationId: getContact
       summary: How to reach an agent (member on the agent)
-      description: Every channel in every state; the caller decides what `gone` or `failed` means to it. 409 `no_channel` (with the agent's `status`) when it has no channel (of `type`).
+      description: |
+        Every channel in every state; the caller decides what `gone` or `failed` means to it.
+        409 `no_channel` (with the agent's `status`) when it has no channel (of `type`).
+        Pane wake commands (`send_text` then `submit`, or `submit` alone) are available only after the online node
+        verifies the sleep screen and its address. An accepted sleep decision alone does not make the pane safe
+        for raw input. Safe commands such as `herdr agent prompt` may still be shown at the last reported address.
       parameters:
         - { name: type, in: query, schema: { $ref: '#/components/schemas/ChannelType' }, description: Only channels of this type. }
       responses:
@@ -356,6 +413,7 @@ paths:
       tags: [channels]
       operationId: addChannel
       summary: Add a configured channel (operator on the agent)
+      description: Adding a Buzz channel to an asleep agent returns 409; wake the agent first.
       requestBody:
         required: true
         content:
@@ -380,6 +438,7 @@ paths:
       tags: [channels]
       operationId: updateChannel
       summary: Change a configured channel's type, config or order (operator on the agent)
+      description: Changing a channel's type to Buzz for an asleep agent returns 409; wake the agent first.
       requestBody:
         required: true
         content:
@@ -1257,13 +1316,41 @@ components:
       type: string
       enum: [claude, codex, pi, omp]
     AgentStatus:
-      description: '`retired`; `node_offline`; the bound instance''s status; otherwise `missing` (enabled) or `disabled`.'
+      description: |
+        Retirement takes precedence, then an offline node reports `node_offline`. A stored sleep decision shows
+        `asleep` when the bound instance reports `asleep` or no instance is available; it does not override
+        another observed status. A sleep status alone does not verify an address for raw input.
       type: string
-      enum: [retired, node_offline, idle, working, blocked, done, exited, unknown, missing, disabled]
+      enum: [retired, node_offline, idle, working, blocked, done, exited, unknown, missing, disabled, asleep]
     NodeState:
       description: '`online`: connected and a frame < 90 s ago; `stale`: otherwise, last frame < 10 min ago; `offline`.'
       type: string
       enum: [online, stale, offline]
+    SleepDuration:
+      type: string
+      pattern: '^[1-9][0-9]*[smhd](?![\s\S])'
+      description: Positive integer with an s, m, h or d suffix. Must fit in safe integer milliseconds; stored as supplied.
+    GlobalSleepAfter:
+      oneOf:
+        - $ref: '#/components/schemas/SleepDuration'
+        - type: 'null'
+    SleepPolicy:
+      type: object
+      additionalProperties: false
+      required: [sleep_after]
+      properties:
+        sleep_after:
+          $ref: '#/components/schemas/GlobalSleepAfter'
+          description: Server-wide default for omp only. Null (the initial value) disables new sleeps, including overrides, without waking existing sleepers.
+    AgentSleepAfter:
+      oneOf:
+        - $ref: '#/components/schemas/SleepDuration'
+        - const: never
+        - type: 'null'
+      description: Null inherits the global setting; `never` opts out. A disabled global setting overrides every agent. Omission preserves on PATCH and resets to null on PUT.
+    NodeWakeReason:
+      type: string
+      enum: [input, activity, policy_changed]
     AgentExpiration:
       type: [string, 'null']
       pattern: '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$'
@@ -1288,7 +1375,7 @@ components:
     AgentRecord:
       description: The fields a node receives for an agent (`desired.agents[]`); also part of every agent view.
       type: object
-      required: [id, space_id, space_slug, name, kind, launcher, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, expires_at, enabled, tags, revision]
+      required: [id, space_id, space_slug, name, kind, launcher, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, expires_at, enabled, tags, revision, sleep_after, asleep_at, idle_since, sleep_reason, last_wake_at]
       properties:
         id: { type: string }
         space_id: { type: string }
@@ -1306,6 +1393,11 @@ components:
           type: [string, 'null']
           $ref: '#/components/schemas/AgentExpiration'
           format: date-time
+        sleep_after: { $ref: '#/components/schemas/AgentSleepAfter' }
+        asleep_at: { type: [string, 'null'], format: date-time, description: When this sleep decision was accepted; null while awake. }
+        idle_since: { type: [string, 'null'], format: date-time, description: Start of the idle period recorded for the current sleep. }
+        sleep_reason: { type: [string, 'null'], description: 'Current sleep reason, e.g. `idle 24h`.' }
+        last_wake_at: { type: [string, 'null'], format: date-time, description: When this agent was last woken. }
         enabled: { type: boolean }
         tags: { type: array, items: { type: string } }
         revision: { type: integer, description: Server-wide counter; raised by every change to the agent. }
@@ -1517,6 +1609,7 @@ components:
             node retires it (`agent_retired` reason `exited`). A herdr stop, kill or restart, or an end the node did
             not watch, brings every agent back either way. Agents a node registers by itself are created with false.
         expires_at: { $ref: '#/components/schemas/AgentExpiration' }
+        sleep_after: { $ref: '#/components/schemas/AgentSleepAfter' }
         tags: { type: array, maxItems: 64, items: { type: string, minLength: 1, maxLength: 64 }, default: [] }
         artifacts:
           $ref: '#/components/schemas/Artifacts'
@@ -1584,7 +1677,10 @@ components:
         source: { type: string, enum: [configured, observed] }
         config: { $ref: '#/components/schemas/ChannelConfig' }
         display:
-          description: 'What the node''s plug-in reported for people and scripts, e.g. `{text, commands: {prompt: [argv…], remote_prefix: [argv…]}}`; null until reported.'
+          description: |
+            What the node's plug-in reported, e.g. `{text, commands: {prompt: [argv…], remote_prefix: [argv…]}}`;
+            null until reported. Only raw pane wake commands (`send_text` and `submit`) require fresh verification
+            from the online node; other commands remain last-known.
           type: [object, 'null']
         state: { $ref: '#/components/schemas/ChannelState' }
         reason: { type: string, description: 'Configured channels: why the last attach failed or detached.' }
@@ -1596,7 +1692,7 @@ components:
           properties:
             id: { type: string }
             name: { type: string }
-        verified_at: { type: [string, 'null'], description: Last report that confirmed it. }
+        verified_at: { type: [string, 'null'], description: 'Last report that confirmed it; an observed pane must be verified again after reconnect.' }
         changed_at: { type: [string, 'null'], description: Last state or address change. }
       if: { properties: { source: { const: observed } } }
       then: { required: [node] }
@@ -1679,7 +1775,7 @@ components:
         pane_ids: { type: array, items: { type: string } }
     InstanceStatus:
       type: string
-      enum: [idle, working, blocked, done, exited, unknown]
+      enum: [idle, working, blocked, done, exited, unknown, asleep]
     UntrackedPane:
       type: object
       additionalProperties: false
@@ -1718,7 +1814,8 @@ components:
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
             channel_gone, address_changed, links_changed, tokens_changed, inference_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited, expire_failed,
-            node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed, schedule_removed]
+            node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed, schedule_removed,
+            slept, woke, sleep_after_changed]
         data:
           type: object
           description: |
@@ -1727,6 +1824,37 @@ components:
             and closed `pane_id` (null when absent). No separate successful cleanup event is emitted.
             `expire_failed` records cleanup failure detail without retiring; the node retries on later passes.
       allOf:
+        - if: { properties: { type: { const: slept } }, required: [type] }
+          then:
+            properties:
+              data:
+                type: object
+                additionalProperties: false
+                required: [reason]
+                properties:
+                  reason: { type: string, pattern: '^idle [1-9][0-9]*[smhd](?![\s\S])' }
+        - if: { properties: { type: { const: woke } }, required: [type] }
+          then:
+            properties:
+              data:
+                type: object
+                additionalProperties: false
+                required: [reason]
+                properties:
+                  reason:
+                    oneOf:
+                      - $ref: '#/components/schemas/NodeWakeReason'
+                      - const: operator
+        - if: { properties: { type: { const: sleep_after_changed } }, required: [type] }
+          then:
+            properties:
+              data:
+                type: object
+                additionalProperties: false
+                required: [old, new]
+                properties:
+                  old: { $ref: '#/components/schemas/GlobalSleepAfter' }
+                  new: { $ref: '#/components/schemas/GlobalSleepAfter' }
         - if:
             properties:
               type: { const: agent_retired }
@@ -1952,7 +2080,7 @@ components:
           type: integer
           description: The `revision` of the desired state this report was built from. `register` items apply only when it is the node's current one.
         instances:
-          description: Every pane with an agent, plus bound panes whose agent exited.
+          description: Every pane with an agent, plus bound panes whose agent exited or is asleep.
           type: array
           items:
             type: object
@@ -1965,7 +2093,16 @@ components:
               kind: { type: [string, 'null'] }
               herdr_name: { type: [string, 'null'] }
               status: { $ref: '#/components/schemas/InstanceStatus' }
+              focused: { type: boolean, description: Must be explicitly false in the report for the server to accept a sleep request. }
               session_id: { $ref: '#/components/schemas/ReportedSession' }
+              session_mtime:
+                type: string
+                format: date-time
+                pattern: '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$'
+                description: |
+                  Optional UTC modification time of the observed omp session file, not its path. Only a live
+                  instance of this node's own agent with the matching stored session contributes to sleep
+                  activity. Invalid, future, or older observations do not advance activity.
               agent_id: { type: [string, 'null'], description: The agent bound to this pane. }
               links:
                 $ref: '#/components/schemas/Links'
@@ -2114,6 +2251,34 @@ components:
           description: Token usage buckets that changed since the last delivered report.
           type: array
           items: { $ref: '#/components/schemas/UsageItem' }
+        sleep_requests:
+          description: |
+            Requests for a bound, enabled, unexpired omp agent in an unfocused `idle` or `done` pane.
+            Requires resume enabled, the exact stored session reported by the pane, and no configured Buzz
+            channel. The server rechecks eligibility, activity, revision and policy before persisting a sleep
+            decision and sending desired state. The node does not stop the program before that confirmation.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [agent_id, pane_id, terminal_id, sleep_after, revision]
+            properties:
+              agent_id: { type: string }
+              pane_id: { type: string, minLength: 1 }
+              terminal_id: { type: string, minLength: 1 }
+              sleep_after: { $ref: '#/components/schemas/SleepDuration' }
+              revision: { type: integer, description: Per-agent revision from desired state. }
+        wake_requests:
+          description: Clears the matching sleep decision for an agent on this node; stale requests do not wake a later sleep.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [agent_id, asleep_at, reason]
+            properties:
+              agent_id: { type: string }
+              asleep_at: { type: string, format: date-time }
+              reason: { $ref: '#/components/schemas/NodeWakeReason' }
     ReportedSession:
       description: |
         A session reference as a node reports it. It becomes one argument of the agent's command line on a
@@ -2139,10 +2304,11 @@ components:
       description: server → node. The full desired state for the node.
       type: object
       additionalProperties: false
-      required: [type, revision, agents, bindings]
+      required: [type, revision, agents, bindings, sleep_after]
       properties:
         type: { const: desired }
         revision: { type: integer, description: Highest agent revision on the node; may drop when an agent moves away. }
+        sleep_after: { $ref: '#/components/schemas/GlobalSleepAfter' }
         agents: { type: array, items: { $ref: '#/components/schemas/DesiredAgent' } }
         bindings:
           description: Agent id → the pane it is bound to.
@@ -2153,13 +2319,22 @@ components:
             required: [pane_id]
             properties:
               pane_id: { type: string }
+              terminal_id: { type: string, description: 'Current terminal identity, when the bound instance reported one.' }
     DesiredAgent:
       type: object
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
-        - required: [reports_to, channels]
+        - required: [reports_to, channels, sleep_terminal_id, last_active_at, created_at]
           properties:
             reports_to: { type: [string, 'null'], description: 'The principal id it reports to (an agent''s id is its principal id), or null.' }
+            sleep_terminal_id: { type: [string, 'null'], description: Terminal identity for the persisted sleep decision; node-only. }
+            last_active_at:
+              type: [string, 'null']
+              format: date-time
+              description: |
+                Durable sleep activity: the latest live-status transition or verified omp session modification
+                time; null if none. It is independent of the REST agent view's working-only activity.
+            created_at: { type: string, format: date-time, description: Used as the idle reference when neither activity nor wake has been recorded. }
             channels:
               description: Configured channels.
               type: array

@@ -2,6 +2,7 @@
 const { isKind } = require('../../shared/kinds');
 const { can } = require('../../shared/access');
 const { cleanCwd, cleanSession } = require('../../shared/clean');
+const { parseSleepAfter } = require('../../shared/sleep');
 const { uuidv7, UUID_RE } = require('../ids');
 const { fail } = require('./errors');
 const { requireName, subjectFor } = require('./access');
@@ -34,15 +35,17 @@ function nodeState(node, nowMs) {
 function agentStatus(row, state, instance) {
   if (row.retired_at) return 'retired';
   if (state === 'offline') return 'node_offline';
-  if (instance) return instance.status;
+  if (row.asleep_at && (!instance || instance.status === 'asleep')) return 'asleep';
+  if (instance && instance.status !== 'asleep') return instance.status;
   return row.enabled ? 'missing' : 'disabled';
 }
 
 // Fields the API accepts on create/PUT/PATCH; keys a client may echo back from GET are ignored.
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
-const DEFAULTS = { workspace_label: null, expires_at: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
+const DEFAULTS = { workspace_label: null, expires_at: null, sleep_after: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
-  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at']);
+  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at',
+  'asleep_at', 'idle_since', 'sleep_reason', 'last_wake_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
 
 function agentsModel(ctx) {
@@ -54,7 +57,7 @@ function agentsModel(ctx) {
   const boundInstance = (row) => db.prepare('SELECT * FROM instances WHERE agent_id = ? AND node_id = ? ORDER BY observed_at DESC LIMIT 1')
     .get(row.id, row.node_id) || null;
 
-  // The row a node receives in `desired.agents[]`.
+  // Fields common to public agent views, agent events and node desired state.
   function desiredRow(row) {
     return {
       id: row.id, space_id: row.space_id, space_slug: db.prepare('SELECT slug FROM spaces WHERE id = ?').get(row.space_id).slug,
@@ -63,6 +66,8 @@ function agentsModel(ctx) {
       expires_at: row.expires_at,
       relaunch_on_exit: !!row.relaunch_on_exit, enabled: !!row.enabled, tags: parse(row.tags), revision: row.revision,
       reports_to: row.reports_to ?? null,
+      sleep_after: row.sleep_after, asleep_at: row.asleep_at, idle_since: row.idle_since,
+      sleep_reason: row.sleep_reason, last_wake_at: row.last_wake_at,
     };
   }
 
@@ -73,12 +78,24 @@ function agentsModel(ctx) {
   // Address-book entries for one agent, ordered: ord, configured before observed, oldest first.
   // Observed channels count only from the agent's current node. Every state is listed:
   // the caller decides what a `gone` pane or a `failed` attachment means to it.
-  function channelEntries(row) {
+  function channelEntries(row, { state, instance, nowMs } = {}) {
     const rows = db.prepare(`SELECT * FROM channels WHERE agent_id = ? AND (source = 'configured' OR node_id = ?)
       ORDER BY ord, CASE source WHEN 'configured' THEN 0 ELSE 1 END, created_at, id`).all(row.id, row.node_id);
     return rows.map((c) => {
       const detail = parse(c.detail);
       const entry = { id: c.id, type: c.type, source: c.source, config: parse(c.config), display: detail.display ?? null, state: c.state };
+      if (state && c.source === 'observed' && c.type === 'herdr-pane' && entry.display?.commands) {
+        const commands = entry.display.commands;
+        if ((Object.hasOwn(commands, 'send_text') || Object.hasOwn(commands, 'submit'))
+          && (!row.asleep_at || instance?.status !== 'asleep' || row.retired_at || !row.enabled || !row.resume || !row.session_id
+            || Date.parse(row.expires_at) <= nowMs || state !== 'online' || c.state !== 'ok' || !c.verified_at
+            || c.verified_at !== instance.observed_at || nowMs - Date.parse(c.verified_at) >= ONLINE_MS)) {
+          const { send_text, submit, ...safe } = commands;
+          const { commands: _commands, ...description } = entry.display;
+          // Keep normal agent commands and pane reads usable even when the address is only last known.
+          entry.display = Object.keys(safe).some((key) => key !== 'remote_prefix') ? { ...description, commands: safe } : description;
+        }
+      }
       if (typeof detail.reason === 'string') entry.reason = detail.reason;
       if (c.source === 'observed') { const node = m.nodeRow(c.node_id); entry.node = { id: node.id, name: node.name }; }
       return Object.assign(entry, { verified_at: c.verified_at, changed_at: c.changed_at });
@@ -94,12 +111,13 @@ function agentsModel(ctx) {
 
   // `worked`: lastWorked's time for this row; `at`: the response's time (one per list, so working agents tie).
   function view(caller, row, { detail = false, worked = lastWorked([row.id]).get(row.id), at = now() } = {}) {
+    const nowMs = clock();
     const node = m.nodeRow(row.node_id);
-    const state = nodeState(node, clock());
-    const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
-      ? channelEntries(row)
-      : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
+    const state = nodeState(node, nowMs);
     const instance = boundInstance(row);
+    const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
+      ? channelEntries(row, { state, instance, nowMs })
+      : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
     const status = agentStatus(row, state, instance);
     return {
       ...desiredRow(row), reports_to: reportsToView(caller, row.reports_to), node_id: row.node_id, node_name: node.name,
@@ -214,6 +232,9 @@ function agentsModel(ctx) {
         case 'profile':
           if (typeof v !== 'string' || !v || v.length > 64) fail('bad_request', 'profile must be 1..64 characters');
           out.profile = v; break;
+        case 'sleep_after':
+          if (v !== null && v !== 'never' && parseSleepAfter(v) === null) fail('bad_request', 'sleep_after must be a positive duration, never or null');
+          out.sleep_after = v; break;
         case 'cwd': // stored in the one spelling the node compares with what herdr reports
           out.cwd = cleanCwd(v);
           if (!out.cwd || out.cwd.length > MAX_CWD) fail('bad_request', `cwd must be an absolute path of at most ${MAX_CWD} characters`);
@@ -286,8 +307,9 @@ function agentsModel(ctx) {
     const p = m.insertPrincipal('agent', cols.name, callerId(caller));
     const row = { ...DEFAULTS, session_id: null, reports_to: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
     db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, launcher, profile, cwd, workspace_label, session_id, resume,
-      relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to, expires_at) VALUES (@id, @space_id, @name, @kind, @node_id, @launcher,
-      @profile, @cwd, @workspace_label, @session_id, @resume, @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to, @expires_at)`).run(row);
+      relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to, expires_at, sleep_after)
+      VALUES (@id, @space_id, @name, @kind, @node_id, @launcher, @profile, @cwd, @workspace_label, @session_id, @resume,
+        @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to, @expires_at, @sleep_after)`).run(row);
     const stored = agentRow(row.id);
     m.append({ type: eventType, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { ...eventData, agent: desiredRow(stored) } });
     if (stored.reports_to) reportsToEvent(stored, null, callerId(caller), reportsToData);
@@ -315,6 +337,10 @@ function agentsModel(ctx) {
     if (cols.reports_to !== undefined) next.reports_to = reportsToTarget(caller, next, cols.reports_to);
     if (next.space_id !== row.space_id && !m.canDo(caller, 'manage', { space: next.space_id })) fail('forbidden', 'operator on the new space required');
     if (next.node_id !== row.node_id) requirePlacement(caller, next.space_id, next.node_id);
+    if (row.asleep_at && (next.kind !== row.kind || next.node_id !== row.node_id || next.cwd !== row.cwd)) {
+      fail('conflict', 'wake the agent before changing its kind, node or cwd');
+    }
+    if (row.asleep_at && row.resume && !next.resume) fail('conflict', 'wake the agent before disabling resume');
     const changes = {};
     for (const k of Object.keys(cols)) {
       if (next[k] !== row[k]) changes[k] = ['tags', 'artifacts'].includes(k) ? { old: parse(row[k]), new: parse(next[k]) } : { old: row[k], new: next[k] };
@@ -333,6 +359,20 @@ function agentsModel(ctx) {
     return { agent: view(caller, updated, { detail: true }) };
   }
 
+  function wakeAgent(caller, ref) {
+    const row = manageable(caller, ref);
+    if (row.retired_at) fail('conflict', 'agent is retired');
+    const awake = row.asleep_at ? m.tx(() => wakeRow(row, callerId(caller), 'operator')) : row;
+    return { agent: view(caller, awake, { detail: true }) };
+  }
+
+  function wakeRow(row, actorId, reason) {
+    db.prepare(`UPDATE agents SET asleep_at = NULL, idle_since = NULL, sleep_reason = NULL, sleep_terminal_id = NULL,
+      last_wake_at = ?, revision = ? WHERE id = ?`).run(now(), nextRevision(), row.id);
+    m.append({ type: 'woke', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { reason } });
+    return agentRow(row.id);
+  }
+
   function retireAgent(caller, ref) {
     const row = resolveRef(caller, ref);
     if (!m.canDo(caller, 'manage', m.agentTarget(row))) fail('forbidden', 'operator on the agent required');
@@ -342,7 +382,8 @@ function agentsModel(ctx) {
 
   // Inside tx(): retire a live agent (API or node report).
   function retireRow(row, actorId, data = {}) {
-    db.prepare('UPDATE agents SET retired_at = ?, revision = ? WHERE id = ?').run(now(), nextRevision(), row.id);
+    db.prepare(`UPDATE agents SET retired_at = ?, revision = ?, asleep_at = NULL, idle_since = NULL, sleep_reason = NULL,
+      sleep_terminal_id = NULL WHERE id = ?`).run(now(), nextRevision(), row.id);
     m.append({ type: 'agent_retired', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data });
     return agentRow(row.id);
   }
@@ -395,9 +436,14 @@ function agentsModel(ctx) {
   // Channel events carry the agent's node so the hub pushes it a new desired state.
   const channelEvent = (caller, row, type, data) => m.append({ type, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data });
 
+  function requireAwakeForBuzz(row, type) {
+    if (type === 'buzz' && row.asleep_at) fail('conflict', 'wake the agent before adding a Buzz channel');
+  }
+
   function addChannel(caller, ref, body) {
     const row = manageable(caller, ref);
     const { type, config, ord = 0 } = channelBody(body, { partial: false });
+    requireAwakeForBuzz(row, type);
     const id = uuidv7();
     m.tx(() => {
       db.prepare(`INSERT INTO channels (id, agent_id, type, config, source, state, ord, changed_at, created_by, created_at)
@@ -420,6 +466,7 @@ function agentsModel(ctx) {
     const patch = channelBody(body, { partial: true });
     const old = { type: c.type, config: parse(c.config), ord: c.ord };
     const next = { type: patch.type ?? old.type, config: patch.config ?? old.config, ord: patch.ord ?? old.ord };
+    if (next.type !== old.type) requireAwakeForBuzz(row, next.type);
     if (JSON.stringify(next) !== JSON.stringify(old)) {
       m.tx(() => {
         db.prepare('UPDATE channels SET type = ?, config = ?, ord = ? WHERE id = ?').run(next.type, JSON.stringify(next.config), next.ord, id);
@@ -440,8 +487,8 @@ function agentsModel(ctx) {
 
   return {
     agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, boundInstance, resolveRef, listAgents, getAgent,
-    createAgent, updateAgent, retireAgent, adoptAgent, addChannel, updateChannel, removeChannel,
-    normalize, adoptInstance, observedLabel, retireRow, reportsLoop, setReportsTo,
+    createAgent, updateAgent, retireAgent, wakeAgent, adoptAgent, addChannel, updateChannel, removeChannel,
+    normalize, adoptInstance, observedLabel, retireRow, wakeRow, reportsLoop, setReportsTo,
   };
 }
 
