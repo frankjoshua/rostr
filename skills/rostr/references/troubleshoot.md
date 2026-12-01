@@ -1,7 +1,7 @@
 # rostr troubleshooting
 
-Never restart herdr to fix rostr, and never experiment on herdr sessions people work in. Restarting the
-client (`rostr-node`) is safe: it only reconciles.
+Restarting herdr does not fix rostr and interrupts every agent's running turn. Experiments belong in a named
+test session, not one people work in. Restarting the client (`rostr-node`) is safe: it only reconciles.
 
 ## Where the client keeps its files
 
