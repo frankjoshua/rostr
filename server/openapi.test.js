@@ -653,12 +653,25 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal(sleeping[0].sleep_reason, 'idle 1s');
   assert.ok(sleeping[0].asleep_at && sleeping[0].idle_since);
   await expect(409, 'PATCH', agentPath, { params, body: { cwd: '/elsewhere' } });
+  for (const method of ['PATCH', 'PUT']) {
+    const body = method === 'PATCH' ? { resume: false } : agentBody({ name: 'sleeper', kind: 'omp', profile: 'omp', resume: false });
+    assert.match((await expect(409, method, agentPath, { params, body })).detail, /wake the agent before disabling resume/);
+  }
+  const channelPath = `${agentPath}/channels`;
+  const sleeperBuzz = { type: 'buzz', config: { identity: 'sleeper' } };
+  assert.match((await expect(409, 'POST', channelPath, { params, body: sleeperBuzz })).detail, /wake the agent before adding a Buzz channel/);
+  const { channel } = await expect(201, 'POST', channelPath, { params, body: { type: 'other', config: {} } });
+  const changeType = { params: { ...params, id: channel.id }, body: sleeperBuzz };
+  await expect(409, 'PUT', `${channelPath}/{id}`, changeType);
   assert.deepEqual(await expect(200, 'PUT', settings, { body: { sleep_after: null } }), { sleep_after: null });
   assert.equal((await expect(200, 'GET', agentPath, { params })).agent.asleep_at, sleeping[0].asleep_at);
   const awake = (await expect(200, 'POST', `${agentPath}/wake`, { params })).agent;
   assert.equal(awake.asleep_at, null);
   assert.ok(awake.last_wake_at);
   assert.equal((await expect(200, 'POST', `${agentPath}/wake`, { params })).agent.revision, awake.revision);
+  assert.equal((await expect(200, 'PATCH', agentPath, { params, body: { resume: false } })).agent.resume, false);
+  assert.equal((await expect(200, 'PUT', `${channelPath}/{id}`, changeType)).channel.type, 'buzz');
+  assert.equal((await expect(201, 'POST', channelPath, { params, body: sleeperBuzz })).channel.type, 'buzz');
   assert.equal((await expect(200, 'PATCH', agentPath, { params, body: { sleep_after: 'never' } })).agent.sleep_after, 'never');
   assert.equal((await expect(200, 'PUT', agentPath, {
     params, body: agentBody({ name: 'sleeper', kind: 'omp', profile: 'omp' }),

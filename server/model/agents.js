@@ -85,15 +85,15 @@ function agentsModel(ctx) {
       const detail = parse(c.detail);
       const entry = { id: c.id, type: c.type, source: c.source, config: parse(c.config), display: detail.display ?? null, state: c.state };
       if (state && c.source === 'observed' && c.type === 'herdr-pane' && entry.display?.commands) {
-        const { commands, ...description } = entry.display;
-        const screen = Boolean(row.asleep_at && instance?.status === 'asleep');
-        const transitioning = !screen && (row.asleep_at || instance?.status === 'asleep');
-        // Use display metadata only; channel config stays opaque. A connected node can outlive its last pane report.
-        if (row.retired_at || state !== 'online' || c.state !== 'ok' || !c.verified_at
-          || c.verified_at !== instance?.observed_at || nowMs - Date.parse(c.verified_at) >= ONLINE_MS
-          || (screen && (!row.enabled || Date.parse(row.expires_at) <= nowMs))
-          || transitioning || (!screen && (Object.hasOwn(commands, 'send_text') || Object.hasOwn(commands, 'submit')))) {
-          entry.display = description;
+        const commands = entry.display.commands;
+        if ((Object.hasOwn(commands, 'send_text') || Object.hasOwn(commands, 'submit'))
+          && (!row.asleep_at || instance?.status !== 'asleep' || row.retired_at || !row.enabled || !row.resume || !row.session_id
+            || Date.parse(row.expires_at) <= nowMs || state !== 'online' || c.state !== 'ok' || !c.verified_at
+            || c.verified_at !== instance.observed_at || nowMs - Date.parse(c.verified_at) >= ONLINE_MS)) {
+          const { send_text, submit, ...safe } = commands;
+          const { commands: _commands, ...description } = entry.display;
+          // Keep normal agent commands and pane reads usable even when the address is only last known.
+          entry.display = Object.keys(safe).some((key) => key !== 'remote_prefix') ? { ...description, commands: safe } : description;
         }
       }
       if (typeof detail.reason === 'string') entry.reason = detail.reason;
@@ -340,6 +340,7 @@ function agentsModel(ctx) {
     if (row.asleep_at && (next.kind !== row.kind || next.node_id !== row.node_id || next.cwd !== row.cwd)) {
       fail('conflict', 'wake the agent before changing its kind, node or cwd');
     }
+    if (row.asleep_at && row.resume && !next.resume) fail('conflict', 'wake the agent before disabling resume');
     const changes = {};
     for (const k of Object.keys(cols)) {
       if (next[k] !== row[k]) changes[k] = ['tags', 'artifacts'].includes(k) ? { old: parse(row[k]), new: parse(next[k]) } : { old: row[k], new: next[k] };
@@ -435,9 +436,14 @@ function agentsModel(ctx) {
   // Channel events carry the agent's node so the hub pushes it a new desired state.
   const channelEvent = (caller, row, type, data) => m.append({ type, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data });
 
+  function requireAwakeForBuzz(row, type) {
+    if (type === 'buzz' && row.asleep_at) fail('conflict', 'wake the agent before adding a Buzz channel');
+  }
+
   function addChannel(caller, ref, body) {
     const row = manageable(caller, ref);
     const { type, config, ord = 0 } = channelBody(body, { partial: false });
+    requireAwakeForBuzz(row, type);
     const id = uuidv7();
     m.tx(() => {
       db.prepare(`INSERT INTO channels (id, agent_id, type, config, source, state, ord, changed_at, created_by, created_at)
@@ -460,6 +466,7 @@ function agentsModel(ctx) {
     const patch = channelBody(body, { partial: true });
     const old = { type: c.type, config: parse(c.config), ord: c.ord };
     const next = { type: patch.type ?? old.type, config: patch.config ?? old.config, ord: patch.ord ?? old.ord };
+    if (next.type !== old.type) requireAwakeForBuzz(row, next.type);
     if (JSON.stringify(next) !== JSON.stringify(old)) {
       m.tx(() => {
         db.prepare('UPDATE channels SET type = ?, config = ?, ord = ? WHERE id = ?').run(next.type, JSON.stringify(next.config), next.ord, id);

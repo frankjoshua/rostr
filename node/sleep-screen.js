@@ -19,7 +19,7 @@ function createWakeInput() {
         else state = c === '\x1b' ? 'string-esc' : 'string';
         continue;
       }
-      if (!pasting && c === '\x04') return 'exit';
+      if (!pasting && c === '\x04') { state = ''; return 'eof'; }
       if (!pasting && c === '\x03') {
         text = state = '';
         overflow = submit = false;
@@ -102,18 +102,18 @@ function main(desiredPath, id, asleepAt, configPath, session) {
     stdin.setRawMode(on);
     out(on ? `${MOUSE_OFF}\x1b[=0u\x1b[?2004h` : '\x1b[?2004l');
   }
-  let timer, closing = false;
-  function leave(reason) {
+  let timer, eof = false;
+  function leave() {
     clearTimeout(timer);
     raw(false);
-    if (reason) out(`\r\n${reason}\r\n`);
     process.exit(0);
   }
-  function finish() {
+  function finish(atEof) {
     const message = input.take();
     const current = agent();
     const reason = invalid(current) ?? (current.cwd !== asleep.cwd ? 'the agent folder changed' : null);
     if (reason) { explain(reason); leave(); return; }
+    if (atEof) { out('\r\nStill asleep. Press Enter to wake.\r\n'); return; }
     if (message === null) { out('\r\nMessage too long; send a shorter message, or press Enter to wake.\r\n'); return; }
     const { loadConfig } = require('./config');
     const { resumeArgs } = require('../shared/reconcile');
@@ -144,15 +144,14 @@ function main(desiredPath, id, asleepAt, configPath, session) {
   out(`${name} is asleep (idle since ${asleep.idle_since}). Type a message and press Enter to wake it, or just press Enter.\r\n`);
   stdin.on('data', (chunk) => {
     clearTimeout(timer);
-    const action = closing ? 'exit' : input.push(chunk);
+    const action = eof ? 'eof' : input.push(chunk);
     if (action === 'clear') out('\r\n^C Message cleared.\r\n');
-    if (action === 'exit') {
-      if (!closing) title('');
-      closing = true;
-      timer = setTimeout(() => leave('Sleep screen closed without waking.'), QUIET_MS);
-    } else if (action === 'submit') {
+    if (action === 'eof' || action === 'submit') {
+      eof = action === 'eof';
       timer = setTimeout(() => {
-        try { finish(); } catch (e) { explain(e.message); }
+        const atEof = eof;
+        eof = false;
+        try { finish(atEof); } catch (e) { explain(e.message); }
       }, QUIET_MS);
     }
   });

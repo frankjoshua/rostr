@@ -200,10 +200,30 @@ test('sleep waits for the full delay after work ended, even when the REST activi
   assert.equal(w.types().filter((type) => type === 'slept').length, 1);
 });
 
+test('awake contact keeps last-known named prompt commands when the sleep policy is off', () => {
+  const w = world();
+  const contact = () => w.model.contact(w.alice(), w.cio.id, 'herdr-pane');
+  const commands = w.chan().display.commands;
+  w.hello();
+  w.report();
+  assert.deepEqual(contact().channels[0].display.commands, commands);
+  w.clock.ms += 91_000;
+  w.model.touchNode(w.office.id);
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'online but the pane report is old');
+  w.model.nodeDisconnected(w.office.id);
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'disconnected');
+  w.clock.ms += 601_000;
+  assert.equal(contact().status, 'node_offline');
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'offline');
+  w.hello();
+  assert.deepEqual(contact().channels[0].display.commands, commands, 'connected but not yet reverified');
+});
+
 test('a pending sleep shows the live status; only a fresh screen report publishes wake commands', () => {
   const w = sleepWorld();
   const contact = () => w.model.contact(w.alice(), w.cio.id, 'herdr-pane');
-  const commands = { send_text: ['herdr', 'pane', 'send-text', 'w1:p1', '<text>'], submit: ['herdr', 'pane', 'send-keys', 'w1:p1', 'enter'] };
+  const safe = { read: ['herdr', 'pane', 'read', 'w1:p1'], remote_prefix: ['ssh', 'alice@workstation'] };
+  const commands = { ...safe, send_text: ['herdr', 'pane', 'send-text', 'w1:p1', '<text>'], submit: ['herdr', 'pane', 'send-keys', 'w1:p1', 'enter'] };
   const screen = { ...w.chan(), display: { text: 'sleep screen', commands } };
   const observedBuzz = { ...w.chan(), type: 'buzz' }; // observed channels are not the configured Buzz veto
   w.bound();
@@ -213,12 +233,12 @@ test('a pending sleep shows the live status; only a fresh screen report publishe
   assert.ok(asleep);
   assert.equal(w.agent().status, 'idle');
   assert.equal(contact().status, 'idle');
-  assert.equal(contact().channels[0].display.commands, undefined);
-  assert.equal(w.agent().channels.find((c) => c.type === 'herdr-pane').display.commands, undefined);
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  assert.deepEqual(w.agent().channels.find((c) => c.type === 'herdr-pane').display.commands, safe);
   assert.deepEqual(w.model.listAgents(w.alice(), { status: 'asleep' }).agents, []);
   w.report({ instances: [], channels: [screen, observedBuzz] });
   assert.equal(contact().status, 'asleep');
-  assert.equal(contact().channels[0].display.commands, undefined);
+  assert.deepEqual(contact().channels[0].display.commands, safe);
   w.bound();
   assert.equal(w.model.desiredFor(w.office.id).bindings[w.cio.id].terminal_id, 't1');
 
@@ -236,15 +256,18 @@ test('a pending sleep shows the live status; only a fresh screen report publishe
 
   w.clock.ms += 91_000;
   w.model.touchNode(w.office.id); // a live socket's acknowledgement is not proof that the screen still runs
-  assert.equal(contact().channels[0].display.commands, undefined);
+  assert.deepEqual(contact().channels[0].display.commands, safe);
   showScreen();
   assert.deepEqual(contact().channels[0].display.commands, commands);
   w.model.nodeDisconnected(w.office.id);
-  assert.equal(contact().channels[0].display.commands, undefined);
+  assert.deepEqual(contact().channels[0].display.commands, safe);
   w.hello(); // a new connection must re-verify even when the old address was recent
-  assert.equal(contact().channels[0].display.commands, undefined);
+  assert.deepEqual(contact().channels[0].display.commands, safe);
   showScreen();
   assert.deepEqual(contact().channels[0].display.commands, commands);
+  w.model.updateAgent(w.alice(), w.cio.id, { enabled: false });
+  assert.deepEqual(contact().channels[0].display.commands, safe);
+  w.model.updateAgent(w.alice(), w.cio.id, { enabled: true });
 
   w.model.nodeDisconnected(w.office.id);
   w.clock.ms += 601_000;
@@ -253,7 +276,7 @@ test('a pending sleep shows the live status; only a fresh screen report publishe
   assert.equal(w.agent().asleep_at, asleep);
   assert.equal(w.agent().retired_at, null);
   assert.equal(contact().status, 'node_offline');
-  assert.equal(contact().channels[0].display.commands, undefined);
+  assert.deepEqual(contact().channels[0].display.commands, safe);
   assert.deepEqual(w.model.listAgents(w.alice(), { status: 'asleep' }).agents, []);
   assert.deepEqual(w.model.health(), { status: 'critical', issues: [
     { reason: 'node_offline', node: 'workstation', agent: 'CIO', agent_id: w.cio.id },

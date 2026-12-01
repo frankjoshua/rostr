@@ -421,17 +421,18 @@ function nodesModel(ctx) {
       let latest = agent.sleep_activity_at;
       if (o !== n) {
         event('status_changed', id, { old: o, new: n, pane_id: (after || before).pane_id });
-        if ((LIVE.has(o) && LIVE.has(n)) || o === 'working' || n === 'working') latest = !latest || at > latest ? at : latest;
+        if (((LIVE.has(o) && LIVE.has(n)) || o === 'working' || n === 'working') && (!latest || at > latest)) {
+          latest = at;
+          activityChanged = true;
+        }
       }
       if (after?.session_mtime && agent.kind === 'omp' && after.kind === agent.kind && LIVE.has(n)
         && after.session_id && after.session_id === agent.session_id && cleanCwd(after.cwd) === agent.cwd && !ambiguous.has(id)) {
         const mtime = sessionMtime(after.session_mtime, at);
         if (mtime && mtime >= agent.created_at && (!latest || mtime > latest)) latest = mtime;
       }
-      if (latest !== agent.sleep_activity_at) {
-        markActivity.run(latest, id);
-        activityChanged = true;
-      }
+      // Journal writes can arrive on every pass. Persist them for sleep validation without requesting another pass.
+      if (latest !== agent.sleep_activity_at) markActivity.run(latest, id);
       // Links or tokens that change while the agent stays bound (a pane move, or the node restarted with other [links]
       // templates); gaining or losing a pane already shows as status_changed.
       if (before && after && before.links !== after.links) event('links_changed', id, { old: parse(before.links) ?? {}, new: parse(after.links) ?? {}, pane_id: after.pane_id });

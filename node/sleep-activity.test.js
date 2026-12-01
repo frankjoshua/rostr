@@ -9,6 +9,7 @@ const { sessionMtime, observeSessionActivity, processTree, hasLiveJobs } = requi
 const row = (pid, parent, state, cmd) => `${pid} ${parent} ${state} ${cmd}\n`;
 const omp = row(200, 100, 'S+', '/usr/bin/omp');
 const helpers = row(210, 200, 'S', '/usr/bin/omp __omp_worker_js_eval_process')
+  + row(215, 200, 'S', '/proc/self/exe __omp_worker_js_eval_process')
   + row(220, 200, 'Sl', '/usr/bin/python3.12 -u /tmp/omp-python-runner-1000-h4sh/runner-abc123.py');
 const snapshot = (stdout) => processTree(() => ({ status: 0, stdout }));
 
@@ -17,6 +18,8 @@ test('live children in any process group veto sleep; only exact permanent helper
   assert.equal(hasLiveJobs(snapshot(omp + helpers + row(231, 200, 'Ss', 'make big-target')), 200), true);
   assert.equal(hasLiveJobs(snapshot(omp + helpers + row(232, 220, 'Ss', 'make helper-job')), 200), true);
   assert.equal(hasLiveJobs(snapshot(omp + row(233, 200, 'S', 'make __omp_worker_js_eval_process')), 200), true);
+  assert.equal(hasLiveJobs(snapshot(omp + helpers + row(234, 215, 'Ss', 'make eval-job')), 200), true);
+  assert.equal(hasLiveJobs(snapshot(omp + row(235, 200, 'S', '/proc/self/exe __omp_worker_js_eval_process other')), 200), true);
   assert.equal(hasLiveJobs(snapshot(omp), 999), true);
   assert.equal(hasLiveJobs(snapshot('malformed'), 200), true);
 });

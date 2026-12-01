@@ -160,6 +160,11 @@ touch "$SLEEPER_DIR/.term-release"
 wait_eq "persisted asleep status" 30 asleep agent_field "$SLEEPER" status
 wait_for "sleep screen replaces omp in the same pane" 30 sleep_screen_at "$PANE"
 wait_for "raw contact commands for the verified screen" 15 sleep_contact_at "$PANE"
+SLEEP_PID=$(screen_pid "$PANE")
+herdr pane send-keys "$PANE" ctrl+d >/dev/null
+herdr pane wait-output "$PANE" --source recent-unwrapped --match "Still asleep. Press Enter to wake." --timeout 5000 >/dev/null
+[ "$(screen_pid "$PANE")" = "$SLEEP_PID" ] || fail "Ctrl-D let the live sleeper fall through to a shell"
+sleep_contact_at "$PANE" || fail "Ctrl-D changed the live sleeper's contact address"
 wait_for "sleep ended the omp process" 10 process_gone "$OMP_PID"
 [ "$(herdr pane get "$PANE" | jq -er .result.pane.terminal_id)" = "$TERMINAL" ] || fail "sleep replaced the terminal"
 [ "$(label_of "${PANE%:*}")" = sleep-test ] || fail "sleep changed the workspace's label"
@@ -190,7 +195,7 @@ wait_for "jobbed agent installed a sleep screen" 15 screen_pid "$JOB_PANE"
 JOB_SCREEN_PID=$(screen_pid "$JOB_PANE")
 cli agent edit "$JOBBED" --disable >/dev/null
 wait_eq "sleep screen can read that the agent was disabled" 15 false jq -r --arg id "$JOBBED" '.agents[] | select(.id==$id) | .enabled' "$STATE/desired.json"
-herdr pane send-keys "$JOB_PANE" enter >/dev/null
+herdr pane send-keys "$JOB_PANE" ctrl+d >/dev/null
 wait_for "disabled screen returned to its shell" 10 process_gone "$JOB_SCREEN_PID"
 herdr pane wait-output "$JOB_PANE" --source recent-unwrapped --match "Could not wake jobbed: the agent is disabled." --timeout 2000 >/dev/null
 [ "$(count_events "$JOBBED" woke)" = 0 ] || fail "disabled screen resumed omp"

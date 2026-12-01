@@ -42,7 +42,7 @@ function processTree(spawn = spawnSync) {
 
 // Match the actual helper invocation, not arbitrary arguments containing a helper name. Inspect the
 // helper's children too: a permanent Python kernel can start a non-permanent subprocess.
-const isPermanentHelper = (cmd) => /^(?:\S*\/)?omp __omp_worker_js_eval_process\s*$/.test(cmd)
+const isPermanentHelper = (cmd) => /^(?:(?:\S*\/)?omp|\/proc\/self\/exe) __omp_worker_js_eval_process\s*$/.test(cmd)
   || /^(?:\S*\/)?bun (?:\S*\/)?(?:cli\.ts|omp|dist\/index\.js) __omp_worker_js_eval_process\s*$/.test(cmd)
   || /^(?:\S*\/)?python(?:[\d.]+)? -u \S*\/omp-python-runner-\d+(?:-[^/\s]+)?\/runner-[\da-z]+\.py\s*$/.test(cmd);
 

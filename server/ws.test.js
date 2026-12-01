@@ -170,7 +170,7 @@ test('report updates instances and observed channels; a recorded session is push
   node.ws.close();
 });
 
-test('global policy, durable activity, committed sleep and operator wake reach the agent node', async (t) => {
+test('policy and status changes push desired; journal activity affects sleep without pushing desired', async (t) => {
   let now = Date.now();
   const s = await start({ clock: () => now });
   t.after(s.stop);
@@ -200,8 +200,9 @@ test('global policy, durable activity, committed sleep and operator wake reach t
   const started = await office.next('desired');
   revision = started.revision;
   assert.equal(started.agents[0].last_active_at, new Date(now).toISOString());
-  await report(2, 'working'); // same state must not cause a push/another pass
-  now += 1000;
+  now += 500;
+  await report(2, 'working', {}, { session_mtime: new Date(now).toISOString() });
+  now += 500;
   await report(3, 'idle');
   const ended = await office.next('desired');
   assert.equal(ended.agents[0].last_active_at, new Date(now).toISOString());
@@ -212,10 +213,9 @@ test('global policy, durable activity, committed sleep and operator wake reach t
   now += 1000;
   const session_mtime = new Date(now - 500).toISOString();
   await report(5, 'done', {}, { session_mtime });
-  const written = await office.next('desired');
-  assert.equal(written.agents[0].last_active_at, session_mtime);
-  assert.equal(written.revision, revision);
+  // A second acknowledged report is a barrier: any push from the preceding report would already be queued.
   await report(6, 'done', {}, { session_mtime });
+  assert.deepEqual(office.frames, []);
   now += 2000;
   const sleep_request = { agent_id: a.id, pane_id: pane.pane_id, terminal_id: pane.address.terminal_id, sleep_after: '2s', revision: started.agents[0].revision };
   await report(7, 'done', { sleep_requests: [sleep_request] }, { session_mtime });

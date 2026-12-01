@@ -94,8 +94,8 @@ computer within seconds. Side effects:
   Buzz channel or a running background job prevents sleep. `agent edit --sleep-after <duration>` overrides
   the default, `never` opts out, `default` inherits. Policy changes do not wake sleepers.
   `rostr agents --status asleep` lists them; `rostr agent wake <ref>` wakes one without a message and needs
-  operator access on that agent. Wake before changing its kind, node or folder. Expiry still retires the
-  sleeper; wake does not enable a disabled agent.
+  operator access on that agent. Wake before changing its kind, node or folder, disabling resume, or adding
+  a Buzz channel. Expiry still retires the sleeper; wake does not enable a disabled agent.
 
 What herdr actions do to records:
 

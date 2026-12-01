@@ -333,8 +333,8 @@ into that pane, as the first message of the resumed session; it does not send a 
 works with the server unreachable. For remote contact, confirm the sleep screen is still running in the
 foreground before using `send_text` or `submit` from `rostr contact`; never send raw input to an unverified
 pane. An operator can instead use `rostr agent wake`, wait for the live omp agent, and use normal `herdr agent
-prompt`. Wake is a no-op if already awake and does not enable a disabled agent. Wake before changing an asleep
-agent's node, kind or folder.
+prompt`. Wake is a no-op if already awake and does not enable a disabled agent. `Ctrl-D` does not close a valid
+sleep screen. Wake the agent before changing its node, kind or folder, disabling resume, or adding a Buzz channel.
 
 Expiry still closes the verified pane and retires the agent; disabling still means do not launch.
 Conflicts are not resolved automatically. Agent views include `sleep_after`, `asleep_at`, `idle_since`,

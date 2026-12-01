@@ -306,7 +306,7 @@ paths:
       tags: [agents]
       operationId: replaceAgent
       summary: Replace an agent (operator on the agent); omitted optional fields reset to their defaults
-      description: Wake an asleep agent before changing its kind, node or working directory (otherwise 409).
+      description: Wake an asleep agent before changing its kind, node or working directory, or disabling resume (otherwise 409).
       requestBody:
         required: true
         content:
@@ -328,7 +328,7 @@ paths:
       tags: [agents]
       operationId: updateAgent
       summary: Change some fields of an agent (operator on the agent)
-      description: Wake an asleep agent before changing its kind, node or working directory (otherwise 409).
+      description: Wake an asleep agent before changing its kind, node or working directory, or disabling resume (otherwise 409).
       requestBody:
         required: true
         content:
@@ -393,7 +393,7 @@ paths:
         409 `no_channel` (with the agent's `status`) when it has no channel (of `type`).
         Pane wake commands (`send_text` then `submit`, or `submit` alone) are available only after the online node
         verifies the sleep screen and its address. An accepted sleep decision alone does not make the pane safe
-        for raw input. The channel stays listed when its commands are unavailable.
+        for raw input. Safe commands such as `herdr agent prompt` may still be shown at the last reported address.
       parameters:
         - { name: type, in: query, schema: { $ref: '#/components/schemas/ChannelType' }, description: Only channels of this type. }
       responses:
@@ -413,6 +413,7 @@ paths:
       tags: [channels]
       operationId: addChannel
       summary: Add a configured channel (operator on the agent)
+      description: Adding a Buzz channel to an asleep agent returns 409; wake the agent first.
       requestBody:
         required: true
         content:
@@ -437,6 +438,7 @@ paths:
       tags: [channels]
       operationId: updateChannel
       summary: Change a configured channel's type, config or order (operator on the agent)
+      description: Changing a channel's type to Buzz for an asleep agent returns 409; wake the agent first.
       requestBody:
         required: true
         content:
@@ -1677,8 +1679,8 @@ components:
         display:
           description: |
             What the node's plug-in reported, e.g. `{text, commands: {prompt: [argv…], remote_prefix: [argv…]}}`;
-            null until reported. Observed herdr-pane commands are omitted while sleep is transitioning or the
-            pane address is no longer verified on the online node.
+            null until reported. Only raw pane wake commands (`send_text` and `submit`) require fresh verification
+            from the online node; other commands remain last-known.
           type: [object, 'null']
         state: { $ref: '#/components/schemas/ChannelState' }
         reason: { type: string, description: 'Configured channels: why the last attach failed or detached.' }

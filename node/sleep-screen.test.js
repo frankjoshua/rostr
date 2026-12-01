@@ -43,13 +43,14 @@ test('split terminal escapes, mouse reports and kitty keys do not enter the firs
   assert.equal(input.take(), 'leftright');
 });
 
-test('Ctrl-D abandons a pending message, but a control byte in a paste does not exit', () => {
+test('Ctrl-D requests EOF outside paste, without submitting the pending message', () => {
   const input = createWakeInput();
   assert.equal(input.push('\x1b[200~foo\x04bar\x1b[201~'), null);
   assert.equal(input.push('\n'), 'submit');
   assert.equal(input.take(), 'foobar');
   assert.equal(input.push('do not send\r'), 'submit');
-  assert.equal(input.push('\x04untrusted\r'), 'exit');
+  assert.equal(input.push('\x04untrusted\r'), 'eof');
+  assert.equal(input.take(), 'do not send');
 });
 
 test('a screen started for a missing or disabled agent explains why instead of silently returning', (t) => {
