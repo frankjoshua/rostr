@@ -510,7 +510,7 @@ const COMMANDS = {
 
   async 'agent wake'(args) {
     const { values, positionals: [ref] } = parse(args, {}, 1);
-    const r = await api('POST', `/v1/agents/${enc(ref)}/wake`);
+    const r = await api('POST', `/v1/agents/${enc(ref)}/wake`, {});
     return values.json ? r : formatAgent(r.agent);
   },
 

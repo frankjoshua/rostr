@@ -41,7 +41,7 @@ const server = http.createServer((req, res) => {
   let raw = '';
   req.on('data', (c) => { raw += c; });
   req.on('end', () => {
-    requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+    requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, type: req.headers['content-type'], body: raw ? JSON.parse(raw) : null });
     const route = routes[`${req.method} ${req.url}`] || [404, { error: 'not_found', detail: 'no such route' }];
     if (typeof route === 'function') return route(res); // a response that is not the API's JSON
     const [status, payload] = route;
@@ -75,6 +75,14 @@ test('contact --json prints the contact and sends the token', async () => {
   assert.equal(r.code, 0);
   assert.deepEqual(JSON.parse(r.stdout), CONTACT);
   assert.equal(requests[0].auth, 'Bearer rostr_test');
+});
+
+test('agent wake posts a JSON body, which a Tailscale-identified server requires of every POST', async () => {
+  routes[`POST /v1/agents/${CIO}/wake`] = [200, { agent: { id: CIO, name: 'CIO' } }];
+  const r = await run(['agent', 'wake', CIO, '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(requests[0].type, 'application/json');
+  assert.deepEqual(requests[0].body, {});
 });
 
 test('contact without --json prints type, state and text per channel, and runnable commands', async () => {
