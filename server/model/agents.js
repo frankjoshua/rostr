@@ -34,8 +34,8 @@ function nodeState(node, nowMs) {
 
 function agentStatus(row, state, instance) {
   if (row.retired_at) return 'retired';
-  if (row.asleep_at) return 'asleep';
   if (state === 'offline') return 'node_offline';
+  if (row.asleep_at && (!instance || instance.status === 'asleep')) return 'asleep';
   if (instance && instance.status !== 'asleep') return instance.status;
   return row.enabled ? 'missing' : 'disabled';
 }
@@ -78,12 +78,24 @@ function agentsModel(ctx) {
   // Address-book entries for one agent, ordered: ord, configured before observed, oldest first.
   // Observed channels count only from the agent's current node. Every state is listed:
   // the caller decides what a `gone` pane or a `failed` attachment means to it.
-  function channelEntries(row) {
+  function channelEntries(row, { state, instance, nowMs } = {}) {
     const rows = db.prepare(`SELECT * FROM channels WHERE agent_id = ? AND (source = 'configured' OR node_id = ?)
       ORDER BY ord, CASE source WHEN 'configured' THEN 0 ELSE 1 END, created_at, id`).all(row.id, row.node_id);
     return rows.map((c) => {
       const detail = parse(c.detail);
       const entry = { id: c.id, type: c.type, source: c.source, config: parse(c.config), display: detail.display ?? null, state: c.state };
+      if (state && c.source === 'observed' && c.type === 'herdr-pane' && entry.display?.commands) {
+        const { commands, ...description } = entry.display;
+        const screen = Boolean(row.asleep_at && instance?.status === 'asleep');
+        const transitioning = !screen && (row.asleep_at || instance?.status === 'asleep');
+        // Use display metadata only; channel config stays opaque. A connected node can outlive its last pane report.
+        if (row.retired_at || state !== 'online' || c.state !== 'ok' || !c.verified_at
+          || c.verified_at !== instance?.observed_at || nowMs - Date.parse(c.verified_at) >= ONLINE_MS
+          || (screen && (!row.enabled || Date.parse(row.expires_at) <= nowMs))
+          || transitioning || (!screen && (Object.hasOwn(commands, 'send_text') || Object.hasOwn(commands, 'submit')))) {
+          entry.display = description;
+        }
+      }
       if (typeof detail.reason === 'string') entry.reason = detail.reason;
       if (c.source === 'observed') { const node = m.nodeRow(c.node_id); entry.node = { id: node.id, name: node.name }; }
       return Object.assign(entry, { verified_at: c.verified_at, changed_at: c.changed_at });
@@ -99,12 +111,13 @@ function agentsModel(ctx) {
 
   // `worked`: lastWorked's time for this row; `at`: the response's time (one per list, so working agents tie).
   function view(caller, row, { detail = false, worked = lastWorked([row.id]).get(row.id), at = now() } = {}) {
+    const nowMs = clock();
     const node = m.nodeRow(row.node_id);
-    const state = nodeState(node, clock());
-    const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
-      ? channelEntries(row)
-      : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
+    const state = nodeState(node, nowMs);
     const instance = boundInstance(row);
+    const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
+      ? channelEntries(row, { state, instance, nowMs })
+      : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
     const status = agentStatus(row, state, instance);
     return {
       ...desiredRow(row), reports_to: reportsToView(caller, row.reports_to), node_id: row.node_id, node_name: node.name,

@@ -2,8 +2,7 @@
 const { WebSocketServer } = require('ws');
 
 const PING_MS = 20_000;
-// A move names the old node in data.changes.node_id.old. Observation events push only when they
-// change desired state, such as a working transition that resets the sleep timer.
+// A move names the old node in data.changes.node_id.old.
 const PUSH_TYPES = new Set(['agent_created', 'agent_changed', 'agent_retired', 'adopted', 'session_recorded',
   'channel_added', 'channel_changed', 'channel_removed', 'reports_to_changed', 'slept', 'woke']);
 const CLOSE_POLICY = 1008;
@@ -43,7 +42,7 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
       for (const nodeId of conns.keys()) schedule(nodeId);
       return;
     }
-    if (!PUSH_TYPES.has(e.type) && !(e.type === 'status_changed' && (e.data.old === 'working' || e.data.new === 'working'))) return;
+    if (!PUSH_TYPES.has(e.type)) return;
     schedule(e.node_id);
     schedule(e.data?.changes?.node_id?.old);
   });
@@ -65,7 +64,7 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
         return push(nodeId);
       case 'report':
         if (frame.report_id != null && (!Number.isSafeInteger(frame.report_id) || frame.report_id < 1)) return closeWith(ws, 'bad_frame', 'invalid report_id');
-        model.applyReport(nodeId, frame);
+        if (model.applyReport(nodeId, frame)) schedule(nodeId);
         if (frame.report_id != null) ws.send(JSON.stringify({ type: 'report_ack', report_id: frame.report_id }));
         return undefined;
       case 'ack': return model.touchNode(nodeId);

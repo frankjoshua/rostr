@@ -50,7 +50,7 @@ function buildInput(desiredFrame, cfg, observed, localBindings, now = Date.now()
       session_id: cleanSession(a.session_id), resume: a.resume, enabled: a.enabled, expires_at: a.expires_at ?? null,
       ...(a.kind === 'omp' && { revision: a.revision, sleep_after: a.sleep_after, asleep_at: a.asleep_at,
         sleep_terminal_id: a.sleep_terminal_id, last_active_at: a.last_active_at,
-        last_wake_at: a.last_wake_at, created_at: a.created_at }),
+        last_wake_at: a.last_wake_at, created_at: a.created_at, channels: a.channels }),
       launch: profile?.argv, env: profile?.env,
     };
   });
@@ -116,7 +116,7 @@ function buildReport({ observed, bindings, conflicts, pending, herdr, node, revi
     return value && value.pane_id === p.pane_id && value.kind === p.kind && p.session_id && value.session === p.session_id
       ? cleanInference(value.inference) : null;
   };
-  const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map(({ sleep_screen, ...p }) => ({
+  const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map(({ sleep_screen, sleep_probe_failed, terminal_title, ...p }) => ({
     ...p,
     address: { herdr_session: herdr.session, socket_path: herdr.socketPath, workspace_id: p.workspace_id, pane_id: p.pane_id, terminal_id: p.terminal_id },
     herdr_name: p.agent_name,

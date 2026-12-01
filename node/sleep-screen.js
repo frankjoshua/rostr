@@ -1,40 +1,77 @@
 'use strict';
 const fs = require('node:fs');
-const path = require('node:path');
+const { SCREEN_TITLE, wakePath, writeWake } = require('./sleep-state');
+const { cleanSession } = require('../shared/clean');
 
-const PASTE_START = '\x1b[200~', PASTE_END = '\x1b[201~';
+const MOUSE_OFF = '\x1b[?9;1000;1001;1002;1003;1004;1005;1006;1015;1016l';
 const MAX_PROMPT_BYTES = 120 * 1024; // below Linux's limit for a single exec argument
-const wakePath = (desiredPath, id) => path.join(path.dirname(desiredPath), `wake-${id}.json`);
+const QUIET_MS = 1000; // allow the rest of an unbracketed paste to arrive before submitting or exiting
 
 function createWakeInput() {
-  let text = '', tail = '', pasting = false, overflow = false;
+  let text = '', pasting = false, overflow = false, submit = false;
+  let state = '', params = '', mouseBytes = 0, osc = false;
   function push(chunk) {
-    const input = tail + chunk;
-    tail = '';
-    let submit = false;
-    for (let i = 0; i < input.length; i++) {
-      const c = input[i];
-      if (c === '\x1b') {
-        const marker = [PASTE_START, PASTE_END].find((m) => input.startsWith(m, i));
-        if (marker) { pasting = marker === PASTE_START; i += marker.length - 1; submit = false; continue; }
-        const rest = input.slice(i);
-        if (PASTE_START.startsWith(rest) || PASTE_END.startsWith(rest)) { tail = rest; break; }
+    let cleared = false;
+    for (const c of chunk) {
+      if (mouseBytes) { mouseBytes--; continue; }
+      if (state === 'string' || state === 'string-esc') {
+        if ((osc && c === '\x07') || c === '\x9c' || (state === 'string-esc' && c === '\\')) state = '';
+        else state = c === '\x1b' ? 'string-esc' : 'string';
+        continue;
       }
-      submit = !pasting && (c === '\r' || c === '\n');
-      if (!pasting && c === '\x03') { text = ''; overflow = false; }
-      else if (!pasting && (c === '\x7f' || c === '\b')) text = text.replace(/[^]$/u, '');
-      else if (c !== '\0' && !overflow) {
+      if (!pasting && c === '\x04') return 'exit';
+      if (!pasting && c === '\x03') {
+        text = state = '';
+        overflow = submit = false;
+        cleared = true;
+        continue;
+      }
+      if (c === '\x1b') { state = 'esc'; continue; }
+      if (c === '\x9b' || c === '\x8f') { state = c === '\x9b' ? 'csi' : 'ss3'; params = ''; continue; }
+      if ('\x90\x98\x9d\x9e\x9f'.includes(c)) { state = 'string'; osc = c === '\x9d'; continue; }
+      if (state === 'esc') {
+        if (c === '[' || c === 'O') { state = c === '[' ? 'csi' : 'ss3'; params = ''; continue; }
+        if (']PX^_'.includes(c)) { state = 'string'; osc = c === ']'; continue; }
+      }
+      if (state === 'csi' || state === 'ss3') {
+        if (c >= '\x20' && c <= '\x3f') {
+          if (params !== null) params = params.length < 3 ? params + c : null;
+          continue;
+        }
+        if (state === 'csi' && c === '[' && params === '') { state = 'ss3'; continue; } // Linux console F1–F5
+        if (c >= '\x40' && c <= '\x7e') {
+          if (state === 'csi' && c === '~' && (params === '200' || params === '201')) {
+            pasting = params === '200';
+            submit = false;
+          }
+          // Legacy X10 mouse reports append three encoded coordinates after the CSI final byte.
+          if (state === 'csi' && c === 'M' && params === '') mouseBytes = 3;
+          state = '';
+          continue;
+        }
+      } else if (state === 'esc' || state === 'esc-intermediate') {
+        if (c >= '\x20' && c <= '\x2f') { state = 'esc-intermediate'; continue; }
+        if (c >= '\x30' && c <= '\x7e') { state = ''; continue; }
+      }
+      state = '';
+      const newline = c === '\r' || c === '\n';
+      if (!newline && c !== '\t' && (c < ' ' || (c >= '\x7f' && c <= '\x9f'))) {
+        if (!pasting && (c === '\x7f' || c === '\b')) { text = text.replace(/[^]$/u, ''); submit = false; }
+        continue;
+      }
+      submit = !pasting && newline;
+      if (!overflow) {
         if (text.length > MAX_PROMPT_BYTES) overflow = true;
         else text += c;
       }
     }
-    return submit && !tail;
+    return submit ? 'submit' : cleared ? 'clear' : null;
   }
   function take() {
     const message = text.replace(/\r\n?/g, '\n').replace(/\n$/, '');
     const tooLong = overflow || Buffer.byteLength(message) > MAX_PROMPT_BYTES;
     text = '';
-    overflow = false;
+    overflow = submit = false;
     return tooLong ? null : message;
   }
   return { push, take };
@@ -42,52 +79,85 @@ function createWakeInput() {
 
 function main(desiredPath, id, asleepAt, configPath, session) {
   const agent = () => JSON.parse(fs.readFileSync(desiredPath, 'utf8')).agents.find((a) => a.id === id);
+  const out = (value) => fs.writeSync(process.stdout.fd, value);
+  const safeText = (value) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+  function invalid(current) {
+    if (!current) return 'the agent was retired or moved to another node';
+    if (!current.enabled) return 'the agent is disabled';
+    if (current.expires_at && Date.parse(current.expires_at) <= Date.now()) return 'the agent has expired';
+    if (current.asleep_at !== asleepAt) return 'this sleep is no longer current';
+    if (current.kind !== 'omp' || !current.resume || !cleanSession(current.session_id)) return 'there is no exact omp session to resume';
+    return null;
+  }
   const asleep = agent();
-  if (asleep?.asleep_at !== asleepAt) return; // a wake or edit beat pane run
-  const name = asleep.name.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+  const name = safeText(asleep?.name ?? 'agent');
+  const explain = (reason) => out(`\r\nCould not wake ${name}: ${safeText(reason)}.\r\n`);
+  const why = invalid(asleep);
+  if (why) { explain(why); return; }
   const input = createWakeInput();
   const stdin = process.stdin;
-  const out = (value) => fs.writeSync(process.stdout.fd, value);
-  const raw = (on) => { stdin.setRawMode(on); out(on ? '\x1b[?2004h' : '\x1b[?2004l'); };
-  let timer;
+  const title = (value) => out(`\x1b]2;${value}\x07`);
+  function raw(on) {
+    if (!on) title('');
+    stdin.setRawMode(on);
+    out(on ? `${MOUSE_OFF}\x1b[=0u\x1b[?2004h` : '\x1b[?2004l');
+  }
+  let timer, closing = false;
+  function leave(reason) {
+    clearTimeout(timer);
+    raw(false);
+    if (reason) out(`\r\n${reason}\r\n`);
+    process.exit(0);
+  }
   function finish() {
     const message = input.take();
-    if (message === null) { out('\r\nMessage too long; send a shorter message, or press Enter to wake.\r\n'); return; }
     const current = agent();
-    if (current?.asleep_at !== asleepAt || !current.enabled || current.kind !== 'omp'
-      || (current.expires_at && Date.parse(current.expires_at) <= Date.now())) return;
+    const reason = invalid(current) ?? (current.cwd !== asleep.cwd ? 'the agent folder changed' : null);
+    if (reason) { explain(reason); leave(); return; }
+    if (message === null) { out('\r\nMessage too long; send a shorter message, or press Enter to wake.\r\n'); return; }
     const { loadConfig } = require('./config');
     const { resumeArgs } = require('../shared/reconcile');
-    const { cleanSession } = require('../shared/clean');
     const config = loadConfig(configPath, session);
     const profile = Object.hasOwn(config.profiles, current.profile) && config.profiles[current.profile];
-    if (!profile || !config.accepted_spaces.includes(current.space_slug)) throw new Error('no accepted launch profile for this agent');
-    const resume = resumeArgs('omp', current.resume, cleanSession(current.session_id));
+    if (!profile || !config.accepted_spaces.includes(current.space_slug)) {
+      explain('there is no accepted launch profile for this agent');
+      leave();
+      return;
+    }
+    const resume = resumeArgs('omp', true, cleanSession(current.session_id));
     // -- makes even flag-shaped messages and @file text literal. Nothing typed enters rostr's report.
     const argv = ['env', ...profile.argv, ...resume, ...(message ? ['--', message] : [])];
-    const wake = wakePath(desiredPath, id);
-    fs.writeFileSync(`${wake}.tmp`, JSON.stringify({ asleep_at: asleepAt, woke_at: new Date().toISOString() }), { mode: 0o600 });
-    fs.renameSync(`${wake}.tmp`, wake);
+    writeWake(desiredPath, id, asleepAt, 'input');
     raw(false);
     try {
       process.execve('/usr/bin/env', argv, { ...process.env, ...profile.env });
     } catch (error) {
-      fs.unlinkSync(wake);
+      fs.rmSync(wakePath(desiredPath, id), { force: true });
       raw(true);
+      title(`${SCREEN_TITLE}${process.pid}`);
       throw error;
     }
   }
-  process.on('SIGTERM', () => { raw(false); process.exit(0); });
+  process.on('SIGTERM', () => leave());
   stdin.setEncoding('utf8');
   raw(true);
   out(`${name} is asleep (idle since ${asleep.idle_since}). Type a message and press Enter to wake it, or just press Enter.\r\n`);
   stdin.on('data', (chunk) => {
     clearTimeout(timer);
-    if (input.push(chunk)) timer = setTimeout(() => {
-      try { finish(); } catch (e) { out(`\r\nCould not wake ${name}: ${e.message}\r\n`); }
-    }, 1000);
+    const action = closing ? 'exit' : input.push(chunk);
+    if (action === 'clear') out('\r\n^C Message cleared.\r\n');
+    if (action === 'exit') {
+      if (!closing) title('');
+      closing = true;
+      timer = setTimeout(() => leave('Sleep screen closed without waking.'), QUIET_MS);
+    } else if (action === 'submit') {
+      timer = setTimeout(() => {
+        try { finish(); } catch (e) { explain(e.message); }
+      }, QUIET_MS);
+    }
   });
+  title(`${SCREEN_TITLE}${process.pid}`);
 }
 
 if (require.main === module) main(...process.argv.slice(2));
-module.exports = { createWakeInput, wakePath };
+module.exports = { createWakeInput };

@@ -88,18 +88,20 @@ test('desiredFor: contract row shape, live agents of this node only, bindings, r
   assert.deepEqual(w.model.desiredFor(w.laptop.id).agents.map((a) => a.id), [other.id]);
 });
 
-function sleepWorld(patch = {}, global = '2s') {
+function sleepWorld(patch = {}, global = '2s', session = 'S1') {
   const w = world();
   w.hello();
   w.model.setSleepSettings(w.alice(), { sleep_after: global });
-  w.cio = w.model.updateAgent(w.alice(), w.cio.id, { relaunch_on_exit: false, ...patch }).agent;
-  w.idle = (o = {}) => w.inst({ status: 'idle', focused: false, ...o });
+  w.model.updateAgent(w.alice(), w.cio.id, { relaunch_on_exit: false, ...patch });
+  w.agent = () => w.model.getAgent(w.alice(), w.cio.id).agent;
+  if (session) w.report({ instances: [], channels: [], sessions: [{ agent_id: w.cio.id, session_id: session }] });
+  w.cio = w.agent();
+  w.idle = (o = {}) => w.inst({ status: 'idle', focused: false, session_id: session, ...o });
   w.bound = () => w.report({ instances: [w.idle()] });
   w.request = (o = {}) => ({ agent_id: w.cio.id, pane_id: 'w1:p1', terminal_id: 't1', sleep_after: '2s', revision: w.cio.revision, ...o });
   w.trySleep = (o = {}, frame = {}, nodeId = w.office.id) => w.model.applyReport(nodeId, {
-    revision: w.model.desiredFor(nodeId).revision, instances: [w.idle()], sleep_requests: [w.request(o)], ...frame,
+    revision: w.model.desiredFor(nodeId).revision, instances: [w.idle()], channels: [w.chan()], sleep_requests: [w.request(o)], ...frame,
   });
-  w.agent = () => w.model.getAgent(w.alice(), w.cio.id).agent;
   w.sleep = () => { w.bound(); w.clock.ms = T0 + 2000; w.trySleep(); return w.agent().asleep_at; };
   return w;
 }
@@ -110,6 +112,11 @@ test('sleep request: only a fresh, eligible, unfocused bound omp pane can sleep'
     'agent opted out': { patch: { sleep_after: 'never' } },
     'disabled': { patch: { enabled: false } },
     'other kind': { patch: { kind: 'claude' }, instance: { kind: 'claude' } },
+    'does not resume': { patch: { resume: false } },
+    'no stored session': { session: null },
+    'no reported session': { instance: { session_id: null } },
+    'different reported session': { instance: { session_id: 'another' } },
+    'configured Buzz, even when not attached': { buzz: true },
     'expired at this instant': { patch: { expires_at: new Date(T0 + 2000).toISOString() } },
     'effective duration changed': { patch: { sleep_after: '3s' }, seconds: 3 },
     'stale row revision': { request: { revision: 1 } },
@@ -137,7 +144,8 @@ test('sleep request: only a fresh, eligible, unfocused bound omp pane can sleep'
     'different node': { foreign: true },
   })) {
     await t.test(reason, () => {
-      const w = sleepWorld(opts.patch, opts.global);
+      const w = sleepWorld(opts.patch, opts.global, opts.session);
+      if (opts.buzz) w.buzz('CIO', { config: {} });
       if (opts.accepts === false) w.hello(w.office.id, { accepted_spaces: ['personal'] });
       if (!opts.unbound) w.bound();
       w.clock.ms = T0 + 1000 * (opts.seconds ?? 2);
@@ -156,6 +164,18 @@ test('sleep request: only a fresh, eligible, unfocused bound omp pane can sleep'
   }
 });
 
+test('a sleep request cannot nominate a session recorded in the same report', () => {
+  const w = sleepWorld();
+  w.bound();
+  w.clock.ms = T0 + 2000;
+  const session_id = 'replacement';
+  w.trySleep({ revision: w.cio.revision + 1 }, {
+    instances: [w.idle({ session_id })], sessions: [{ agent_id: w.cio.id, session_id }],
+  });
+  assert.equal(w.agent().session_id, session_id);
+  assert.equal(w.agent().asleep_at, null);
+});
+
 test('sleep waits for the full delay after work ended, even when the REST activity event has expired', () => {
   const w = sleepWorld({ sleep_after: '2s' }, '30m');
   const stamp = (ms) => new Date(T0 + ms).toISOString();
@@ -172,37 +192,112 @@ test('sleep waits for the full delay after work ended, even when the REST activi
   w.trySleep();
   assert.equal(w.agent().asleep_at, null);
   w.clock.ms = T0 + 6000;
-  w.trySleep({}, { instances: [w.idle({ status: 'done' })] });
+  w.trySleep();
   const a = w.agent();
-  assert.deepEqual([a.status, a.asleep_at, a.idle_since, a.sleep_reason], ['asleep', stamp(6000), stamp(4000), 'idle 2s']);
+  assert.deepEqual([a.status, a.asleep_at, a.idle_since, a.sleep_reason], ['idle', stamp(6000), stamp(4000), 'idle 2s']);
   assert.equal(Object.hasOwn(a, 'sleep_terminal_id'), false);
   assert.equal(w.model.desiredFor(w.office.id).agents[0].sleep_terminal_id, 't1');
   assert.equal(w.types().filter((type) => type === 'slept').length, 1);
 });
 
-test('sleep preserves the pane and channels, remains visible offline, and ignores an exited retirement', () => {
+test('a pending sleep shows the live status; only a fresh screen report publishes wake commands', () => {
   const w = sleepWorld();
-  const buzz = w.buzz();
-  const asleep = w.sleep();
+  const contact = () => w.model.contact(w.alice(), w.cio.id, 'herdr-pane');
+  const commands = { send_text: ['herdr', 'pane', 'send-text', 'w1:p1', '<text>'], submit: ['herdr', 'pane', 'send-keys', 'w1:p1', 'enter'] };
+  const screen = { ...w.chan(), display: { text: 'sleep screen', commands } };
+  const observedBuzz = { ...w.chan(), type: 'buzz' }; // observed channels are not the configured Buzz veto
+  w.bound();
+  w.clock.ms = T0 + 2000;
+  w.trySleep({}, { channels: [screen, observedBuzz] });
+  const asleep = w.agent().asleep_at;
   assert.ok(asleep);
+  assert.equal(w.agent().status, 'idle');
+  assert.equal(contact().status, 'idle');
+  assert.equal(contact().channels[0].display.commands, undefined);
+  assert.equal(w.agent().channels.find((c) => c.type === 'herdr-pane').display.commands, undefined);
+  assert.deepEqual(w.model.listAgents(w.alice(), { status: 'asleep' }).agents, []);
+  w.report({ instances: [], channels: [screen, observedBuzz] });
+  assert.equal(contact().status, 'asleep');
+  assert.equal(contact().channels[0].display.commands, undefined);
+  w.bound();
   assert.equal(w.model.desiredFor(w.office.id).bindings[w.cio.id].terminal_id, 't1');
-  w.report({
-    instances: [w.idle({ status: 'asleep', kind: null })],
-    channels: [w.chan(), w.att(buzz.id, 'detached')],
-    channel_changes: [{ op: 'remove', agent_id: w.cio.id, channel_id: buzz.id }],
+
+  const showScreen = () => w.report({
+    instances: [w.idle({ status: 'asleep', kind: null, session_id: null })],
+    channels: [screen, observedBuzz],
     agent_changes: [{ op: 'retire', reason: 'exited', agent_id: w.cio.id, pane_id: 'w1:p1' }],
   });
-  const contact = w.model.contact(w.alice(), w.cio.id);
-  assert.equal(contact.status, 'asleep');
-  assert.equal(contact.channels.find((c) => c.id === buzz.id).state, 'detached');
+  showScreen();
+  assert.equal(w.agent().status, 'asleep');
+  assert.equal(contact().status, 'asleep');
+  assert.deepEqual(contact().channels[0].display.commands, commands);
   assert.equal(w.model.metrics().agents.find((a) => a.agent_id === w.cio.id).up, false);
+  assert.deepEqual(w.model.health(), { status: 'ok', issues: [] });
+
+  w.clock.ms += 91_000;
+  w.model.touchNode(w.office.id); // a live socket's acknowledgement is not proof that the screen still runs
+  assert.equal(contact().channels[0].display.commands, undefined);
+  showScreen();
+  assert.deepEqual(contact().channels[0].display.commands, commands);
+  w.model.nodeDisconnected(w.office.id);
+  assert.equal(contact().channels[0].display.commands, undefined);
+  w.hello(); // a new connection must re-verify even when the old address was recent
+  assert.equal(contact().channels[0].display.commands, undefined);
+  showScreen();
+  assert.deepEqual(contact().channels[0].display.commands, commands);
+
   w.model.nodeDisconnected(w.office.id);
   w.clock.ms += 601_000;
   assert.equal(w.agent().node_state, 'offline');
+  assert.equal(w.agent().status, 'node_offline');
   assert.equal(w.agent().asleep_at, asleep);
   assert.equal(w.agent().retired_at, null);
-  assert.deepEqual(w.model.listAgents(w.alice(), { status: 'asleep' }).agents.map((a) => a.id), [w.cio.id]);
-  assert.deepEqual(w.model.health(), { status: 'ok', issues: [] });
+  assert.equal(contact().status, 'node_offline');
+  assert.equal(contact().channels[0].display.commands, undefined);
+  assert.deepEqual(w.model.listAgents(w.alice(), { status: 'asleep' }).agents, []);
+  assert.deepEqual(w.model.health(), { status: 'critical', issues: [
+    { reason: 'node_offline', node: 'workstation', agent: 'CIO', agent_id: w.cio.id },
+  ] });
+});
+
+test('live status changes and verified session mtime delay sleep without changing REST activity', () => {
+  const w = sleepWorld();
+  const stamp = (ms) => new Date(T0 + ms).toISOString();
+  const activity = () => w.model.desiredFor(w.office.id).agents[0].last_active_at;
+  w.bound();
+  w.clock.ms = T0 + 3000;
+  w.trySleep({}, { instances: [w.idle({ status: 'done' })] });
+  assert.equal(w.agent().asleep_at, null, 'an idle → done transition is activity');
+  assert.equal(activity(), stamp(3000));
+  w.clock.ms = T0 + 4000;
+  w.trySleep();
+  assert.equal(w.agent().asleep_at, null, 'a done → idle transition is activity');
+  assert.equal(activity(), stamp(4000));
+
+  w.clock.ms = T0 + 7000;
+  const newer = stamp(6500);
+  for (const evidence of [
+    { session_mtime: '2026-02-30T00:00:00.000Z' },
+    { session_mtime: stamp(9000) },
+    { session_mtime: stamp(3000) },
+    { session_mtime: newer, session_id: null },
+    { session_mtime: newer, session_id: 'other-session' },
+    { session_mtime: newer, kind: 'codex' },
+    { session_mtime: newer, cwd: '/another' },
+  ]) {
+    w.report({ instances: [w.idle(evidence)] });
+    assert.equal(activity(), stamp(4000));
+  }
+  w.model.applyReport(w.laptop.id, { instances: [w.idle({ session_mtime: newer })] });
+  assert.equal(activity(), stamp(4000));
+  w.trySleep({}, { instances: [w.idle({ session_mtime: newer })] });
+  assert.equal(w.agent().asleep_at, null, 'a short turn while disconnected is activity in the same report as the sleep request');
+  assert.equal(activity(), newer);
+  assert.equal(w.agent().last_active_at, null);
+
+  w.clock.ms = T0 + 8500;
+  w.trySleep({}, { instances: [w.idle({ session_mtime: newer })] });
+  assert.equal(w.agent().idle_since, newer, 'a replayed mtime does not extend the idle period');
 });
 
 test('wake requests only match their own current sleep; a wake restarts the idle timer', () => {

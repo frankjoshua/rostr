@@ -391,8 +391,9 @@ paths:
       description: |
         Every channel in every state; the caller decides what `gone` or `failed` means to it.
         409 `no_channel` (with the agent's `status`) when it has no channel (of `type`).
-        An asleep herdr-pane channel can report pane commands such as `send_text` then `submit`
-        to wake with a message, or `submit` alone to wake without one; it does not expose an agent `prompt` command.
+        Pane wake commands (`send_text` then `submit`, or `submit` alone) are available only after the online node
+        verifies the sleep screen and its address. An accepted sleep decision alone does not make the pane safe
+        for raw input. The channel stays listed when its commands are unavailable.
       parameters:
         - { name: type, in: query, schema: { $ref: '#/components/schemas/ChannelType' }, description: Only channels of this type. }
       responses:
@@ -1313,7 +1314,10 @@ components:
       type: string
       enum: [claude, codex, pi, omp]
     AgentStatus:
-      description: Includes `asleep` for a persisted auto-sleep decision; the pane and session remain registered. Other statuses describe retirement, node availability, the bound instance, or a missing or disabled agent.
+      description: |
+        Retirement takes precedence, then an offline node reports `node_offline`. A stored sleep decision shows
+        `asleep` when the bound instance reports `asleep` or no instance is available; it does not override
+        another observed status. A sleep status alone does not verify an address for raw input.
       type: string
       enum: [retired, node_offline, idle, working, blocked, done, exited, unknown, missing, disabled, asleep]
     NodeState:
@@ -1671,7 +1675,10 @@ components:
         source: { type: string, enum: [configured, observed] }
         config: { $ref: '#/components/schemas/ChannelConfig' }
         display:
-          description: 'What the node''s plug-in reported for people and scripts, e.g. `{text, commands: {prompt: [argv…], remote_prefix: [argv…]}}`; null until reported.'
+          description: |
+            What the node's plug-in reported, e.g. `{text, commands: {prompt: [argv…], remote_prefix: [argv…]}}`;
+            null until reported. Observed herdr-pane commands are omitted while sleep is transitioning or the
+            pane address is no longer verified on the online node.
           type: [object, 'null']
         state: { $ref: '#/components/schemas/ChannelState' }
         reason: { type: string, description: 'Configured channels: why the last attach failed or detached.' }
@@ -1683,7 +1690,7 @@ components:
           properties:
             id: { type: string }
             name: { type: string }
-        verified_at: { type: [string, 'null'], description: Last report that confirmed it. }
+        verified_at: { type: [string, 'null'], description: 'Last report that confirmed it; an observed pane must be verified again after reconnect.' }
         changed_at: { type: [string, 'null'], description: Last state or address change. }
       if: { properties: { source: { const: observed } } }
       then: { required: [node] }
@@ -2086,6 +2093,14 @@ components:
               status: { $ref: '#/components/schemas/InstanceStatus' }
               focused: { type: boolean, description: Must be explicitly false in the report for the server to accept a sleep request. }
               session_id: { $ref: '#/components/schemas/ReportedSession' }
+              session_mtime:
+                type: string
+                format: date-time
+                pattern: '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$'
+                description: |
+                  Optional UTC modification time of the observed omp session file, not its path. Only a live
+                  instance of this node's own agent with the matching stored session contributes to sleep
+                  activity. Invalid, future, or older observations do not advance activity.
               agent_id: { type: [string, 'null'], description: The agent bound to this pane. }
               links:
                 $ref: '#/components/schemas/Links'
@@ -2237,8 +2252,9 @@ components:
         sleep_requests:
           description: |
             Requests for a bound, enabled, unexpired omp agent in an unfocused `idle` or `done` pane.
-            The server rechecks eligibility, revision and effective policy, persists accepted sleep decisions,
-            and sends desired state. The node does not stop the program until desired state confirms sleep.
+            Requires resume enabled, the exact stored session reported by the pane, and no configured Buzz
+            channel. The server rechecks eligibility, activity, revision and policy before persisting a sleep
+            decision and sending desired state. The node does not stop the program before that confirmation.
           type: array
           items:
             type: object
@@ -2310,7 +2326,12 @@ components:
           properties:
             reports_to: { type: [string, 'null'], description: 'The principal id it reports to (an agent''s id is its principal id), or null.' }
             sleep_terminal_id: { type: [string, 'null'], description: Terminal identity for the persisted sleep decision; node-only. }
-            last_active_at: { type: [string, 'null'], format: date-time, description: Latest recorded transition to or from working; null when none. }
+            last_active_at:
+              type: [string, 'null']
+              format: date-time
+              description: |
+                Durable sleep activity: the latest live-status transition or verified omp session modification
+                time; null if none. It is independent of the REST agent view's working-only activity.
             created_at: { type: string, format: date-time, description: Used as the idle reference when neither activity nor wake has been recorded. }
             channels:
               description: Configured channels.

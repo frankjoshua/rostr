@@ -58,10 +58,10 @@ one quoted `ssh` argument, so the text must not contain a single quote; reword i
 the inner `herdr agent prompt <name> '<text>'` directly (a single quote is then written `'\''`). Do not guess
 pane ids or herdr names, and do not type into panes you were not asked to touch.
 
-An `asleep` agent has a sleep screen, not a running agent. Use its printed `send_text` then `submit` pane
-commands (replace only `<text>`), not `herdr agent prompt`; `submit` alone wakes without sending a message.
-Typing into the pane and pressing Enter also works while the server is unreachable. The node forwards only
-what was typed there; it never sends its own prompt.
+An `asleep` agent may be waiting for its sleep screen, especially after a restart. Use `send_text` and `submit`
+only after verifying the sleep screen is still in the foreground of that pane; never type raw input into a
+shell. When you can't verify it, use `rostr agent wake`, wait for omp, then use normal `herdr agent prompt`.
+Typing directly into a visible sleep screen and pressing Enter also works while the server is unreachable.
 
 `contact` errors: `404` unknown or not visible, exit 2 missing `member`, `409 no_channel` nothing usable now.
 
@@ -90,8 +90,9 @@ computer within seconds. Side effects:
 - `rostr sleep-after` reads the server-wide policy. `rostr sleep-after 24h` sets it; `off` stops new sleeps
   including per-agent overrides. Changing the global setting needs the bootstrap server owner with manage
   scope or operator access on every space. Agent-only or node-only grants do not qualify.
-- Only idle or done omp agents in verified, unfocused panes auto-sleep. `agent edit --sleep-after <duration>`
-  overrides the default, `never` opts out, `default` inherits. Policy changes do not wake sleepers.
+- Only idle or done omp agents in verified, unfocused panes with a resumable session auto-sleep. A configured
+  Buzz channel or a running background job prevents sleep. `agent edit --sleep-after <duration>` overrides
+  the default, `never` opts out, `default` inherits. Policy changes do not wake sleepers.
   `rostr agents --status asleep` lists them; `rostr agent wake <ref>` wakes one without a message and needs
   operator access on that agent. Wake before changing its kind, node or folder. Expiry still retires the
   sleeper; wake does not enable a disabled agent.

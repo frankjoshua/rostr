@@ -111,12 +111,15 @@ function matchSleeping(m, agent, observed, bindings, desired) {
 
 function canSleep(agent, pane, binding, global, now) {
   if (!agent.enabled || agent.kind !== 'omp' || agent.asleep_at || isExpired(agent, now)
-    || !pane || pane.kind !== 'omp' || pane.focused !== false || pane.cwd !== agent.cwd
+    || !agent.resume || !agent.session_id || agent.channels?.some((c) => c.type === 'buzz')
+    || !pane || pane.sleep_probe_failed || pane.kind !== 'omp' || pane.focused !== false || pane.cwd !== agent.cwd
     || (pane.agent_status !== 'idle' && pane.agent_status !== 'done') || !pane.terminal_id
     || binding?.terminal_id !== pane.terminal_id || binding?.pane_id !== pane.pane_id
-    || (agent.session_id ? pane.session_id !== agent.session_id : pane.agent_name !== agent.name || pane.session_id)) return false;
+    || pane.session_id !== agent.session_id) return false;
   const delay = parseSleepAfter(sleepDelay(global, agent.sleep_after));
-  return delay !== null && now - Date.parse(idleSince(agent)) >= delay;
+  const since = Date.parse(idleSince(agent));
+  const mtime = Date.parse(pane.session_mtime);
+  return delay !== null && now - (mtime > since ? mtime : since) >= delay;
 }
 
 // Rule 1: the remembered pane is still there with the same kind and cwd. Otherwise forget it.
@@ -147,6 +150,7 @@ function matchByCwd(m, agent, observed, desired) {
 // The spec's action table for one desired agent and its matched pane (or none). relabel: the agents matched in
 // the pane's workspace agree on its label.
 function actionsFor(agent, pane, backoff, now, relabel) {
+  if (pane?.sleep_probe_failed) return [];
   const actions = [];
   if (agent.asleep_at || pane?.sleep_screen) {
     if (pane && relabel && pane.workspace_label !== agent.workspace_label) {

@@ -15,7 +15,9 @@ const { readJson, writeJson, statePath, stateDir, lockLoop } = require('./state'
 const { makeHerdr, socketPathFor } = require('./herdr');
 const { observe } = require('./observe');
 const { applyActions } = require('./apply');
-const { observeScreens, readInputWakes } = require('./sleep-state');
+const { observeScreens, readWakes, writeWake, infoFor, ompProcess } = require('./sleep-state');
+const { observeSessionActivity, processTree, hasLiveJobs } = require('./sleep-activity');
+const buzz = require('./channels/buzz');
 const { connect } = require('./link');
 const { planAttachments, runAttachments } = require('./attach');
 const { buildInput, exitResults, dueRefusals, buildReport, markSent, queueResults, queueUsage, helloFrame } = require('./pass');
@@ -181,19 +183,23 @@ function main() {
       const revision = desired.revision; // the desired state this pass works from; a push may replace it meanwhile
       const snapshot = observe(herdr.cli);
       const now = Date.now();
-      const inputWakes = readInputWakes(desiredPath, desired.agents);
+      const localWakes = readWakes(desiredPath, desired.agents);
       const locallyAwake = (a) => {
-        const wake = a && inputWakes[a.id];
+        const wake = a && localWakes[a.id];
         return wake?.asleep_at && wake.asleep_at === a.asleep_at ? { ...a, asleep_at: null, last_wake_at: wake.woke_at } : a;
       };
-      observeScreens(herdr.cli, snapshot.observed, bindings, desired, desiredPath);
+      observeScreens(snapshot.observed, bindings, desired, desiredPath);
+      const knownBindings = { ...desired.bindings, ...bindings };
+      if (desired.sleep_after) observeSessionActivity(snapshot.observed, knownBindings, desired.agents, now);
+      const unverified = new Set(snapshot.observed.filter((p) => p.sleep_probe_failed).map((p) => p.pane_id));
       const sleeping = new Set(desired.agents.filter((a) => a.asleep_at).map((a) => a.id));
       const expiring = new Set(desired.agents.filter((a) => isExpired(a, now) || backoff[a.id]?.expiring).map((a) => a.id));
       const kept = pruneRemoved(removed, desired.agents, now);
       if (Object.keys(kept).length !== Object.keys(removed).length) { removed = kept; writeJson('removed-worktrees.json', removed); }
       const stillClosed = keepDesired(closed, desired.agents);
       if (Object.keys(stillClosed).length !== Object.keys(closed).length) { closed = stillClosed; writeJson('closed-panes.json', closed); }
-      const ends = new Set(desired.agents.filter((a) => a.relaunch_on_exit === false && !sleeping.has(a.id)).map((a) => a.id));
+      const ends = new Set(desired.agents.filter((a) => a.relaunch_on_exit === false && !sleeping.has(a.id)
+        && !unverified.has(knownBindings[a.id]?.pane_id)).map((a) => a.id));
       const stillExited = keepDesired(exits, desired.agents.filter((a) => ends.has(a.id)));
       if (Object.keys(stillExited).length !== Object.keys(exits).length) { exits = stillExited; writeJson('exited-agents.json', exits); }
       const nowReleased = releasedPanes(released, { bindings, agents: desired.agents, observed: snapshot.observed });
@@ -222,12 +228,20 @@ function main() {
       const refused = new Set([...input.refused.map((r) => r.agent_id), ...out]);
       const plan = reconcile(input.desired, input.observed, input.bindings, { now, backoff, sleepAfter: canRunScreen ? desired.sleep_after : null });
       const sleepRequests = [];
+      let jobs;
       const actions = plan.actions.filter((a) => {
         if (a.type === 'request_sleep') {
-          sleepRequests.push({ agent_id: a.id, pane_id: a.pane_id, terminal_id: a.terminal_id, sleep_after: a.sleep_after, revision: a.revision });
+          jobs ??= processTree() || false;
+          if (jobs) {
+            let omp;
+            try { omp = ompProcess(infoFor(herdr.cli, a.pane_id)); } catch { /* no verified foreground job */ }
+            if (omp && !hasLiveJobs(jobs, omp.pid)) {
+              sleepRequests.push({ agent_id: a.id, pane_id: a.pane_id, terminal_id: a.terminal_id, sleep_after: a.sleep_after, revision: a.revision });
+            }
+          }
           return false;
         }
-        return a.type !== 'wake_screen' || !inputWakes[a.id];
+        return a.type !== 'wake_screen' || !localWakes[a.id];
       });
       const runnable = new Set(input.desired.map((d) => d.id));
       const held = new Set([
@@ -246,11 +260,11 @@ function main() {
       const changesText = JSON.stringify(work.changes);
       if (changesText !== lastChanges) { lastChanges = changesText; if (work.changes.length) log(`agent changes: ${work.changes.map((c) => `${c.op}:${c.name || c.agent_id}`).join(' ')}`); }
       if (actions.length) log(`${why}: ${actions.map(describe).join(' ')}`);
-      if (actions.some((a) => a.type === 'launch' || a.type === 'wake_screen')) {
-        // A launch waits up to 90 s per agent: first tell the server what is down now, with its channels
-        // detached. State only; sessions and results go in the pass's final report.
+      const channelHolds = actions.filter((a) => a.type === 'sleep_screen' || a.type === 'wake_screen').map((a) => a.id);
+      if (channelHolds.length || actions.some((a) => a.type === 'launch')) {
+        // Detach configured channels before exposing a shell, and report early for slow transitions.
         const matched = Object.fromEntries(Object.entries(plan.matches).map(([id, pane_id]) => [id, { pane_id }]));
-        const step = attachStep(snapshot.observed, matched, refused);
+        const step = attachStep(snapshot.observed, matched, new Set([...refused, ...channelHolds]));
         const inference = reportedInference(inferenceAgents(input.desired, matched, snapshot.observed), usage);
         link.send(buildReport({ observed: snapshot.observed, bindings: matched, conflicts: plan.conflicts, pending: { sessions: {}, results: [] }, herdr: herdrInfo, node, revision, links: cfg.links, inference, ...step }));
       }
@@ -259,6 +273,9 @@ function main() {
         desired: input.desired, bindings: input.bindings, backoff, log, holdMs: knobs.holdMs, pollMs: knobs.detectPollMs,
         getAgent: (id) => locallyAwake(desired.agents.find((a) => a.id === id)),
         desiredPath, configPath: launchConfigPath, herdrSession: cfg.herdr_session, canRunScreen, sleepAfter: () => desired.sleep_after,
+        channelsDetached: (id, pane) => !Object.values(attachments).some((c) => c.agent_id === id || c.pane_id === pane.pane_id)
+          && !buzz.blocksSleep({ settings: cfg.channels.buzz, instance: pane, sys }),
+        recordWake: (id, asleepAt, reason) => writeWake(desiredPath, id, asleepAt, reason),
         persistDesired: () => {
           if (!desiredSaved) { writeJson('desired.json', desired); desiredSaved = true; }
         },
@@ -285,7 +302,8 @@ function main() {
 
       const mutated = actions.some((a) => HERDR_CHANGES.has(a.type));
       const after = mutated ? observe(herdr.cli).observed : snapshot.observed;
-      if (mutated) observeScreens(herdr.cli, after, bindings, desired, desiredPath);
+      if (mutated) observeScreens(after, bindings, desired, desiredPath);
+      if (mutated && desired.sleep_after) observeSessionActivity(after, bindings, desired.agents, Date.now());
       for (const [id, b] of Object.entries(bindings)) {
         const p = after.find((p) => p.pane_id === b.pane_id);
         if (!isExpired(desired.agents.find((a) => a.id === id) || {}, now) && p?.terminal_id && b.terminal_id !== p.terminal_id) bindings[id] = { ...b, terminal_id: p.terminal_id };
@@ -310,8 +328,8 @@ function main() {
         else if (seen.get(id)?.pane_id === b.pane_id) watching.set(id, seen.get(id));
       }
       seen = watching;
-      const step = attachStep(after, bindings, refused);
-      const wakeRequests = [...Object.entries(inputWakes).map(([agent_id, w]) => ({ agent_id, asleep_at: w.asleep_at, reason: 'input' })), ...applied.wakeRequests];
+      const step = attachStep(after, bindings, new Set([...refused, ...sleeping]));
+      const wakeRequests = [...Object.entries(localWakes).map(([agent_id, w]) => ({ agent_id, asleep_at: w.asleep_at, reason: w.reason })), ...applied.wakeRequests];
       const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, herdr: herdrInfo, node, revision, links: cfg.links,
         inference, ...step, agentChanges: work.changes, sleepRequests, wakeRequests });
       link.send(frame, () => { markSent(pending, frame); save('report.json', pending); });

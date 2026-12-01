@@ -6,6 +6,7 @@ const { sessionFor, observe } = require('./observe');
 const { isExpired, canSleep } = require('../shared/reconcile');
 const { sleepDelay } = require('../shared/sleep');
 const { SCREEN, infoFor, ompProcess, screenProcess } = require('./sleep-state');
+const { processTree, hasLiveJobs, sessionMtime } = require('./sleep-activity');
 
 const DETECT_WAIT_MS = 90_000, DETECT_POLL_MS = 3_000;    // spec §6.5: wait ≤ 90 s for detection
 const BACKOFF_BASE_MS = 30_000, BACKOFF_MAX_MS = 600_000; // spec §6.5: exponential, max 10 min
@@ -30,7 +31,7 @@ const isFreeShell = (info) => info?.shell_pid != null && info.foreground_process
 // clock, sleep, waitMs, pollMs, holdMs, log }. observed/workspaces are this pass's snapshot (raw, not exit-adjusted).
 // backoff: {[agentId]: {until, fails, held?, pane_id?}}; pane_id is where a launch herdr never detected left its
 // program running.
-// Returns { bindings, backoff, sessions: [{agent_id, session_id}], results: [{agent_id, type, detail}] }.
+// Returns bindings, backoff, sessions, results and sleep-abort wake requests.
 async function applyActions(actions, ctx) {
   const {
     cli, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {},
@@ -124,18 +125,20 @@ async function applyActions(actions, ctx) {
 
   // Re-read the foreground job before every signal, including escalation. Never signal the shell,
   // a successor job, or a screen that already exec'd the agent.
-  async function stopForeground(pane, identify, pid, stillWanted) {
-    const deadline = clock() + TERM_GRACE_MS;
+  async function stopForeground(pane, identify, pid, stillWanted, beforeSignal = () => true) {
+    let deadline;
     for (let sig = 'SIGTERM'; ;) {
       const info = infoFor(cli, pane);
       if (isFreeShell(info)) return true;
       if (identify(info)?.pid !== pid || !stillWanted()) return false;
       if (sig) {
+        if (!beforeSignal(sig)) return false;
         try { signal(pid, sig); } catch (e) { if (e.code !== 'ESRCH') throw e; }
         if (sig === 'SIGKILL') {
           await sleep(STOP_POLL_MS);
           return isFreeShell(infoFor(cli, pane));
         }
+        deadline = clock() + TERM_GRACE_MS;
       }
       await sleep(STOP_POLL_MS);
       sig = clock() >= deadline ? 'SIGKILL' : null;
@@ -150,7 +153,10 @@ async function applyActions(actions, ctx) {
     if (!agent || agent.asleep_at !== a.asleep_at || agent.cwd !== a.cwd) return;
     if (ctx.canRunScreen === false) throw new Error('sleep screens require Node.js with process.execve');
     let paneId = a.pane_id;
-    const abort = (reason) => out.wakeRequests.push({ agent_id: a.id, asleep_at: a.asleep_at, reason });
+    const abort = (reason) => {
+      const wake = ctx.recordWake(a.id, a.asleep_at, reason);
+      out.wakeRequests.push({ agent_id: a.id, asleep_at: wake.asleep_at, reason: wake.reason });
+    };
     if (paneId) {
       const fresh = observe(cli).observed;
       const pane = fresh.find((p) => p.pane_id === paneId);
@@ -161,19 +167,35 @@ async function applyActions(actions, ctx) {
         if (pane.kind !== 'omp') throw new Error(`pane ${paneId} has unrelated foreground work`);
         const policy = ctx.sleepAfter();
         const duration = sleepDelay(policy, agent.sleep_after);
-        if (!agent.enabled || !duration || agent.sleep_reason !== `idle ${duration}`) return abort('policy_changed');
+        if (!agent.enabled || !agent.resume || !agent.session_id || agent.channels?.some((c) => c.type === 'buzz')
+          || !duration || agent.sleep_reason !== `idle ${duration}`) return abort('policy_changed');
         const verified = { pane_id: paneId, terminal_id: agent.sleep_terminal_id };
+        pane.session_mtime = sessionMtime(pane.session_id, clock());
         if (!canSleep({ ...agent, name: a.name, asleep_at: null }, pane, verified, policy, clock())
           || (agent.session_id && fresh.filter((p) => p.kind === 'omp' && p.session_id === agent.session_id).length > 1)) {
           return abort('activity');
         }
         const omp = ompProcess(info);
         if (!omp) return abort('activity');
+        if (!ctx.channelsDetached(a.id, pane)) return abort('policy_changed');
         ctx.persistDesired();
-        if (!await stopForeground(paneId, ompProcess, omp.pid, () => {
+        let activity = false, signalled = false;
+        const stopped = await stopForeground(paneId, ompProcess, omp.pid, () => {
           const next = current(a.id);
           return sleepCurrent(a, next) && !isExpired(next, clock());
-        })) return;
+        }, (sig) => {
+          const tree = (ctx.processTree ?? processTree)();
+          activity = hasLiveJobs(tree, omp.pid);
+          if (!activity && sig === 'SIGTERM') {
+            pane.session_mtime = sessionMtime(pane.session_id, clock());
+            activity = !canSleep({ ...agent, name: a.name, asleep_at: null }, pane, verified, policy, clock());
+          }
+          if (!activity) signalled = true;
+          return !activity;
+        });
+        const next = current(a.id);
+        if (!stopped && (activity || !signalled && sleepCurrent(a, next) && !isExpired(next, clock()))) return abort('activity');
+        if (!stopped) return;
       }
     } else {
       ({ pane_id: paneId } = placeFor(a));

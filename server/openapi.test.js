@@ -146,6 +146,10 @@ test('sleep schemas distinguish a global policy, agent overrides, and node wake 
   ] });
   assert.equal(valid('NodeReport', wake('input')), true);
   assert.equal(valid('NodeReport', wake('operator')), false);
+  const observation = (fields) => ({ type: 'report', instances: [{ pane_id: 'w1:p1', ...fields }] });
+  assert.equal(valid('NodeReport', observation({})), true);
+  assert.equal(valid('NodeReport', observation({ session_mtime: '2026-11-30T00:00:00.000Z' })), true);
+  assert.equal(valid('NodeReport', observation({ session_mtime: '2026-11-30' })), false);
 });
 
 // ---- conformance: a real server, a real node WebSocket, every operation at least once
@@ -627,14 +631,23 @@ test('responses conform to openapi.yaml', async (t) => {
     status: 'idle', focused: false, session_id: 'sleep-session', herdr_name: 'sleeper' };
   clockOffset = 2000;
   const instances = [...report().instances, instance];
-  node.send('NodeReport', report({ instances, report_id: 3, sessions: [], results: [] }));
+  node.send('NodeReport', report({ instances, report_id: 3, sessions: [{ agent_id: sleeper.id, session_id: instance.session_id }], results: [] }));
   assert.equal((await node.next('report_ack')).report_id, 3);
-  node.send('NodeReport', report({ instances, report_id: 4, revision: model.desiredFor(office.id).revision, sessions: [], results: [], sleep_requests: [
-    { agent_id: sleeper.id, pane_id, terminal_id: instance.address.terminal_id, revision: edited.revision, sleep_after: '1s' },
+  const ready = model.desiredFor(office.id);
+  const sleeperRevision = ready.agents.find((a) => a.id === sleeper.id).revision;
+  node.send('NodeReport', report({ instances, report_id: 4, revision: ready.revision, sessions: [], results: [], sleep_requests: [
+    { agent_id: sleeper.id, pane_id, terminal_id: instance.address.terminal_id, revision: sleeperRevision, sleep_after: '1s' },
   ] }));
   assert.equal((await node.next('report_ack')).report_id, 4);
   await waitFor(() => node.frames.some((f) => f.type === 'desired' && f.sleep_after === '60s' &&
     f.agents.some((a) => a.id === sleeper.id && a.asleep_at && a.sleep_terminal_id === instance.address.terminal_id)));
+  const pending = (await expect(200, 'GET', agentPath, { params })).agent;
+  assert.equal(pending.status, 'idle');
+  assert.ok(pending.asleep_at);
+  assert.deepEqual((await expect(200, 'GET', '/v1/agents', { query: '?status=asleep' })).agents, []);
+  const screen = { ...instance, status: 'asleep', kind: null, session_id: null, herdr_name: null };
+  node.send('NodeReport', report({ instances: [...report().instances, screen], report_id: 5, sessions: [], results: [] }));
+  assert.equal((await node.next('report_ack')).report_id, 5);
   const sleeping = (await expect(200, 'GET', '/v1/agents', { query: '?status=asleep' })).agents;
   assert.deepEqual(sleeping.map((a) => a.id), [sleeper.id]);
   assert.equal(sleeping[0].sleep_reason, 'idle 1s');

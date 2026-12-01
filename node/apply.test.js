@@ -500,10 +500,11 @@ test('expiry reached while a failed resume is being detected prevents its fresh-
 
 test('sleep persists before TERM, waits 10 seconds for the verified omp, then sends KILL and installs the screen in its pane', async () => {
   const at = new Date(10_000).toISOString();
-  const agent = { id: ID, name: 'cio', kind: 'omp', cwd: '/a', enabled: true, session_id: 'S1', created_at: new Date(0).toISOString(),
+  const agent = { id: ID, name: 'cio', kind: 'omp', cwd: '/a', enabled: true, resume: true, session_id: 'S1', created_at: new Date(0).toISOString(),
     asleep_at: at, sleep_terminal_id: 'terminal-1', sleep_reason: 'idle 1s' };
   const action = { ...launchCio, type: 'sleep_screen', name: 'cio', kind: 'omp', pane_id: 'w1:p1', terminal_id: 'terminal-1', asleep_at: at };
-  let now = 10_000, running = true, focused = true, policy = '1s';
+  let now = 10_000, running = true, focused = true, policy = '1s', detached = true, jobs = false;
+  const wakes = [];
   const transitions = [];
   const { cli, calls } = fakeHerdr(([noun, verb]) => {
     if (noun === 'workspace') return { workspaces: [{ workspace_id: 'w1', label: 'cio' }] };
@@ -517,6 +518,12 @@ test('sleep persists before TERM, waits 10 seconds for the verified omp, then se
   const ctx = {
     ...base, cli, desired: [agent], desiredPath: '/state/desired.json', configPath: '/config/node.toml', herdrSession: 'default',
     sleepAfter: () => policy, clock: () => now, sleep: async (ms) => { now += ms; }, persistDesired: () => transitions.push('persist'),
+    recordWake: (id, asleep_at, reason) => {
+      wakes.push({ id, asleep_at, reason });
+      return { asleep_at, reason };
+    },
+    channelsDetached: () => detached,
+    processTree: () => ({ pids: new Set([200]), children: jobs ? new Map([[200, [{ pid: 500, command: 'build --long' }]]]) : new Map() }),
     signal: (pid, sig) => { transitions.push([pid, sig, now]); if (sig === 'SIGKILL') running = false; },
   };
   const focusedResult = await applyActions([action], ctx);
@@ -527,6 +534,16 @@ test('sleep persists before TERM, waits 10 seconds for the verified omp, then se
   assert.deepEqual(offResult.wakeRequests, [{ agent_id: ID, asleep_at: at, reason: 'policy_changed' }]);
   assert.deepEqual(transitions, []);
   policy = '1s';
+  detached = false;
+  const detachFailure = await applyActions([action], ctx);
+  assert.equal(detachFailure.wakeRequests[0].reason, 'policy_changed');
+  assert.deepEqual(transitions, []);
+  detached = true; jobs = true;
+  const jobStarted = await applyActions([action], ctx);
+  assert.equal(jobStarted.wakeRequests[0].reason, 'activity');
+  assert.deepEqual(wakes.map((w) => w.reason), ['activity', 'policy_changed', 'policy_changed', 'activity']);
+  assert.deepEqual(transitions.splice(0), ['persist']); // no TERM with a job that started after the decision
+  jobs = false;
   const result = await applyActions([action], ctx);
   assert.deepEqual(transitions, ['persist', [200, 'SIGTERM', 10_000], [200, 'SIGKILL', 20_000], 'persist', 'screen']);
   assert.deepEqual(result.bindings, { [ID]: { pane_id: 'w1:p1', terminal_id: 'terminal-1' } });

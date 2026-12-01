@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
 
 const kind = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
@@ -94,6 +95,12 @@ if (kind === 'omp') {
 }
 
 process.title = kind; // herdr identifies the agent by process name
+// A detached job is still a child of omp, but herdr's foreground process list cannot see it.
+let job;
+if (process.env.FAKE_AGENT_BACKGROUND && !resume) {
+  job = spawn('sleep', ['300'], { detached: true, stdio: 'ignore' });
+  fs.writeFileSync('.background-pid', `${job.pid}\n`);
+}
 const source = `herdr:${kind}`;
 let seq = Date.now() * 1000;
 const send = (method, params) => new Promise((resolve) => {
@@ -106,13 +113,25 @@ const send = (method, params) => new Promise((resolve) => {
 // FAKE_AGENT_SILENT=1: an agent without its herdr integration, which never reports a session.
 if (!process.env.FAKE_AGENT_SILENT) {
   (async () => {
-    await send('pane.report_agent_session', { pane_id: pane, source, agent: kind, seq: ++seq, session_start_source: resume ? 'resume' : 'startup', ...ref });
+    const sessionRef = process.env.FAKE_AGENT_NO_SESSION ? {} : ref;
+    if (!process.env.FAKE_AGENT_NO_SESSION) {
+      await send('pane.report_agent_session', { pane_id: pane, source, agent: kind, seq: ++seq, session_start_source: resume ? 'resume' : 'startup', ...sessionRef });
+    }
     const state = process.env.FAKE_AGENT_STATE || (process.env.FAKE_AGENT_WORKING ? 'working' : 'idle');
-    await send('pane.report_agent', { pane_id: pane, source, agent: kind, state, seq: ++seq, ...ref });
+    await send('pane.report_agent', { pane_id: pane, source, agent: kind, state, seq: ++seq, ...sessionRef });
   })();
 }
 console.log(`${kind} (fake): session ${Object.values(ref)[0]}`);
 
-process.on('SIGTERM', () => process.exit(0));
-process.on('SIGHUP', () => process.exit(0));
+function quit() {
+  job?.kill();
+  process.exit(0);
+}
+process.on('SIGTERM', () => {
+  if (!process.env.FAKE_AGENT_HOLD_TERM || fs.existsSync('.term-release')) return quit();
+  // Let the scenario inspect contact while the server has decided to sleep but omp is still running.
+  fs.writeFileSync('.term-received', '');
+  setInterval(() => { if (fs.existsSync('.term-release')) quit(); }, 50);
+});
+process.on('SIGHUP', quit);
 setInterval(() => {}, 1 << 30);

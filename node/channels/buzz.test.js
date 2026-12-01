@@ -62,6 +62,14 @@ test('buzz is a configured channel type with status, attach, detach, observe and
   for (const f of ['validateSettings', 'status', 'attach', 'detach', 'observe', 'stoppedByHand']) assert.equal(typeof buzz[f], 'function');
 });
 
+test('sleep refuses a live hand-attached bridge or unverified bridge state', () => {
+  for (const [bridge, blocked] of [['detached', false], ['died', false], ['attached', true]]) {
+    assert.equal(buzz.blocksSleep(ctx(fakeSys({ bridge }).sys, { config: null })), blocked);
+  }
+  assert.equal(buzz.blocksSleep(ctx(fakeSys({ status: [ran('error', { status: 1 })] }).sys)), true);
+  assert.equal(buzz.blocksSleep(ctx(fakeSys().sys, { settings: undefined })), false);
+});
+
 test('validateSettings: bridge, identities and scope; any other key (the old marks) is named', () => {
   assert.doesNotThrow(() => buzz.validateSettings({}));
   assert.doesNotThrow(() => buzz.validateSettings({ bridge: '~/b', identities: '~/ids', scope: false }));

@@ -292,6 +292,10 @@ test('sleep vetoes work, blocked, exited, unknown, focus, unverified panes, disa
   check('missing terminal id', {}, { terminal_id: null });
   check('changed terminal id', {}, { terminal_id: 'other' });
   check('changed session', {}, { session_id: 'another' });
+  check('resume is disabled', { resume: false });
+  check('no recorded session', { session_id: null }, { session_id: null });
+  check('Buzz is configured', { channels: [{ type: 'buzz' }] });
+  check('session activity more recent than status', {}, { session_mtime: when(-1000) });
   check('not yet bound', {}, {}, {});
   check('other kind', { kind: 'claude' }, { kind: 'claude' });
   check('disabled', { enabled: false });
@@ -315,6 +319,7 @@ test('sleep lifecycle restores screens, keeps bindings, wakes in the same pane a
   const screen = { ...ompPane, agent_name: null, kind: null, session_id: null, agent_status: 'asleep',
     sleep_screen: { agent_id: asleep.id, asleep_at: asleep.asleep_at } };
   assert.deepEqual(run([asleep], [screen], boundOmp).actions, []);
+  assert.deepEqual(run([asleep], [{ ...screen, sleep_screen: undefined, sleep_probe_failed: true }], boundOmp).actions, []);
   for (const observed of [[], [ompPane], [{ ...screen, sleep_screen: undefined }]]) {
     const r = run([asleep], observed, boundOmp);
     assert.deepEqual(types(r), observed.length ? ['sleep_screen'] : ['unbind', 'sleep_screen']);

@@ -73,6 +73,12 @@ function serviceUnit(sys) {
 
 const status = (ctx) => (bridgeStatus(ctx)?.state === 'attached' ? 'attached' : 'detached');
 
+// A hand-attached bridge can exist before rostr knows its configuration. Do not expose a shell to it.
+function blocksSleep(ctx) {
+  const p = setup({ ...ctx, settings: ctx.settings || {} });
+  return !!p.bridge && !['died', 'detached'].includes(bridgeStatus(ctx, p)?.state);
+}
+
 // Called after status() said not attached (node/attach.js).
 function attach(ctx) {
   const { sys, config: { identity } } = ctx;
@@ -151,4 +157,4 @@ function npub(hex) {
   return `npub1${[...words, ...sum].map((w) => C[w]).join('')}`;
 }
 
-module.exports = { id: 'buzz', version: 1, source: 'configured', validate, validateSettings, display, status, attach, detach, observe, stoppedByHand };
+module.exports = { id: 'buzz', version: 1, source: 'configured', validate, validateSettings, display, status, attach, detach, observe, stoppedByHand, blocksSleep };

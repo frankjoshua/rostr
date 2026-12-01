@@ -320,19 +320,21 @@ policy do not automatically wake agents already asleep. In the API use `{"sleep_
 or agent `default`. Agent create, PUT and PATCH accept the per-agent field; PATCH omission leaves it alone and
 PUT omission resets it to the default.
 
-Only enabled, unexpired **omp** agents in verified, unfocused panes can sleep. The agent must be `idle` or
-`done`, with enough time elapsed since the later of its last transition to or from `working` and its last wake
-(its creation time if neither is recorded). Focused, working, blocked, exited and unknown panes and other
-agent kinds do not sleep. rostr records the decision before ending the omp process; it keeps the pane, name,
-session, bindings and configured channels. Restarts restore the sleep screen instead of launching omp.
+Only enabled, unexpired **omp** agents in verified, unfocused panes can sleep. They need resume enabled and a
+recorded session that matches the pane. A configured Buzz channel or a running background job prevents sleep.
+The agent must be `idle` or `done`, with enough time elapsed since its latest live status change, session-file
+write or wake (its creation time if none is known). Focused, working, blocked, exited and unknown panes and other
+agent kinds do not sleep. rostr records the decision and detaches configured channels before ending omp. It
+keeps the pane, name, session, bindings and channel configuration. Restarts restore the sleep screen, not omp.
 
 Type or paste into the sleep screen and press Enter, or press Enter alone. The screen waits one second after
 Enter without further input so a multiline paste can arrive whole. The node only forwards what was typed
 into that pane, as the first message of the resumed session; it does not send a prompt of its own. This wake
-works with the server unreachable. For remote contact, use the `send_text` and `submit` pane commands when
-shown by `rostr contact`, not `herdr agent prompt`; `submit` alone wakes without text. An operator can instead
-use `rostr agent wake`, which is a no-op if already awake. It does not enable a disabled agent. Wake before
-changing an asleep agent's node, kind or folder.
+works with the server unreachable. For remote contact, confirm the sleep screen is still running in the
+foreground before using `send_text` or `submit` from `rostr contact`; never send raw input to an unverified
+pane. An operator can instead use `rostr agent wake`, wait for the live omp agent, and use normal `herdr agent
+prompt`. Wake is a no-op if already awake and does not enable a disabled agent. Wake before changing an asleep
+agent's node, kind or folder.
 
 Expiry still closes the verified pane and retires the agent; disabling still means do not launch.
 Conflicts are not resolved automatically. Agent views include `sleep_after`, `asleep_at`, `idle_since`,

@@ -170,7 +170,7 @@ test('report updates instances and observed channels; a recorded session is push
   node.ws.close();
 });
 
-test('global policy broadcasts; working transitions, committed sleep and operator wake reach the agent node', async (t) => {
+test('global policy, durable activity, committed sleep and operator wake reach the agent node', async (t) => {
   let now = Date.now();
   const s = await start({ clock: () => now });
   t.after(s.stop);
@@ -189,27 +189,42 @@ test('global policy broadcasts; working transitions, committed sleep and operato
   assert.equal(policy.sleep_after, '2s');
   assert.equal((await laptop.next('desired')).sleep_after, '2s');
 
-  const pane = { agent_id: a.id, pane_id: 'w1:p1', address: { terminal_id: 't1' }, kind: a.kind, cwd: a.cwd, focused: false };
-  const report = async (report_id, status, extra = {}) => {
-    office.send({ type: 'report', report_id, revision: policy.revision, instances: [{ ...pane, status }], ...extra });
+  const pane = { agent_id: a.id, pane_id: 'w1:p1', address: { terminal_id: 't1' }, kind: a.kind, cwd: a.cwd, focused: false, session_id: 'S1' };
+  let revision = policy.revision;
+  const report = async (report_id, status, extra = {}, observation = {}) => {
+    office.send({ type: 'report', report_id, revision, instances: [{ ...pane, status, ...observation }], ...extra });
     assert.deepEqual(await office.next('report_ack'), { type: 'report_ack', report_id });
   };
   now += 3000;
-  await report(1, 'working');
+  await report(1, 'working', { sessions: [{ agent_id: a.id, session_id: pane.session_id }] });
   const started = await office.next('desired');
+  revision = started.revision;
   assert.equal(started.agents[0].last_active_at, new Date(now).toISOString());
   await report(2, 'working'); // same state must not cause a push/another pass
   now += 1000;
   await report(3, 'idle');
   const ended = await office.next('desired');
   assert.equal(ended.agents[0].last_active_at, new Date(now).toISOString());
+  now += 1000;
+  await report(4, 'done');
+  const viewed = await office.next('desired');
+  assert.equal(viewed.agents[0].last_active_at, new Date(now).toISOString());
+  now += 1000;
+  const session_mtime = new Date(now - 500).toISOString();
+  await report(5, 'done', {}, { session_mtime });
+  const written = await office.next('desired');
+  assert.equal(written.agents[0].last_active_at, session_mtime);
+  assert.equal(written.revision, revision);
+  await report(6, 'done', {}, { session_mtime });
   now += 2000;
-  const sleep_request = { agent_id: a.id, pane_id: pane.pane_id, terminal_id: pane.address.terminal_id, sleep_after: '2s', revision: a.revision };
-  await report(4, 'idle', { sleep_requests: [sleep_request] });
+  const sleep_request = { agent_id: a.id, pane_id: pane.pane_id, terminal_id: pane.address.terminal_id, sleep_after: '2s', revision: started.agents[0].revision };
+  await report(7, 'done', { sleep_requests: [sleep_request] }, { session_mtime });
   const asleep = (await office.next('desired')).agents[0];
-  assert.equal(asleep.idle_since, ended.agents[0].last_active_at);
+  assert.equal(asleep.idle_since, session_mtime);
   assert.equal(asleep.sleep_terminal_id, 't1');
-  assert.equal((await s.call('GET', ref)).body.agent.asleep_at, asleep.asleep_at);
+  const pending = (await s.call('GET', ref)).body.agent;
+  assert.equal(pending.asleep_at, asleep.asleep_at);
+  assert.equal(pending.status, 'done');
   assert.ok(asleep.asleep_at);
   assert.ok(asleep.revision > a.revision);
 

@@ -31,6 +31,7 @@ function toObserved(panes, agents, workspaces) {
       tab_id: p.tab_id ?? null,
       terminal_id: p.terminal_id ?? null,
       focused: p.focused ?? a?.focused ?? null,
+      ...(typeof p.terminal_title === 'string' && { terminal_title: p.terminal_title }),
       cwd: cleanCwd(p.cwd ?? a?.cwd),
       kind,
       agent_name: a?.name ?? null,

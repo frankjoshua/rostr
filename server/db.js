@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS agents (
   sleep_reason TEXT,
   sleep_terminal_id TEXT,
   last_wake_at TEXT,
-  last_working_at TEXT,
+  sleep_activity_at TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   principal_id TEXT NOT NULL REFERENCES principals(id),
   created_at TEXT NOT NULL,
@@ -212,9 +212,12 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
   ['agents', 'sleep_reason', 'TEXT'],
   ['agents', 'sleep_terminal_id', 'TEXT'],
   ['agents', 'last_wake_at', 'TEXT'],
-  ['agents', 'last_working_at', 'TEXT', `UPDATE agents SET last_working_at = (
-    SELECT at FROM events WHERE agent_id = agents.id AND type = 'status_changed'
-    AND 'working' IN (json_extract(data, '$.old'), json_extract(data, '$.new')) ORDER BY seq DESC LIMIT 1)`],
+  ['agents', 'sleep_activity_at', 'TEXT', `UPDATE agents SET sleep_activity_at = (
+    SELECT at FROM events WHERE agent_id = agents.id AND type = 'status_changed' AND (
+      'working' IN (json_extract(data, '$.old'), json_extract(data, '$.new'))
+      OR (json_extract(data, '$.old') IN ('idle', 'working', 'blocked', 'done')
+        AND json_extract(data, '$.new') IN ('idle', 'working', 'blocked', 'done')))
+    ORDER BY seq DESC LIMIT 1)`],
   ['nodes', 'may_sleep', 'INTEGER NOT NULL DEFAULT 0']];
 
 function openDb(path = ':memory:') {
