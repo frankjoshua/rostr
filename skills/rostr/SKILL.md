@@ -31,7 +31,8 @@ the README of a rostr checkout (`~/development/workspace/rostr` on this machine)
 
 ## Statuses
 
-`idle` ready for input; `working`; `blocked` a question or permission prompt is waiting for a person; `done`
+`idle` ready for input; `working`; `blocked` a question or permission prompt is waiting for a person, or (omp)
+a provider error stopped the turn; `done`
 finished in the background, not yet looked at; `asleep` the omp session is saved and the pane can wake it;
 `exited` the program ended, pane still open; `unknown` herdr cannot tell; `missing` should run, no pane yet;
 `disabled`; `retired`; `node_offline`. Node state: `stale` after 90 s of silence, `offline` after 10 min; a
@@ -47,8 +48,9 @@ had no known price.
 ## Contacting an agent
 
 Message another agent only when the task calls for it. First check `rostr agent show X`: do not interrupt a
-`working` agent unless the user said to; a `blocked` agent is waiting for a person, so tell the user instead
-of typing into it (`herdr agent prompt` refuses it with `agent_blocked`; do not push raw keys unless asked).
+`working` agent unless the user said to. A `blocked` agent is usually waiting for a person: read its pane
+first. If it is a question, tell the user instead of typing into it (`herdr agent prompt` refuses it with
+`agent_blocked`; do not push raw keys unless asked). If it is a provider error, it is not waiting for anyone.
 `missing`, `exited`, `node_offline`, `disabled` and `retired` have nothing running to reach.
 
 `rostr contact X` (needs `member`) prints each channel with ready-made commands. Prefer the agent's Buzz
@@ -67,8 +69,10 @@ Typing directly into a visible sleep screen and pressing Enter also works while 
 
 ## Changing records
 
-Change records only when the user asks; agent changes need `operator` on the space or agent and reach the
-computer within seconds. Side effects:
+Change records when the task needs it. Your own temporary agents are yours to register, edit and expire
+(standing rule below). Adding, retiring, disabling or moving a long-running agent is creating or closing an
+agent, which an owner decides. Agent changes need `operator` on the space or agent and reach the computer
+within seconds. Side effects:
 
 - `agent add` launches it in a new herdr workspace; `adopt --pane` registers an agent already running there
   (`untracked` on the node) without restarting it. The profile must exist in that computer's
@@ -119,8 +123,9 @@ not echo a filtered view back. Store safe summaries, never raw commands, environ
 - Do not print or paste tokens. Grants and tokens are for owners; see `references/setup.md`.
 - Conflicts (one agent in two panes) and untracked agents are reported, not resolved: tell the user; do not
   close panes or retire agents to fix them.
-- Do not restart herdr to fix rostr, and do not test on herdr sessions people work in. Restarting the client
-  (`rostr-node`) is safe; see `references/troubleshoot.md`.
+- Restarting herdr does not fix rostr and interrupts every agent's running turn, so restart only the client
+  (`rostr-node`), which is safe; see `references/troubleshoot.md`. Test in a named herdr test session, not
+  one people work in.
 
 ## References
 
