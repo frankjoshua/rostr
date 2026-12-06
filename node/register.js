@@ -31,8 +31,9 @@ function ownerOf(hint, agents, boundTo) {
 
 // A registered agent's name: what the host calls the instance, else its workspace label, else its folder's name.
 const nameFor = (p) => p.name || p.workspace_label || (p.cwd ? path.posix.basename(p.cwd) : '') || null;
-// Its profile: the node's for the kind (what a host that launches starts it with), else what the host says it runs with.
-const profileFor = (p, register) => register?.profiles[p.kind] ?? p.profile ?? null;
+// Its profile: the node's for the kind (what a host that launches starts it with), else what the host says it runs
+// with, kept as rostr keeps names (the server stores it so).
+const profileFor = (p, register) => cleanName(register?.profiles[p.kind] ?? p.profile);
 // Its space when it works for no one: that of the longest register.paths prefix its folder is under, else register.space.
 const spaceFor = (p, register) => (register.paths ?? []).find(([root]) => under(p.cwd, root))?.[1] ?? register.space;
 

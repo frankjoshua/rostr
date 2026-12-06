@@ -10,6 +10,7 @@ test('registry lists herdr-pane and buzz, each with the plug-in shape', () => {
     assert.ok(['observed', 'configured'].includes(t.source));
     assert.equal(typeof t.validate, 'function');
     assert.equal(typeof t.display, 'function');
+    assert.equal(typeof t.label, 'function');
     // a configured type keeps a live attachment; an observed one has none
     for (const f of ['status', 'attach', 'detach']) assert.equal(typeof t[f], t.source === 'configured' ? 'function' : 'undefined', `${id}.${f}`);
   }

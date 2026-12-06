@@ -106,7 +106,8 @@ function dueRefusals(refused, seen, now) {
 // with `links`: the host's own for it and cfg.links (name → template, which wins) filled with the host's values,
 // and `inference`: what the host says, else what the kind's reader found for this very instance, kind and session.
 // Channels: one observed channel per bound instance the host has an address for (host.channel()), built by that
-// type's plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
+// type's plug-in (validate throws only on a bug here: the pass fails loudly) with its display and its label (one
+// line for everyone who may see the agent), then channelItems.
 function buildReport({ observed, bindings, conflicts, pending, host, getType, node, revision, links = null, channelItems = [], channelChanges = [],
   agentChanges = [], inference = {}, sleepRequests = [], wakeRequests = [] }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.instance_id, id]));
@@ -122,7 +123,7 @@ function buildReport({ observed, bindings, conflicts, pending, host, getType, no
   };
   const shown = observed.filter((p) => p.kind || agentOn.has(p.id));
   const instances = shown.map((p) => ({
-    id: p.id, uid: p.uid ?? null, kind: p.kind, name: p.name, cwd: p.cwd,
+    id: p.id, uid: p.uid ?? null, kind: p.kind, name: p.name, cwd: p.cwd, ...(p.profile && { profile: p.profile }),
     status: p.asleep ? 'asleep' : p.kind ? p.status || 'unknown' : 'exited',
     session_id: p.session_id, workspace_label: p.workspace_label, focused: p.focused, session_mtime: p.session_mtime, tokens: p.tokens,
     agent_id: agentOn.get(p.id) ?? null,
@@ -135,7 +136,8 @@ function buildReport({ observed, bindings, conflicts, pending, host, getType, no
     if (!channel) continue;
     const type = getType(channel.type);
     type.validate(channel.config);
-    observedChannels.push({ agent_id: agentOn.get(p.id), type: channel.type, source: 'observed', config: channel.config, display: type.display(channel.config, { node }) });
+    observedChannels.push({ agent_id: agentOn.get(p.id), type: channel.type, source: 'observed', config: channel.config, display: type.display(channel.config, { node }),
+      label: type.label(channel.config, { node }) });
   }
   return {
     type: 'report',

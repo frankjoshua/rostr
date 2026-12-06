@@ -86,12 +86,15 @@ function runAttachments(plan, { settings = {}, node, sys, log = () => {}, getTyp
     config: x.config ?? null, settings: settings[x.type] || {}, node, sys,
   });
   const attachments = { ...plan.keep }, turnedOff = { ...plan.turnedOff }, report = [], changes = [...plan.changes], watched = new Set();
+  // detail: what the plug-in says of a channel whose config it accepts: `display` for those who may contact the
+  // agent, `label` (one line) for everyone who may see it; and why it is not attached.
   const item = (x, state, reason, valid) => {
-    let display = null;
+    let display = null, label = null;
     if (valid) {
-      try { display = getType(x.type).display(x.config, ctxFor(x)); } catch (e) { log(`display ${x.type} channel ${x.channel_id} failed: ${e.message}`); }
+      const type = getType(x.type);
+      try { display = type.display(x.config, ctxFor(x)); label = type.label(x.config, ctxFor(x)); } catch (e) { log(`display ${x.type} channel ${x.channel_id} failed: ${e.message}`); }
     }
-    report.push({ channel_id: x.channel_id, source: 'configured', state, detail: { ...(display && { display }), ...(reason && { reason }) } });
+    report.push({ channel_id: x.channel_id, source: 'configured', state, detail: { ...(display && { display }), ...(label && { label }), ...(reason && { reason }) } });
   };
 
   const stuck = new Set(); // `<type> <instance>` where a detach failed

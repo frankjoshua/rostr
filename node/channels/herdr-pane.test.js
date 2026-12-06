@@ -28,6 +28,11 @@ test('display: default session gives v1 contact commands plus remote_prefix from
   });
 });
 
+test('label: where the agent lives in one line: the pane, and its herdr name when it has one', () => {
+  assert.equal(herdrPane.label({ ...CONFIG, pane_id: 'w3:p1', herdr_name: 'reviewer' }), 'w3:p1 · reviewer');
+  assert.equal(herdrPane.label({ ...CONFIG, pane_id: 'w3:p1', herdr_name: null }), 'w3:p1'); // a sleep screen's pane
+});
+
 test('display: named session adds --session to every command and names the session in the text', () => {
   const { text, commands } = herdrPane.display({ ...CONFIG, herdr_session: 'rostr-test', herdr_name: 'x' }, OFFICE);
   assert.equal(text, 'pane w25:p4 on workstation (session rostr-test)');

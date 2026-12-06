@@ -13,6 +13,7 @@ function registry(paneState = {}, { fail } = {}) {
     id: 'fake', version: 1, source: 'configured',
     validate(c) { if (!c?.ok) throw new Error('fake: config needs ok'); },
     display(c) { return { text: `fake ${c.ok}` }; },
+    label(c) { return `fake #${c.ok}`; },
     status(ctx) { calls.push(`status ${ctx.instance.id}`); return paneState[ctx.instance.id] || 'detached'; },
     attach(ctx) {
       calls.push(`attach ${ctx.instance.id} ${ctx.config.ok} ${ctx.settings.k} ${ctx.instance.name}`);
@@ -34,8 +35,8 @@ function pass(over, r) {
   const plan = planAttachments({ ...world(over), getType: r.getType, observers: [] });
   return { plan, ...runAttachments(plan, { settings: { fake: { k: 'v' } }, node: { name: 'office', ssh_target: null }, sys: {}, getType: r.getType }) };
 }
-const attached = { channel_id: 'c1', source: 'configured', state: 'attached', detail: { display: { text: 'fake x' } } };
-const notRunning = { channel_id: 'c1', source: 'configured', state: 'detached', detail: { display: { text: 'fake x' }, reason: 'agent not running' } };
+const attached = { channel_id: 'c1', source: 'configured', state: 'attached', detail: { display: { text: 'fake x' }, label: 'fake #x' } };
+const notRunning = { channel_id: 'c1', source: 'configured', state: 'detached', detail: { display: { text: 'fake x' }, label: 'fake #x', reason: 'agent not running' } };
 
 test('attach when detached: status, then attach with settings and herdr name; recorded; reported attached', () => {
   const r = registry();
@@ -59,7 +60,7 @@ test('attach failure (returned or thrown) → failed with the reason, not record
   for (const [fail, reason] of [['no pinned Buzz identity /x/ops.env', 'no pinned Buzz identity /x/ops.env'], [new Error('boom'), 'boom']]) {
     const out = pass({ attachments: REC }, registry({}, { fail }));
     assert.deepEqual(out.attachments, {});
-    assert.deepEqual(out.report, [{ channel_id: 'c1', source: 'configured', state: 'failed', detail: { display: { text: 'fake x' }, reason } }]);
+    assert.deepEqual(out.report, [{ channel_id: 'c1', source: 'configured', state: 'failed', detail: { display: { text: 'fake x' }, label: 'fake #x', reason } }]);
   }
 });
 
@@ -127,7 +128,7 @@ test('disabled agent → detached and detach; retired agent (gone from desired) 
 test('attached by hand: a running agent with no configured channel of an observing type gets what is on its pane added', () => {
   const calls = [];
   const watch = {
-    id: 'watch', version: 1, source: 'configured', validate() {}, display: (c) => ({ text: `watch ${c.n}` }),
+    id: 'watch', version: 1, source: 'configured', validate() {}, display: (c) => ({ text: `watch ${c.n}` }), label: (c) => `watch ${c.n}`,
     observe(ctx) { calls.push(`observe ${ctx.instance.id} ${ctx.settings.k}`); return ctx.instance.id === 'w1:p1' ? { config: { n: 1 } } : null; },
   };
   const getType = (id) => (id === 'watch' ? watch : null);
@@ -151,7 +152,7 @@ function handRegistry(stopped) {
   fake.stoppedByHand = (ctx) => { r.calls.push(`handcheck ${ctx.instance.id}`); return stopped.has(ctx.instance.id); };
   return r;
 }
-const offReport = { channel_id: 'c1', source: 'configured', state: 'detached', detail: { display: { text: 'fake x' }, reason: 'turned off by hand' } };
+const offReport = { channel_id: 'c1', source: 'configured', state: 'detached', detail: { display: { text: 'fake x' }, label: 'fake #x', reason: 'turned off by hand' } };
 
 test('detached by hand: watched this run, same pane, agent still in it, stopped by hand → turned off, removed, not reattached', () => {
   const r = handRegistry(new Set(['w1:p1']));
@@ -200,7 +201,7 @@ test('a detach that fails is logged as failed, tried again on the next pass, and
   let stuck = true;
   // a type that both keeps attachments and sees what is on a pane, as buzz does; the bridge stays on w1:p1
   const fake = {
-    id: 'fake', version: 1, source: 'configured', validate() {}, display: () => ({ text: 'fake' }),
+    id: 'fake', version: 1, source: 'configured', validate() {}, display: () => ({ text: 'fake' }), label: () => 'fake',
     status: () => 'attached',
     attach() { calls.push('attach'); return { state: 'attached' }; },
     detach(ctx) { calls.push(`detach ${ctx.instance.id}`); if (stuck) throw new Error('bridge detach exited 1'); },
@@ -229,7 +230,7 @@ test('a detach that fails is logged as failed, tried again on the next pass, and
   out = run({ desired: [agent({ channels: [ch({ config: { ok: 'y' } })] })], attachments: REC });
   assert.deepEqual(calls, ['detach w1:p1']);
   assert.deepEqual(out.attachments, REC);
-  assert.deepEqual(out.report, [{ channel_id: 'c1', source: 'configured', state: 'failed', detail: { display: { text: 'fake' }, reason: 'the previous attachment could not be detached' } }]);
+  assert.deepEqual(out.report, [{ channel_id: 'c1', source: 'configured', state: 'failed', detail: { display: { text: 'fake' }, label: 'fake', reason: 'the previous attachment could not be detached' } }]);
   // Moving panes must not overwrite the record of the old bridge while its detach is still failing.
   calls.length = 0;
   const moved = { attachments: REC, bindings: { [A]: { instance_id: 'w1:p2' } }, observedById: new Map([pane('w1:p1'), pane('w1:p2')]) };

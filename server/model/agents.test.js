@@ -5,6 +5,7 @@ const { nodeState } = require('./agents');
 
 const codeOf = (fn) => { try { fn(); } catch (e) { return e.code; } return 'no error'; };
 const iso = (ms) => new Date(ms).toISOString();
+const errOf = (fn) => { try { fn(); } catch (e) { return e; } return null; };
 
 function world() {
   const w = setup();
@@ -319,7 +320,26 @@ test('adopt: record built from an untracked instance, which becomes bound', () =
   assert.equal(JSON.parse(w.events('adopted')[0].data).instance_id, 'w3:p1');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), body)), 'conflict');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w9:p9' })), 'not_found');
-  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, profile: undefined })), 'bad_request');
+  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, instance_id: undefined })), 'bad_request');
+});
+
+test('adopt: the name and the profile default to what the host says of the instance; what it does not say must be given', () => {
+  const w = world();
+  const seen = (id, name, profile) => w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, profile, status, observed_at)
+    VALUES (?, ?, '/home/alice/ops', 'claude', ?, ?, 'idle', ?)`).run(w.office, id, name, profile, iso(T0));
+  const body = { node: w.office, space: 'personal' };
+  seen('w1:p1', 'ops', null); // herdr names its agents and says no profile
+  assert.deepEqual(errOf(() => w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w1:p1' })).detail, 'missing profile');
+  const named = w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w1:p1', profile: 'cl' }).agent;
+  assert.deepEqual([named.name, named.profile], ['ops', 'cl']);
+  seen('w2:p1', null, null);
+  assert.deepEqual(errOf(() => w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w2:p1', profile: 'cl' })).detail, 'missing name');
+  seen('w3:p1', `  ${'t'.repeat(70)}  `, 'cl'); // a host's own name is kept as rostr keeps names
+  const both = w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w3:p1' }).agent;
+  assert.deepEqual([both.name, both.profile], ['t'.repeat(64), 'cl']);
+  seen('w4:p1', 'theirs', 'theirs');
+  const given = w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w4:p1', name: 'mine', profile: 'cl' }).agent;
+  assert.deepEqual([given.name, given.profile], ['mine', 'cl']);
 });
 
 test('adopt: optional expiration uses the same validation, canonicalization and default', () => {
@@ -342,7 +362,7 @@ test('configured channels: config is opaque; only type, JSON object, 16 KB and o
   w.create();
   const buzz = { identity: 'CIO', npub: 'npub1abc', relay: 'wss://buzz.example', channel: 'c1' };
   const { channel } = w.model.addChannel(w.alice(), 'CIO', { type: 'buzz', config: buzz });
-  assert.deepEqual(channel, { id: channel.id, type: 'buzz', source: 'configured', config: buzz, display: null, state: 'pending',
+  assert.deepEqual(channel, { id: channel.id, type: 'buzz', source: 'configured', label: null, config: buzz, display: null, state: 'pending',
     verified_at: null, changed_at: new Date(T0).toISOString() });
   // Any type a node may have a plug-in for, any object: the server never looks inside.
   const odd = { anything: { nested: [1, 'two', null] }, relay: 'not even a url' };
@@ -404,7 +424,7 @@ test('agent detail: full channels only with contact; viewers and lists get a sum
   assert.deepEqual(w.model.getAgent(w.alice(), a.id).agent.channels[0].config, { identity: 'CIO' });
   const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
   const [summary] = w.model.getAgent(viewer.caller(), a.id).agent.channels;
-  assert.deepEqual(summary, { id: summary.id, type: 'buzz', source: 'configured', state: 'pending' });
+  assert.deepEqual(summary, { id: summary.id, type: 'buzz', source: 'configured', label: null, state: 'pending' });
   assert.equal(w.model.listAgents(w.alice()).agents[0].channels[0].config, undefined);
 });
 
@@ -584,4 +604,59 @@ test('cwd is stored as one canonical absolute folder on create, update and adopt
   assert.equal(adopted.workspace_label, 'L'.repeat(64));                      // an observed label longer than a label may be is cut
   assert.equal(adopted.session_id, null);                                     // a session that would read as an option is not recorded
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { node: w.office, instance_id: 'w3:p2', space: 'work', name: 'rel', profile: 'cl' })), 'invalid');
+});
+
+// What a node's client said of the system it serves, at its last hello.
+const T3 = { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true };
+const HERDR = { type: 'herdr', id: 'default', can: ['launch', 'rename', 'relabel', 'close', 'sleep'], describes: 'rostr', durable: false };
+const serving = (w, node, host) => w.model.nodeConnected(node, { host, profiles: ['omp', 'cl'], accepted_spaces: ['work', 'personal'] });
+
+test('kind: any id; where the host launches it must be a program rostr can start again, also before the node ever connected', () => {
+  const w = world();
+  for (const host of [null, HERDR]) {
+    if (host) serving(w, w.office, host);
+    assert.equal(w.create({ name: `on ${host?.type}`, kind: 'pi' }).kind, 'pi');
+    assert.deepEqual(errOf(() => w.create({ name: 'g', kind: 'gemini' }))?.detail, 'unknown kind gemini');
+    assert.equal(codeOf(() => w.create({ name: 'g', kind: 'gemini' })), 'invalid');
+    assert.equal(codeOf(() => w.model.updateAgent(w.alice(), `on ${host?.type}`, { kind: 'gemini' })), 'invalid');
+  }
+  for (const kind of ['Claude', 'a b', '9lives', '', 'x'.repeat(33), 7]) assert.equal(codeOf(() => w.create({ name: 'g', kind })), 'invalid', String(kind));
+});
+
+test('a host that cannot launch is given no agent to start: 409 host_cannot_launch on create and on a move there; its agents are adopted', () => {
+  const w = world();
+  serving(w, w.laptop, T3);
+  const refused = errOf(() => w.create({ node: w.laptop }));
+  assert.deepEqual([refused.code, refused.detail], ['host_cannot_launch', 'laptop runs its agents in t3code, where rostr starts none; adopt one it shows instead']);
+  const a = w.create();
+  assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { node: w.laptop })), 'host_cannot_launch');
+  assert.equal(w.model.agentRow(a.id).node_id, w.office);
+  assert.equal(w.events('agent_created').length, 1);
+  // an instance it shows becomes an agent whatever its kind: nothing there is ever started by rostr
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, profile, status, session_id, observed_at)
+    VALUES (?, 'thread-1', '/home/alice/app', 'gemini', 'Fix the build', 'gemini-work', 'idle', 'thread-1', ?)`).run(w.laptop, iso(T0));
+  const adopted = w.model.adoptAgent(w.alice(), { node: w.laptop, instance_id: 'thread-1', space: 'work' }).agent;
+  assert.deepEqual([adopted.name, adopted.kind, adopted.profile, adopted.session_id], ['Fix the build', 'gemini', 'gemini-work', 'thread-1']);
+  // the same instance on a host that launches: rostr could not start a gemini again
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, status, observed_at) VALUES (?, 'w1:p1', '/x', 'gemini', 'g', 'idle', ?)`).run(w.office, iso(T0));
+  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { node: w.office, instance_id: 'w1:p1', space: 'work', profile: 'cl' })), 'invalid');
+});
+
+test("on a host that describes its agents, a person cannot change what the instance says (name, kind, folder, profile, label); the rest is rostr's", () => {
+  const w = world();
+  serving(w, w.laptop, T3);
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, profile, status, session_id, observed_at)
+    VALUES (?, 'thread-1', '/home/alice/app', 'codex', 'Fix the build', 'codex-work', 'idle', 'thread-1', ?)`).run(w.laptop, iso(T0));
+  const a = w.model.adoptAgent(w.alice(), { node: w.laptop, instance_id: 'thread-1', space: 'work' }).agent;
+  for (const body of [{ name: 'mine' }, { kind: 'claude' }, { cwd: '/elsewhere' }, { profile: 'other' }, { workspace_label: 'app' }]) {
+    const e = errOf(() => w.model.updateAgent(w.alice(), a.id, body));
+    assert.deepEqual([e?.code, e?.detail], ['conflict', "in t3code an agent's name, kind, folder, profile and workspace label are its instance's: change them there"], JSON.stringify(body));
+  }
+  const edited = w.model.updateAgent(w.alice(), a.id, { notes: 'watch this one', tags: ['build'], name: 'Fix the build' }).agent; // an echoed name is no change
+  assert.deepEqual([edited.notes, edited.tags, edited.name], ['watch this one', ['build'], 'Fix the build']);
+  // moved to a host rostr names agents on, it is rostr's to describe again (the move itself must be possible there)
+  serving(w, w.office, HERDR);
+  const moved = w.model.updateAgent(w.alice(), a.id, { node: w.office, name: 'mine', profile: 'cl' }).agent;
+  assert.deepEqual([moved.node_id, moved.name, moved.profile], [w.office, 'mine', 'cl']);
+  assert.equal(w.model.updateAgent(w.alice(), a.id, { name: 'renamed' }).agent.name, 'renamed');
 });

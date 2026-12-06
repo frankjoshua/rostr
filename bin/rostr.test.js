@@ -480,6 +480,19 @@ const inferenceAgent = (inference, kind = 'omp') => ({
   revision: 1, notes: '', channels: [], tokens: [], links: {}, artifacts: [], last_active_at: null, reports_to: null, inference,
 });
 
+test("agent show: each channel with its label when the node gave one; a kind rostr has no name for is shown as its id", async () => {
+  const agent = { ...inferenceAgent(null, 'gemini'), name: 'Fix the build', channels: [
+    { id: 'c1', type: 't3-thread', source: 'observed', label: 'Fix the build', state: 'ok' },
+    { id: 'c2', type: 'buzz', source: 'configured', label: null, state: 'pending' }] };
+  routes['GET /v1/agents/dev'] = [200, { agent }];
+  routes['GET /v1/agents'] = [200, { agents: [agent] }];
+  const shown = (await run(['agent', 'show', 'dev'])).stdout;
+  assert.match(shown, /^ {2}channel {6}t3-thread ok Fix the build$/m);
+  assert.match(shown, /^ {2}channel {6}buzz pending$/m);
+  assert.match(shown, /^ {2}model {8}Model not reported · gemini$/m);
+  assert.match((await run(['agents'])).stdout, /Fix the build\s+work\s+workstation\s+gemini\s/);
+});
+
 test('sleep-after reads policy, preserves duration spelling, and sends null for off', async () => {
   routes['GET /v1/settings/sleep-after'] = [200, { sleep_after: null }];
   routes['PUT /v1/settings/sleep-after'] = [200, { sleep_after: '90m' }];
@@ -736,4 +749,7 @@ test('adopt sends the instance id; the old --pane flag and a missing --instance 
   assert.deepEqual(requests[0].body, { node: 'n1', instance_id: 'w3:p1', space: 'work', name: 'ops', profile: 'omp', expires_at: null });
   for (const bad of [args, [...args, '--pane', 'w3:p1']]) assert.equal((await run(bad)).code, 64, bad.join(' '));
   assert.equal(requests.length, 1);
+  // the name and the profile are the server's to default from the instance: left out, they are not sent
+  assert.equal((await run(['adopt', '--node', 'n1', '--space', 'work', '--instance', 'thread-1'])).code, 0);
+  assert.deepEqual(requests[1].body, { node: 'n1', instance_id: 'thread-1', space: 'work' });
 });

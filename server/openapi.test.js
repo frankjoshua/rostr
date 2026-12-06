@@ -525,7 +525,7 @@ test('responses conform to openapi.yaml', async (t) => {
   const viewed = (await expect(200, 'GET', '/v1/events', { query: '?limit=1000', token: bob.token.token })).events;
   const channelEvents = viewed.filter((e) => e.type.startsWith('channel_') || e.type === 'address_changed');
   assert.ok(channelEvents.some((e) => e.type === 'channel_added') && channelEvents.some((e) => e.type === 'address_changed'));
-  assert.ok(channelEvents.every((e) => Object.keys(e.data).every((k) => ['channel_id', 'type', 'from', 'to', 'by'].includes(k))));
+  assert.ok(channelEvents.every((e) => Object.keys(e.data).every((k) => ['channel_id', 'type', 'label', 'from', 'to', 'by'].includes(k))));
   assert.deepEqual(viewed.filter((e) => e.type === 'grant_issued').map((e) => e.data.id), [viewerGrant.id]);
   assert.ok(!viewed.some((e) => e.type === 'untracked_seen'));
   await expect(403, 'PATCH', '/v1/agents/{ref}', { params: { ref: reviewer.id }, body: { artifacts: [] }, token: bob.token.token });
@@ -692,13 +692,66 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual(sleepEvents.filter((e) => e.type === 'slept' || e.type === 'woke').map((e) => [e.type, e.data.reason]),
     [['slept', 'idle 1s'], ['woke', 'operator']]);
 
+  // -- a node whose host launches nothing, describes its own agents and keeps a record of what it ended (a T3 Code
+  // environment): no agent is placed there; a thread it shows is registered once the node may, follows its
+  // instance, is retired when the host ends it and comes back under the same id
+  const t3 = connect(laptop.token);
+  await t3.opened;
+  t3.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true },
+    versions: { node: '0.2.0', t3code: '0.1.13' }, channel_types: ['t3-thread'], profiles: [], accepted_spaces: ['work'], may_sleep: true, ssh_target: null, last_revision: 0 });
+  await t3.next('desired');
+  assert.equal((await expect(409, 'POST', '/v1/agents', { body: agentBody({ name: 'placed', node: laptop.id }) })).error, 'host_cannot_launch');
+  assert.equal((await expect(409, 'PATCH', agentPath, { params: { ref: reviewer.id }, body: { node: laptop.id } })).error, 'host_cannot_launch');
+  const thread = { id: 'thread-1', workspace_label: 'app', cwd: '/home/alice/src/app', kind: 'gemini', name: 'New thread', profile: 'gemini-work',
+    status: 'idle', session_id: 'thread-1', agent_id: null, links: { web: 'https://t3.example.net/env-1/thread-1' } };
+  const threadItem = { op: 'register', instance_id: 'thread-1', name: 'New thread', space: 'work', kind: 'gemini', cwd: thread.cwd, profile: 'gemini-work',
+    workspace_label: 'app', session_id: 'thread-1', reports_to: null };
+  let t3Reports = 0;
+  const t3Report = async (o) => {
+    t3.send('NodeReport', { type: 'report', report_id: ++t3Reports, revision: model.desiredFor(laptop.id).revision, instances: [thread], conflicts: [], channels: [],
+      sessions: [], results: [], ...o });
+    assert.equal((await t3.next('report_ack')).report_id, t3Reports);
+  };
+  await t3Report({ agent_changes: [threadItem] }); // accepted space, but nobody said this node may fill it
+  const laptopNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: laptop.id } })).node;
+  assert.deepEqual(laptopNode.host, { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true });
+  assert.deepEqual(laptopNode.untracked, [{ instance_id: 'thread-1', kind: 'gemini', name: 'New thread', cwd: thread.cwd, workspace_label: 'app', profile: 'gemini-work', status: 'idle' }]);
+  await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'principal', subject: { principal: laptop.id }, role: 'operator', object_type: 'space', object: { space: 'work' } } });
+  await t3Report({ agent_changes: [threadItem] });
+  const [threadAgent] = (await expect(200, 'GET', '/v1/agents', { query: `?node=${laptop.id}` })).agents;
+  assert.deepEqual([threadAgent.name, threadAgent.kind, threadAgent.profile, threadAgent.relaunch_on_exit], ['New thread', 'gemini', 'gemini-work', false]);
+  const boundThread = { ...thread, agent_id: threadAgent.id, name: 'Fix the build' };
+  const threadChannel = { agent_id: threadAgent.id, type: 't3-thread', source: 'observed', config: { environment_id: 'env-1', thread_id: 'thread-1' },
+    display: { text: 'thread Fix the build on laptop', commands: { show: ['t3', 'thread', 'show', 'thread-1'] } }, label: 'Fix the build' };
+  await t3Report({ instances: [boundThread], channels: [threadChannel], agent_changes: [{ op: 'describe', agent_id: threadAgent.id, name: 'Fix the build', workspace_label: 'app 2' }] });
+  const threadRef = { params: { ref: threadAgent.id } };
+  const followed = (await expect(200, 'GET', agentPath, threadRef)).agent;
+  assert.deepEqual([followed.name, followed.workspace_label, followed.links.web, followed.channels.map((c) => [c.type, c.label])],
+    ['Fix the build', 'app 2', thread.links.web, [['t3-thread', 'Fix the build']]]);
+  assert.deepEqual((await expect(200, 'GET', '/v1/agents', { query: `?node=${laptop.id}` })).agents[0].channels,
+    [{ id: followed.channels[0].id, type: 't3-thread', source: 'observed', label: 'Fix the build', state: 'ok' }]);
+  assert.match((await expect(409, 'PATCH', agentPath, { ...threadRef, body: { name: 'mine' } })).detail, /are its instance's/);
+  await t3Report({ instances: [], agent_changes: [{ op: 'retire', agent_id: threadAgent.id, cause: 'owner', reason: 'settled', instance_id: 'thread-1' }] });
+  assert.equal((await expect(200, 'GET', agentPath, threadRef)).agent.status, 'retired');
+  await t3Report({ instances: [{ ...thread, name: 'Fix the build' }], agent_changes: [{ ...threadItem, name: 'Fix the build' }] }); // reopened in T3
+  const again = (await expect(200, 'GET', agentPath, threadRef)).agent;
+  assert.deepEqual([again.id, again.retired_at, again.status], [threadAgent.id, null, 'idle']);
+  // adopting what such a node shows: the name and the profile are the instance's
+  await t3Report({ instances: [boundThread, { ...thread, id: 'thread-2', name: 'Another', session_id: 'thread-2', links: {} }] });
+  const adoptedThread = (await expect(201, 'POST', '/v1/agents/adopt', { body: { node: laptop.id, instance_id: 'thread-2', space: 'work' } })).agent;
+  assert.deepEqual([adoptedThread.name, adoptedThread.kind, adoptedThread.profile, adoptedThread.session_id], ['Another', 'gemini', 'gemini-work', 'thread-2']);
+  t3.ws.close();
+  await waitFor(() => !model.nodeRow(laptop.id).connected); // its node_disconnected is in the log before the page below is read
+
   // -- events: the page and the stream
   const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });
   const types = new Set(page.events.map((e) => e.type));
   for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
     'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed',
-    'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed', 'expire_failed', 'sleep_after_changed']) assert.ok(types.has(type), type);
+    'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed', 'expire_failed', 'sleep_after_changed', 'agent_restored']) assert.ok(types.has(type), type);
+  assert.deepEqual(page.events.filter((e) => e.agent_id === threadAgent.id && /^agent_|^adopted$/.test(e.type)).map((e) => [e.type, e.data.by, e.data.cause ?? e.data.reason ?? null]),
+    [['adopted', 'node', 'seen'], ['agent_changed', 'node', null], ['agent_retired', 'node', 'owner'], ['agent_restored', 'node', null]]);
   await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&space=work&since=1&limit=5` });
   await expect(404, 'GET', '/v1/events', { query: '?space=nope' });
   const newest = await expect(200, 'GET', '/v1/events', { query: '?order=desc&limit=3' });
@@ -735,7 +788,7 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual(frameErrors, []);
   const ops = Object.entries(SPEC.paths).flatMap(([p, item]) => METHODS.filter((m) => item[m]).map((m) => opKey(m, p)));
   assert.deepEqual(ops.filter((k) => !succeeded.has(k)), [], 'operations without a validated success response');
-  for (const e of ['400 bad_request', '401 unauthorized', '403 forbidden', '404 not_found', '409 conflict', '409 ambiguous', '409 no_channel', '422 invalid']) {
+  for (const e of ['400 bad_request', '401 unauthorized', '403 forbidden', '404 not_found', '409 conflict', '409 ambiguous', '409 no_channel', '409 host_cannot_launch', '422 invalid']) {
     assert.ok(errors.has(e), `no ${e} response exercised`);
   }
 });

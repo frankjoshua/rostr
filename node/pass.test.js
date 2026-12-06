@@ -142,11 +142,15 @@ test('buildReport: instances, observed herdr-pane channels via the plug-in, conf
   assert.deepEqual(f.instances[0], { id: 'w1:p1', uid: 't1', kind: 'claude', name: 'cio', cwd: '/a', status: 'idle', session_id: null, workspace_label: 'cio',
     focused: undefined, session_mtime: undefined, tokens: undefined, agent_id: A, inference: null }); // neutral fields only: nothing of the host's own
   assert.equal(f.instances[0].cwd, '/a');
+  // what the host itself says it runs an agent with goes along (herdr says nothing)
+  const told = buildReport({ observed: [pane({ profile: 'codex-work' })], bindings: {}, conflicts: [], pending: { sessions: {}, results: [] }, host: host(), getType, node: {} });
+  assert.equal(told.instances[0].profile, 'codex-work');
   assert.equal(f.channels.length, 2);
   const [observedChannel, configuredChannel] = f.channels;
   assert.deepEqual({ ...observedChannel, display: undefined }, {
     agent_id: A, type: 'herdr-pane', source: 'observed',
     config: { herdr_session: 'default', socket_path: '/home/j/.config/herdr/herdr.sock', pane_id: 'w1:p1', herdr_name: 'cio' }, display: undefined,
+    label: 'w1:p1 · cio', // the plug-in's one line for everyone who may see the agent
   });
   assert.equal(observedChannel.display.text, 'pane w1:p1 on workstation');
   assert.deepEqual(observedChannel.display.commands.remote_prefix, ['ssh', 'alice@workstation']);

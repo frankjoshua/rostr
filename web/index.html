@@ -443,7 +443,7 @@ function renderSummary() {
     h('div', { class: 'group' }, statuses.map((s) => pill(`${by[s]} ${s.replace('_', ' ')}`, s))),
     h('div', { class: 'nodes' }, state.nodes.map((n) => h('span', { class: 'node' },
       pill(n.state, n.state), h('b', {}, n.name),
-      h('span', { class: 'meta' }, `${n.may_sleep && n.state !== 'online' ? 'sleeping · ' : ''}${n.agent_count} agents · seen ${ago(n.last_seen_at)}`),
+      h('span', { class: 'meta' }, `${n.host ? `${n.host.type} · ` : ''}${n.may_sleep && n.state !== 'online' ? 'sleeping · ' : ''}${n.agent_count} agents · seen ${ago(n.last_seen_at)}`),
       n.conflicts?.length ? pill(`${n.conflicts.length} conflict`, 'failed') : null))),
   );
 }
@@ -658,7 +658,7 @@ function renderAgents() {
   const shown = state.agents.filter((a) => !q || [a.name, a.cwd, a.node_name, a.space_slug, a.kind, runtimeName(a.kind),
     modelText(a), effortText(a.inference?.effort), a.inference?.model?.source, a.inference?.effort?.source]
     .some((v) => String(v ?? '').toLowerCase().includes(q)));
-  if (!shown.length) return $('agents').replaceChildren(h('div', { class: 'panel empty' }, q ? `No agent matches “${q}”.` : 'No agents registered yet: rostr agent add …, or adopt a running pane.'));
+  if (!shown.length) return $('agents').replaceChildren(h('div', { class: 'panel empty' }, q ? `No agent matches “${q}”.` : 'No agents registered yet: rostr agent add …, or adopt one already running.'));
   // Most recently active first (last_active_at, ISO so string order is time order; never active last), ties by name;
   // a space by its most recently active agent, ties by slug.
   const recent = (x, y) => ((y ?? '') > (x ?? '')) - ((y ?? '') < (x ?? ''));
@@ -683,11 +683,11 @@ function renderAgents() {
         a.expires_at ? h('div', { class: 'meta' }, Date.parse(a.expires_at) <= Date.now() ? 'Expired; cleanup pending · ' : 'Expires ',
           h('time', { datetime: a.expires_at, title: a.expires_at }, new Date(a.expires_at).toLocaleString())) : null),
       h('div', { class: 'meta' }, a.node_name, h('br'), a.workspace_label ? `label ${a.workspace_label}` : ''),
-      h('div', { class: 'chips' }, (a.channels || []).map((c) => h('span', { class: `chip s-${c.state}`, title: `${c.source} ${c.type}: ${c.state}` }, `${c.type} ${c.state}`)),
+      h('div', { class: 'chips' }, (a.channels || []).map((c) => h('span', { class: `chip s-${c.state}`, title: `${c.source} ${c.type}: ${c.state}` }, c.label ? `${c.label} · ${c.state}` : `${c.type} ${c.state}`)),
         // the agent's links (from its node's [links]); a click opens the link, not the agent's detail
         Object.entries(a.links || {}).map(([name, url]) => h('a', { class: 'chip', href: url, target: '_blank', rel: 'noopener noreferrer', title: url,
           onclick: (e) => e.stopPropagation() }, `${name} ↗`)),
-        // herdr's display-only workspace tokens, as plain text (icon-font glyphs as they are)
+        // the host's display-only tokens, as plain text (icon-font glyphs as they are)
         (a.tokens || []).map((t) => h('span', { class: 'meta', title: `${t.source} ${t.name}` }, t.text)))))));
   }));
   if (focus) {
@@ -729,7 +729,7 @@ async function renderDetail() {
       h('dt', {}, 'id'), h('dd', {}, a.id),
       h('dt', {}, 'folder'), h('dd', {}, a.cwd),
       h('dt', {}, 'profile'), h('dd', {}, `${a.profile} (launch command stays on ${a.node_name})`),
-      h('dt', {}, 'workspace'), h('dd', {}, a.workspace_label || '(herdr name)'),
+      h('dt', {}, 'workspace'), h('dd', {}, a.workspace_label || '(its name)'),
       h('dt', {}, 'session'), h('dd', {}, a.session_id || (a.resume ? 'none recorded: relaunch continues the newest session in the folder' : 'none (resume off)')),
       h('dt', {}, 'on restart'), h('dd', {}, [a.enabled ? 'launch' : 'tracked only', a.resume ? 'resume' : 'fresh', a.relaunch_on_exit ? 'relaunch on exit' : 'retired on exit'].join(' · ')),
       h('dt', {}, 'expires'), h('dd', {}, a.expires_at
@@ -757,7 +757,7 @@ async function renderDetail() {
       h('dt', {}, 'effort last reported'), h('dd', {}, inferenceWhen(effort?.reported_at)),
     ),
     h('h2', {}, 'How to reach it'),
-    a.status === 'asleep' ? h('p', { class: 'meta' }, 'Type into the pane and press Enter to wake this agent. If provided, use send_text then submit (or submit alone to wake without a message).') : null,
+    a.status === 'asleep' ? h('p', { class: 'meta' }, 'Type where it runs and press Enter to wake this agent. If provided, use send_text then submit (or submit alone to wake without a message).') : null,
     contact.error ? h('div', { class: 'error' }, contact.error) : null,
     contact.forbidden ? h('div', { class: 'meta' }, 'Channels and the commands to reach this agent need the member role; your access lets you see it only.') : null,
     (contact.channels || []).map((c) => channelView(c)),
@@ -812,7 +812,7 @@ function commandLines(commands) {
 }
 function channelView(c) {
   return h('div', { class: 'channel' },
-    h('div', { class: 'head' }, h('b', { class: 'name' }, c.type), pill(c.state, c.state), h('span', { class: 'meta' }, `${c.source} · checked ${ago(c.verified_at)}`)),
+    h('div', { class: 'head' }, h('b', { class: 'name' }, c.label || c.type), pill(c.state, c.state), h('span', { class: 'meta' }, `${c.label ? `${c.type} · ` : ''}${c.source} · checked ${ago(c.verified_at)}`)),
     h('div', { class: 'meta' }, c.display?.text || JSON.stringify(c.config)),
     c.reason ? h('div', { class: 'error' }, c.reason) : null,
     commandLines(c.display?.commands).map(([k, line]) => h('div', { class: 'cmd' }, h('pre', { title: k }, line),
@@ -827,10 +827,10 @@ function describe(e) {
   if (d.name && e.type === 'renamed') bits.push(`→ ${d.name}`);
   if (d.label) bits.push(`label ${d.label}`);
   if (d.type && (e.type.startsWith('channel_') || e.type === 'address_changed')) bits.push(d.new?.identity ? `${d.type} #${d.new.identity}` : d.type);
+  if (e.type === 'address_changed' && d.label) bits.push(`now ${d.label}`);
   if (d.from || d.to) bits.push(`${d.from ?? '–'} → ${d.to ?? '–'}`);
   if (e.type === 'status_changed') bits.push(`${d.old ?? '–'} → ${d.new ?? '–'}`);
   if (e.type === 'sleep_after_changed') bits.push(`${d.old ?? 'off'} → ${d.new ?? 'off'}`);
-  if (e.type === 'address_changed' && d.new?.pane_id) bits.push(`now ${d.new.pane_id}${d.old?.pane_id ? ` (was ${d.old.pane_id})` : ''}`);
   if (e.type === 'session_recorded') bits.push(d.old ? 'session changed' : 'first session recorded');
   if (d.continued) bits.push('continued its newest session');
   if (e.type === 'resumed') bits.push(d.session_changed ? 'new session' : 'same session');

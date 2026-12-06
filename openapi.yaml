@@ -240,6 +240,11 @@ paths:
       tags: [agents]
       operationId: createAgent
       summary: Create an agent (operator on the space, and owner or operator of the node)
+      description: |
+        The node starts it in its host. A node whose host cannot launch (`Node.host.can` without `launch`) is
+        given no agent to start: 409 `host_cannot_launch`; its agents come from what it shows (adopt, or the
+        node's own registration). Where the host launches, `kind` must be a program rostr can start again
+        (`claude`, `codex`, `pi`, `omp`: 422 otherwise); a node that has never connected counts as one that launches.
       requestBody:
         required: true
         content:
@@ -265,6 +270,10 @@ paths:
       description: |
         Kind, cwd, workspace label and session come from the observed instance: the cwd in canonical form, a label
         longer than 64 characters cut to 64, a session that is not safe as one command-line argument left out.
+        `name` and `profile` default to what the host says of the instance (`Node.untracked[].name`, `.profile`);
+        one it does not say must be sent (400 `missing name`, `missing profile`: herdr says no profile). Where the
+        node's host launches, the kind must be one rostr can start again (422). On a host that describes its
+        agents (`Node.host.describes` is `host`) the agent then follows its instance (see `AgentFields`).
         The caller must be allowed to place an agent in the space on the node (403) before the instance is looked
         at, so 404 and 409 say nothing about a node's instances to anyone else.
       requestBody:
@@ -718,7 +727,7 @@ paths:
         - `channel_added`, `channel_changed`, `channel_removed`, `channel_attached`, `channel_detached`,
           `channel_failed`, `channel_gone` and `address_changed` go to everyone who may see the agent, but with
           their full `data` (config, old and new address, reason) only to callers who may contact it. Others
-          get `data` reduced to `channel_id`, `type`, `from`, `to` and `by`, whichever the event has.
+          get `data` reduced to `channel_id`, `type`, `label`, `from`, `to` and `by`, whichever the event has.
       parameters:
         - { name: since, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: Events after this seq. }
         - { name: space, in: query, schema: { type: string }, description: Space id or slug. }
@@ -902,7 +911,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Conflict:
-      description: '`conflict` (state forbids it), `ambiguous` (name matches several agents; `candidates`) or `no_channel` (contact only; `status`).'
+      description: '`conflict` (state forbids it), `ambiguous` (name matches several agents; `candidates`), `no_channel` (contact only; `status`) or `host_cannot_launch` (an agent created on, or moved to, a node whose host starts none).'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -1127,14 +1136,14 @@ components:
     Error:
       description: |
         Error body. `error` → HTTP status: bad_request 400, unauthorized 401, forbidden 403,
-        not_found 404, conflict 409, ambiguous 409, no_channel 409, invalid 422, internal 500.
+        not_found 404, conflict 409, ambiguous 409, no_channel 409, host_cannot_launch 409, invalid 422, internal 500.
       type: object
       additionalProperties: false
       required: [error, detail]
       properties:
         error:
           type: string
-          enum: [bad_request, unauthorized, forbidden, not_found, conflict, ambiguous, no_channel, invalid, internal]
+          enum: [bad_request, unauthorized, forbidden, not_found, conflict, ambiguous, no_channel, host_cannot_launch, invalid, internal]
         detail: { type: string }
         candidates:
           description: '`ambiguous` only: the agents the name matched.'
@@ -1314,8 +1323,12 @@ components:
 
     # ---- agents
     AgentKind:
+      description: |
+        The agent program, as an id. `claude`, `codex`, `pi` and `omp` are the ones rostr can start again, and
+        the only ones an agent may have on a node whose host launches. A host that describes its own agents
+        reports whatever runs there (a T3 Code thread's provider), so a client shows an id it has no art for as text.
       type: string
-      enum: [claude, codex, pi, omp]
+      pattern: '^[a-z][a-z0-9-]{0,31}$'
     AgentStatus:
       description: |
         Retirement takes precedence, then an offline node reports `node_offline`. A stored sleep decision shows
@@ -1383,7 +1396,7 @@ components:
         space_slug: { type: string }
         name: { type: string }
         kind: { $ref: '#/components/schemas/AgentKind' }
-        profile: { type: string, description: 'Launch profile name, resolved on the node.' }
+        profile: { type: string, description: 'Launch profile name, resolved on the node; on a host that describes its agents, what that host says it runs the agent with.' }
         cwd: { type: string }
         workspace_label: { type: [string, 'null'] }
         session_id: { type: [string, 'null'], description: The last session the node reported. }
@@ -1586,7 +1599,10 @@ components:
       description: |
         Writable agent fields. `space` (id or slug) and `node` (id) may also be sent as `space_id` / `node_id`.
         Read-only fields of an agent view (`id`, `status`, `channels`, `inference`, …) are accepted and ignored; any
-        other field is 400.
+        other field is 400. A new `node` whose host cannot launch is 409 `host_cannot_launch`. On a node whose host
+        describes its agents (`Node.host.describes` is `host`), `name`, `kind`, `cwd`, `profile` and
+        `workspace_label` are the instance's: the node keeps them equal to what its host shows (`agent_changed`
+        with `by: node`), several agents may share a name, and a write that changes one is 409 `conflict`.
       type: object
       properties:
         space: { type: string }
@@ -1636,18 +1652,18 @@ components:
       $ref: '#/components/schemas/AgentFields'
     AdoptRequest:
       type: object
-      required: [node, instance_id, space, name, profile]
+      required: [node, instance_id, space]
       properties:
         node: { type: string, description: Node id. }
         instance_id: { type: string, description: 'The instance the node reported as untracked (`Node.untracked[].instance_id`).' }
         space: { type: string, description: Space id or slug. }
-        name: { type: string, minLength: 1, maxLength: 64 }
-        profile: { type: string, minLength: 1, maxLength: 64 }
+        name: { type: string, minLength: 1, maxLength: 64, description: 'Default: the instance''s name; required when it has none.' }
+        profile: { type: string, minLength: 1, maxLength: 64, description: 'Default: the instance''s profile; required when its host says none (herdr).' }
         expires_at: { $ref: '#/components/schemas/AgentExpiration' }
 
     # ---- channels
     ChannelType:
-      description: 'A channel plug-in id, e.g. `herdr-pane` (observed) or `buzz` (configured).'
+      description: 'A channel plug-in id, e.g. `herdr-pane` or `t3-thread` (observed: where the agent lives in its host) or `buzz` (configured).'
       type: string
       pattern: '^[a-z][a-z0-9-]{0,31}$'
     ChannelState:
@@ -1657,24 +1673,34 @@ components:
     ChannelConfig:
       description: Opaque settings of the channel's plug-in (at most 16384 bytes as JSON); the server never interprets them.
       type: object
+    ChannelLabel:
+      description: |
+        Where the channel reaches the agent, in one line of at most 128 characters that the node's plug-in
+        wrote for everyone who may see the agent (`w3:p1 · reviewer` for a herdr pane, `Buzz #ops`, a T3 Code
+        thread's title); null until the node reported one. Display only, like `tokens`: nothing to parse.
+      type: [string, 'null']
+      maxLength: 128
     ChannelSummary:
+      description: What everyone who may see the agent sees of a channel; its settings need `contact`.
       type: object
       additionalProperties: false
-      required: [id, type, source, state]
+      required: [id, type, source, label, state]
       properties:
         id: { type: string }
         type: { $ref: '#/components/schemas/ChannelType' }
         source: { type: string, enum: [configured, observed] }
+        label: { $ref: '#/components/schemas/ChannelLabel' }
         state: { $ref: '#/components/schemas/ChannelState' }
     Channel:
       description: An address book entry. Observed channels count only from the agent's current node and carry `node`.
       type: object
       additionalProperties: false
-      required: [id, type, source, config, display, state, verified_at, changed_at]
+      required: [id, type, source, label, config, display, state, verified_at, changed_at]
       properties:
         id: { type: string }
         type: { $ref: '#/components/schemas/ChannelType' }
         source: { type: string, enum: [configured, observed] }
+        label: { $ref: '#/components/schemas/ChannelLabel' }
         config: { $ref: '#/components/schemas/ChannelConfig' }
         display:
           description: |
@@ -1779,27 +1805,47 @@ components:
       enum: [idle, working, blocked, done, exited, unknown, asleep]
     NodeHost:
       description: |
-        The system the node serves, as its last hello said; null until a hello names one. An instance is one
-        place that system shows where an agent runs or ran (a herdr pane).
+        The system the node's agents run in, as its last hello said; null until its client has connected once
+        (then it counts as one that launches and is named by rostr). An instance is one place that system shows
+        where an agent runs or ran: a herdr pane, a T3 Code thread.
       type: [object, 'null']
       additionalProperties: false
       required: [type, id, can, describes, durable]
       properties:
-        type: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$', description: 'The kind of host, e.g. `herdr`.' }
-        id: { type: [string, 'null'], maxLength: 128, description: 'Which one of that type on the computer, e.g. a herdr session name.' }
-        can: { type: array, maxItems: 16, items: { type: string, maxLength: 32 }, description: What the node can do in the host. }
-        describes: { type: string, enum: [rostr, host], description: 'Whose word an agent''s name, kind and folder are.' }
-        durable: { type: boolean, description: Whether the host keeps its instances across its own restarts. }
+        type: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$', description: 'Which system: `herdr`, `t3code`. Clients fall back for one they do not know.' }
+        id: { type: [string, 'null'], maxLength: 128, description: 'Which one of that type the node serves: a herdr session name, a T3 Code environment id.' }
+        can:
+          description: |
+            What rostr can ask of the host: `launch` (start an agent; without it agents cannot be created on or
+            moved to the node, only adopted or registered from what it shows), `rename`, `relabel`, `close`
+            (without it an expired agent is retired and its instance left as it is), `sleep`.
+          type: array
+          maxItems: 16
+          items: { type: string, maxLength: 32 }
+        describes:
+          description: |
+            Whose word an agent's name, kind, folder, profile and workspace label are. `rostr`: rostr names the
+            agent's instance and expects its program and folder there. `host`: an agent is its instance and
+            follows it (a thread's title, provider and worktree); several agents may share a name.
+          type: string
+          enum: [rostr, host]
+        durable:
+          description: |
+            true: the host keeps a record of what it ended, so an agent ends when the host says so (a thread
+            settled, archived or deleted) and comes back under the same id when its instance does
+            (`agent_restored`). false: the host forgets, and only an end the node watched retires an agent.
+          type: boolean
     UntrackedInstance:
       type: object
       additionalProperties: false
-      required: [instance_id, kind, name, cwd, workspace_label, status]
+      required: [instance_id, kind, name, cwd, workspace_label, profile, status]
       properties:
-        instance_id: { type: string, description: 'The host''s handle for the instance, unique on the node (a herdr pane id).' }
+        instance_id: { type: string, description: 'The host''s handle for the instance, unique on the node (a herdr pane id, a T3 Code thread id).' }
         kind: { type: string, description: The host's agent kind. }
         name: { type: [string, 'null'], description: What the host calls the instance. }
         cwd: { type: [string, 'null'] }
         workspace_label: { type: [string, 'null'] }
+        profile: { type: [string, 'null'], description: 'What the host says it runs the agent with (a T3 Code provider instance); null when it does not say (herdr).' }
         status: { $ref: '#/components/schemas/InstanceStatus' }
     NodeEnrolment:
       type: object
@@ -1824,7 +1870,7 @@ components:
         type:
           type: string
           enum: [principal_created, credential_added, credential_revoked, grant_issued, grant_revoked,
-            agent_created, adopted, agent_changed, agent_retired, session_recorded, reports_to_changed,
+            agent_created, adopted, agent_changed, agent_retired, agent_restored, session_recorded, reports_to_changed,
             channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
             channel_gone, address_changed, links_changed, tokens_changed, inference_changed, status_changed, conflict, untracked_seen,
             launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited, expire_failed,
@@ -1834,11 +1880,21 @@ components:
           type: object
           description: |
             Type-specific. Reduced for channel events when the caller may not contact the agent: see `GET /v1/events`.
-            A node's retirement writes `agent_retired` with `by: node`, `cause` (`owner`, `program`) and `reason`
-            (e.g. `closed`, `exited`, `worktree_removed`), plus `instance_id` and `path` when the node gave them; a
-            person's has empty data. Expiration cleanup writes it with `by: node`, `cause: deadline`,
-            `reason: expired`, the exact `expires_at` and closed `instance_id` (null when absent). No separate successful cleanup event is emitted.
+            `address_changed` carries the channel's `label` (`ChannelLabel`) beside its old and new settings: where the
+            agent lives now, for every reader.
+            A node's retirement writes `agent_retired` with `by: node`, a `cause` and a `reason`, plus `instance_id`
+            and `path` when the node gave them: cause `owner` (its owner ended it in the host: reason `closed`, an
+            instance closed by hand; `worktree_removed`; `settled`, `archived` or `deleted` for a thread), cause
+            `program` (reason `exited`: its program ended and it is not relaunched on exit). A person's has empty
+            data. Expiration cleanup writes it with `by: node`, `cause: deadline`,
+            `reason: expired`, the exact `expires_at` and closed `instance_id` (null when absent, or when the host
+            closes nothing). No separate successful cleanup event is emitted.
             `expire_failed` records cleanup failure detail without retiring; the node retries on later passes.
+            `agent_restored` (`{instance_id, by: node, agent}`): an agent its host had ended (cause `owner`, on a
+            host with `durable`) is live again under the same id because the host shows its instance again.
+            `agent_changed` carries `by: node` when a node made the agent follow its instance (a host with
+            `describes: host`). Events written before hosts keep their older field names (`pane_id`,
+            `herdr_name`, reason `pane_closed`, `checkout_path`).
       allOf:
         - if: { properties: { type: { const: slept } }, required: [type] }
           then:
@@ -2114,12 +2170,13 @@ components:
             type: object
             required: [id]
             properties:
-              id: { type: string, description: 'The host''s handle for the instance, unique on the node (a herdr pane id).' }
+              id: { type: string, description: 'The host''s handle for the instance, unique on the node (a herdr pane id, a T3 Code thread id).' }
               uid: { type: [string, 'null'], description: 'Optional identity that outlives a change of `id` (a herdr terminal id). A sleep request needs one.' }
               workspace_label: { type: [string, 'null'] }
               cwd: { type: [string, 'null'] }
               kind: { type: [string, 'null'] }
               name: { type: [string, 'null'], description: What the host calls the instance. }
+              profile: { type: [string, 'null'], description: 'What the host says it runs the agent with, when it says; kept trimmed and cut to 64 characters, shown in `Node.untracked` and the default profile of an adoption.' }
               status: { $ref: '#/components/schemas/InstanceStatus' }
               focused: { type: boolean, description: Must be explicitly false in the report for the server to accept a sleep request. }
               session_id: { $ref: '#/components/schemas/ReportedSession' }
@@ -2137,7 +2194,7 @@ components:
                 description: The node's `[links]` templates filled for this instance; left out without `[links]`. An entry that breaks the rules is dropped (more than 8 drops all); the report still applies.
               tokens:
                 $ref: '#/components/schemas/Tokens'
-                description: The herdr tokens of this pane's workspace and of the pane. An entry that breaks the rules is dropped and more than 16 of a source keep its first 16 by name; the report still applies.
+                description: 'The host''s display-only tokens of this instance (in herdr, those of the pane''s workspace and of the pane). An entry that breaks the rules is dropped and more than 16 of a source keep its first 16 by name; the report still applies.'
               inference:
                 $ref: '#/components/schemas/Inference'
                 description: |
@@ -2159,6 +2216,7 @@ components:
                   source: { const: observed }
                   config: { $ref: '#/components/schemas/ChannelConfig' }
                   display: { type: object }
+                  label: { type: string, description: 'The plug-in''s one line for everyone who may see the agent (`ChannelLabel`): control characters become spaces, cut to 128; anything but a non-blank string is none. A new label alone is no address change.' }
               - type: object
                 required: [channel_id, source, state]
                 properties:
@@ -2169,6 +2227,7 @@ components:
                     type: object
                     properties:
                       display: { type: object }
+                      label: { type: string, description: 'As for an observed channel.' }
                       reason: { type: string }
         sessions:
           type: array
@@ -2198,24 +2257,44 @@ components:
                   channel_id: { type: string }
         agent_changes:
           description: |
-            What the node registers and retires by itself (node.toml `[register]`, worktrees removed, instances its owner
-            ended and programs that ended in its host), applied after `instances`. `register` creates an agent from an untracked
-            instance (as adoption does; name `name`, else the first free `name-2`, `name-3`, … in the space, with
-            `relaunch_on_exit` false; a `name` or `workspace_label` longer than 64 characters is cut so the result
-            fits, and `cwd` is stored in canonical form), bound to that instance, reporting to
-            `reports_to` (an agent id, a live agent on this node in that space, for a worktree's agent) or to no one
-            (null). It needs a report whose `revision` is the node's current desired revision, the instance unbound with
-            that kind, the space accepted by this node with a live agent of this node in it, the profile one this node
-            reported, and no live agent on the node with the item's `session_id`; several agents in one folder, with
-            or without sessions, are each registered. Its `adopted` event has `by: node` and `reason: worktree` (with a
-            manager) or `seen`. `link` sets `reports_to` (an agent id, live on this node) of the node's own agent when
-            it has none, never overwriting, never a loop. `retire` retires the node's own agent, with a
-            `cause` and a `reason` (an id; both go into `agent_retired`, with `instance_id` and the canonical `path`
-            when given): `cause: owner` when the node saw its owner end it (reason `closed`: its instance closed by
-            hand; `worktree_removed`: its worktree at `path` removed, the node naming the agents in it), or
-            `cause: program`, only for an agent whose `relaunch_on_exit` is false and that is not asleep, when the
-            node saw its program end (reason `exited`). Any other cause is dropped. The node repeats an item until its desired state shows the
-            result; items that do not hold are dropped. `reason: expired` is never accepted here: expiration
+            What the node registers, describes and retires by itself (node.toml `[register]`, worktrees removed, instances
+            their owner ended and programs that ended in its host), applied after `instances`. The node repeats an item
+            until its desired state shows the result; items that do not hold are dropped.
+
+            `register` creates an agent from an untracked instance (as adoption does, with `relaunch_on_exit` false;
+            a `name` or `workspace_label` longer than 64 characters is cut so the result fits, and `cwd` is stored
+            in canonical form), bound to that instance, reporting to `reports_to` (an agent id, a live agent on
+            this node in that space: the agent it works for) or to no one (null). It needs a report whose
+            `revision` is the node's current desired revision, the instance unbound with that kind, no live agent
+            on the node with the item's `session_id`, and a space this node accepts where a space operator
+            consented: a live agent of this node is in it (one an operator placed first), or the node's own
+            principal holds `operator` on the space (a grant to the node id). Where the node's host launches, the
+            profile must be one this node reported and the kind one rostr can start again, and the name is `name`,
+            else the first free `name-2`, `name-3`, … in the space; on a host that describes its agents
+            (`host.describes: host`) the name is the instance's as it is. Several agents in one folder, with or
+            without sessions, are each registered. Its `adopted` event has `by: node` and `reason: worktree`
+            (with `reports_to`) or `seen`.
+
+            Restore: on a host that keeps a record (`host.durable`), a `register` whose `session_id` is that of an
+            agent of this node the host itself ended (retired with `cause: owner`) brings that agent back instead:
+            same id, bound to the instance, `agent_restored`. An agent a person retired, or that expired, is never
+            restored.
+
+            `describe` (only from a host with `describes: host`) makes the node's own live agent follow its
+            instance: the fields sent (`name`, `kind`, `cwd`, `profile`, `workspace_label`) are stored as rostr
+            keeps them, and `agent_changed` with `by: node` names those that changed. A field that cannot be kept
+            drops the item.
+
+            `link` sets `reports_to` (an agent id, live on this node) of the node's own agent when it has none,
+            never overwriting, never a loop.
+
+            `retire` retires the node's own agent, with a `cause` and a `reason` (an id; both go into
+            `agent_retired`, with `instance_id` and the canonical `path` when given): `cause: owner` when its owner
+            ended it in the host (reason `closed`: its instance closed by hand while the node watched;
+            `worktree_removed`: its worktree at `path` removed; `settled`, `archived`, `deleted`: what a host
+            that keeps a record says became of its thread), or `cause: program`, only for an agent whose
+            `relaunch_on_exit` is false and that is not asleep, when the node saw its program end (reason
+            `exited`). Any other cause is dropped. `reason: expired` is never accepted here: expiration
             cleanup must use a numbered `expired` result, subject to exact-deadline and server-clock validation.
           type: array
           items:
@@ -2232,7 +2311,18 @@ components:
                   profile: { type: string }
                   workspace_label: { type: [string, 'null'] }
                   session_id: { $ref: '#/components/schemas/ReportedSession' }
-                  reports_to: { type: [string, 'null'], description: 'Agent id of a worktree''s manager; null for none.' }
+                  reports_to: { type: [string, 'null'], description: 'Agent id of the agent it works for (a worktree''s manager, a subagent thread''s parent); null for none.' }
+              - type: object
+                required: [op, agent_id]
+                minProperties: 3
+                properties:
+                  op: { const: describe }
+                  agent_id: { type: string }
+                  name: { type: string }
+                  kind: { $ref: '#/components/schemas/AgentKind' }
+                  cwd: { type: string, pattern: '^/' }
+                  profile: { type: string }
+                  workspace_label: { type: string }
               - type: object
                 required: [op, agent_id, reports_to]
                 properties:
@@ -2245,7 +2335,7 @@ components:
                   op: { const: retire }
                   agent_id: { type: string }
                   cause: { enum: [owner, program] }
-                  reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$', not: { const: expired }, description: 'e.g. `closed`, `exited`, `worktree_removed`.' }
+                  reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$', not: { const: expired }, description: 'e.g. `closed`, `exited`, `worktree_removed`, `settled`, `archived`, `deleted`.' }
                   instance_id: { type: string, minLength: 1, description: The instance that ended. }
                   path: { type: string, pattern: '^/', description: The removed worktree. }
         results:

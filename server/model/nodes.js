@@ -2,11 +2,13 @@
 const { uuidv7 } = require('../ids');
 const { nodeState, agentStatus, isChannelType, isConfig, isObject } = require('./agents');
 const { fail, RostrError } = require('./errors');
-const { requireName } = require('./access');
+const { requireName, subjectFor } = require('./access');
+const { can } = require('../../shared/access');
+const { isKind, isKindId } = require('../../shared/kinds');
 const { LINK_NAME_RE, MAX_LINKS, startsHttp } = require('../../shared/links');
 const { cleanTokens } = require('../../shared/tokens');
 const { cleanInference, inferenceIdentity } = require('../../shared/inference');
-const { cleanCwd, cleanSession } = require('../../shared/clean');
+const { cleanCwd, cleanSession, cleanName, cleanLabel } = require('../../shared/clean');
 const { parseSleepAfter, sleepDelay, idleSince } = require('../../shared/sleep');
 
 const MISSING_MS = 300_000;
@@ -19,11 +21,14 @@ const RESULT_TYPES = new Set(['launched', 'resumed', 'launch_failed', 'launch_re
 const CONFIGURED_STATES = new Set(['attached', 'detached', 'failed']);
 const NODE_WAKE_REASONS = new Set(['input', 'activity', 'policy_changed']);
 // Events that carry a channel's settings, an address or an attach reason, and what is left of their data for a caller
-// who may see the agent but not contact it: enough to know what changed and refetch.
+// who may see the agent but not contact it: enough to know what changed and refetch (an address change with the
+// channel's label, which everyone who sees the agent reads anyway).
 const CHANNEL_EVENTS = new Set(['channel_added', 'channel_changed', 'channel_removed', 'channel_attached', 'channel_detached',
   'channel_failed', 'channel_gone', 'address_changed']);
-const CHANNEL_EVENT_KEYS = ['channel_id', 'type', 'from', 'to', 'by'];
+const CHANNEL_EVENT_KEYS = ['channel_id', 'type', 'label', 'from', 'to', 'by'];
 const MAX_NAME = 64;
+const MAX_CWD = 4096;
+const MAX_CHANNEL_LABEL = 128;
 const MAX_VERSIONS = 16;
 const MAX_VERSION_CHARS = 64;
 const parse = (s) => (s == null ? null : JSON.parse(s));
@@ -43,6 +48,9 @@ function storedHost(h) {
   });
 }
 const str = (v) => (typeof v === 'string' && v ? v : null);
+// A channel's label as stored: one short line without control characters, or none. Everyone who may see the agent
+// reads it, so a plug-in puts nothing there that only those who may contact the agent should know.
+const channelLabel = (v) => (typeof v === 'string' && v.trim() ? v.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, MAX_CHANNEL_LABEL) : null);
 
 function sessionMtime(value, at) {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) return null;
@@ -198,7 +206,7 @@ function nodesModel(ctx) {
     const agents = new Map(liveAgentsOn(nodeId).map((a) => [a.id, a]));
     const own = (id) => (agents.has(id) ? id : null); // a node writes only its own agents
     const instances = list(report.instances).filter((i) => str(i?.id)).map((i) => ({
-      id: i.id, uid: str(i.uid), workspace_label: str(i.workspace_label),
+      id: i.id, uid: str(i.uid), workspace_label: str(i.workspace_label), profile: cleanName(i.profile),
       cwd: str(i.cwd), kind: str(i.kind), name: str(i.name), status: STATUSES.has(i.status) ? i.status : 'unknown',
       session_id: cleanSession(i.session_id), agent_id: own(i.agent_id), links: storedLinks(i.links), tokens: storedTokens(i.tokens),
       focused: i.focused, session_mtime: i.session_mtime,
@@ -293,8 +301,9 @@ function nodesModel(ctx) {
 
   // What a node registers and retires by itself (its [register] setting, worktree removals, instances its owner ended,
   // programs that ended): register an untracked agent the node saw, link an agent in a worktree to its manager,
-  // retire agents its owner ended (cause `owner`: a place closed by hand, a worktree removed) or whose program it saw end
-  // (only an agent not relaunched on exit). Runs after replaceInstances, so this report's instances exist.
+  // retire agents its owner ended (cause `owner`: a place closed by hand, a worktree removed, a thread settled) or
+  // whose program it saw end (only an agent not relaunched on exit), and on a host that describes its agents have
+  // an agent follow its instance. Runs after replaceInstances, so this report's instances exist.
   // Idempotent: the node repeats an item until its desired state shows the result. Items that do not hold are
   // dropped silently. Each change's event names this node, so the hub pushes it the new desired state.
   function applyAgentChanges(nodeId, changes, current) {
@@ -302,11 +311,16 @@ function nodesModel(ctx) {
     const actor = { principal: { id: nodeId } };
     const accepted = new Set(parse(node.accepted_spaces));
     const profiles = new Set(parse(node.profiles));
+    const host = parse(node.host);
     const liveOwn = (id) => { const a = typeof id === 'string' ? m.agentRow(id) : null; return a && a.node_id === nodeId && !a.retired_at ? a : null; };
     for (const c of changes.filter(isObject)) {
       if (c.op === 'register') {
         if (!current) continue;
-        try { registerAgent(nodeId, c, { actor, accepted, profiles, liveOwn }); } catch (e) { if (!(e instanceof RostrError)) throw e; } // a bad field drops the item
+        try { registerAgent(nodeId, c, { actor, accepted, profiles, liveOwn, host }); } catch (e) { if (!(e instanceof RostrError)) throw e; } // a bad field drops the item
+      } else if (c.op === 'describe') {
+        const agent = m.describesItself(host) ? liveOwn(c.agent_id) : null;
+        const fields = agent && describedFields(c);
+        if (fields) m.describeRow(agent, fields, nodeId);
       } else if (c.op === 'link') {
         const agent = liveOwn(c.agent_id);
         const target = liveOwn(c.reports_to);
@@ -323,25 +337,52 @@ function nodesModel(ctx) {
     }
   }
 
+  // The fields of a describe item as an agent keeps them, cleaned as the node cleans them (shared/clean.js), so
+  // what is stored is what the node compares next pass. A field that cannot be kept drops the item.
+  function describedFields(c) {
+    const out = {};
+    if (c.name !== undefined) out.name = cleanName(c.name);
+    if (c.kind !== undefined) out.kind = isKindId(c.kind) ? c.kind : null;
+    if (c.cwd !== undefined) out.cwd = cleanCwd(c.cwd)?.length <= MAX_CWD ? cleanCwd(c.cwd) : null;
+    if (c.profile !== undefined) out.profile = cleanName(c.profile);
+    if (c.workspace_label !== undefined) out.workspace_label = cleanLabel(c.workspace_label);
+    return Object.values(out).includes(null) ? null : out;
+  }
+
   // An untracked agent becomes an agent like adoption, bound to its instance, and not relaunched when its program ends
-  // (relaunch_on_exit false: the node retires it instead). With reports_to (a worktree's manager, a live agent of
-  // this node) it goes to the manager's space (reason "worktree"); without, to `space` (reason "seen"). Either way
-  // only into a space this node accepted where it already runs a live agent, which an operator placed there first.
+  // (relaunch_on_exit false: the node retires it instead). With reports_to (the agent it works for, a live agent of
+  // this node) it goes to that agent's space (reason "worktree"); without, to `space` (reason "seen"). Either way
+  // only into a space this node accepted where a space operator consented: an agent an operator placed is live there
+  // on this node, or the node itself holds operator on the space (a grant to its principal; a host whose every
+  // agent can end by itself would otherwise stop registering once the last one did).
   // Skipped when the instance is bound or a live agent on this node has the item's session (an agent that moved, not a
   // new one); several agents in one folder without sessions are each registered. The name and label are what the host
-  // showed (a folder name, a workspace label), so ones longer than rostr's are cut: refused, the node would resend
-  // the item on every pass.
-  function registerAgent(nodeId, c, { actor, accepted, profiles, liveOwn }) {
+  // showed (a folder name, a workspace label, a title), so ones longer than rostr's are cut: refused, the node would
+  // resend the item on every pass. A host that launches needs a profile of this node and a kind rostr can resume;
+  // on one that describes its agents the name is the instance's as it is (several may share it), elsewhere the
+  // first free one in the space.
+  // Restore: on a host that keeps a record (host.durable), an instance whose session is that of an agent of this
+  // node the host itself ended (retired with cause `owner`) brings that agent back instead, with its id and history.
+  // An agent a person retired, or one that expired, stays retired.
+  function registerAgent(nodeId, c, { actor, accepted, profiles, liveOwn, host }) {
     const inst = typeof c.instance_id === 'string' ? db.prepare('SELECT * FROM instances WHERE node_id = ? AND id = ?').get(nodeId, c.instance_id) : null;
-    if (!inst || !inst.kind || inst.agent_id || c.kind !== inst.kind || !profiles.has(c.profile)) return;
-    const cols = m.normalize({ space: c.space, node: nodeId, name: typeof c.name === 'string' ? c.name.trim().slice(0, MAX_NAME) : c.name,
-      kind: c.kind, profile: c.profile, cwd: c.cwd, workspace_label: m.observedLabel(c.workspace_label), relaunch_on_exit: false });
-    const manager = c.reports_to == null ? null : liveOwn(c.reports_to);
-    if (c.reports_to != null && (!manager || manager.space_id !== cols.space_id)) return;
-    if (!accepted.has(cols.space_id) || !db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND space_id = ? AND retired_at IS NULL').get(nodeId, cols.space_id)) return;
+    if (!inst || !inst.kind || inst.agent_id || c.kind !== inst.kind) return;
+    if (m.launches(host) ? !profiles.has(c.profile) || !isKind(c.kind) : !cleanName(c.profile)) return;
     const session = cleanSession(c.session_id);
     if (session && db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND session_id = ? AND retired_at IS NULL').get(nodeId, session)) return;
-    const taken = new Set(db.prepare('SELECT name FROM agents WHERE space_id = ? AND retired_at IS NULL').all(cols.space_id).map((a) => a.name));
+    if (session && host?.durable) {
+      const ended = db.prepare(`SELECT * FROM agents WHERE node_id = ? AND session_id = ? AND retired_cause = 'owner' ORDER BY retired_at DESC, id DESC LIMIT 1`).get(nodeId, session);
+      if (ended && accepted.has(ended.space_id)) { m.restoreRow(ended, inst, nodeId); return; }
+    }
+    const cols = m.normalize({ space: c.space, node: nodeId, name: cleanName(c.name),
+      kind: c.kind, profile: cleanName(c.profile), cwd: c.cwd, workspace_label: m.observedLabel(c.workspace_label), relaunch_on_exit: false });
+    const manager = c.reports_to == null ? null : liveOwn(c.reports_to);
+    if (c.reports_to != null && (!manager || manager.space_id !== cols.space_id)) return;
+    if (!accepted.has(cols.space_id)) return;
+    if (!db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND space_id = ? AND retired_at IS NULL').get(nodeId, cols.space_id)
+      && !can(subjectFor(db, nodeId), 'manage', { space: cols.space_id }, now())) return;
+    const taken = m.describesItself(host) ? new Set()
+      : new Set(db.prepare('SELECT name FROM agents WHERE space_id = ? AND retired_at IS NULL').all(cols.space_id).map((a) => a.name));
     const why = { by: 'node', reason: manager ? 'worktree' : 'seen' };
     m.adoptInstance(actor, inst, { ...cols, name: freeName(cols.name, taken), session_id: session ?? inst.session_id, reports_to: manager?.principal_id ?? null }, why, why);
   }
@@ -408,8 +449,8 @@ function nodesModel(ctx) {
     const newByAgent = new Map();
     const ambiguous = new Set(conflicts.map((c) => c.agent_id));
     db.prepare('DELETE FROM instances WHERE node_id = ?').run(nodeId);
-    const insert = db.prepare(`INSERT INTO instances (node_id, id, uid, workspace_label, cwd, kind, name, status, session_id, agent_id, observed_at, links, tokens, inference)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const insert = db.prepare(`INSERT INTO instances (node_id, id, uid, workspace_label, cwd, kind, name, profile, status, session_id, agent_id, observed_at, links, tokens, inference)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const seen = new Set();
     for (const i of instances) {
       if (seen.has(i.id)) continue;
@@ -418,7 +459,7 @@ function nodesModel(ctx) {
         if (newByAgent.has(i.agent_id)) ambiguous.add(i.agent_id);
         else newByAgent.set(i.agent_id, i);
       }
-      insert.run(nodeId, i.id, i.uid, i.workspace_label, i.cwd, i.kind, i.name, i.status, i.session_id, i.agent_id, at, i.links, i.tokens, i.inference);
+      insert.run(nodeId, i.id, i.uid, i.workspace_label, i.cwd, i.kind, i.name, i.profile, i.status, i.session_id, i.agent_id, at, i.links, i.tokens, i.inference);
       if (i.kind && !i.agent_id && !untrackedBefore.has(i.id)) {
         event('untracked_seen', null, { instance_id: i.id, kind: i.kind, name: i.name, cwd: i.cwd });
       }
@@ -468,16 +509,17 @@ function nodesModel(ctx) {
     }
     for (const [k, c] of fresh) {
       const config = JSON.stringify(c.config);
-      const detail = JSON.stringify(isObject(c.display) ? { display: c.display } : {});
+      const label = channelLabel(c.label);
+      const detail = JSON.stringify({ ...(isObject(c.display) && { display: c.display }), ...(label && { label }) });
       const prev = old.get(k);
       if (!prev) {
         const id = uuidv7();
         db.prepare(`INSERT INTO channels (id, agent_id, type, config, source, node_id, state, detail, ord, verified_at, changed_at, created_by, created_at)
           VALUES (?,?,?,?,'observed',?,'ok',?,100,?,?,?,?)`).run(id, c.agent_id, c.type, config, nodeId, detail, at, at, nodeId, at);
-        event('address_changed', c.agent_id, { channel_id: id, type: c.type, old: null, new: c.config });
+        event('address_changed', c.agent_id, { channel_id: id, type: c.type, label, old: null, new: c.config });
       } else if (prev.state === 'gone' || prev.config !== config) {
         db.prepare("UPDATE channels SET config = ?, state = 'ok', detail = ?, verified_at = ?, changed_at = ? WHERE id = ?").run(config, detail, at, at, prev.id);
-        event('address_changed', c.agent_id, { channel_id: prev.id, type: c.type, old: prev.state === 'gone' ? null : parse(prev.config), new: c.config });
+        event('address_changed', c.agent_id, { channel_id: prev.id, type: c.type, label, old: prev.state === 'gone' ? null : parse(prev.config), new: c.config });
       } else {
         db.prepare('UPDATE channels SET detail = ?, verified_at = ? WHERE id = ?').run(detail, at, prev.id);
       }
@@ -503,6 +545,7 @@ function nodesModel(ctx) {
       const given = isObject(item.detail) ? item.detail : {};
       const detail = {};
       if (isObject(given.display)) detail.display = given.display;
+      if (channelLabel(given.label)) detail.label = channelLabel(given.label);
       if (typeof given.reason === 'string') detail.reason = given.reason;
       const changed = c.state !== item.state;
       update.run(item.state, JSON.stringify(detail), nodeId, at, changed ? at : c.changed_at, c.id);
@@ -541,7 +584,7 @@ function nodesModel(ctx) {
     };
     if (detail) {
       out.conflicts = parse(node.conflicts);
-      out.untracked = db.prepare('SELECT id instance_id, kind, name, cwd, workspace_label, status FROM instances WHERE node_id = ? AND agent_id IS NULL AND kind IS NOT NULL ORDER BY id').all(node.id);
+      out.untracked = db.prepare('SELECT id instance_id, kind, name, cwd, workspace_label, profile, status FROM instances WHERE node_id = ? AND agent_id IS NULL AND kind IS NOT NULL ORDER BY id').all(node.id);
     }
     return out;
   }

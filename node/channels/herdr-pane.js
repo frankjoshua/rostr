@@ -11,6 +11,9 @@ function validate(config) {
   }
 }
 
+// Where the agent lives, in one line anyone who sees the agent may read: the pane, and the name herdr knows it by.
+const label = ({ pane_id: pane, herdr_name: name }) => (name ? `${pane} · ${name}` : pane);
+
 // ctx.node: {name, ssh_target /* or null */} of this node.
 function display(config, { node }) {
   const { herdr_session: session, pane_id: pane, herdr_name: name } = config;
@@ -31,4 +34,4 @@ function display(config, { node }) {
   return { text: `pane ${pane} on ${node.name}${session !== 'default' ? ` (session ${session})` : ''}`, commands };
 }
 
-module.exports = { id: 'herdr-pane', version: 1, source: 'observed', hosts: ['herdr'], validate, display };
+module.exports = { id: 'herdr-pane', version: 1, source: 'observed', hosts: ['herdr'], validate, display, label };

@@ -97,6 +97,10 @@ test('validate: rejects non-objects', () => {
   for (const bad of [null, 'CTO', [], 42]) assert.throws(() => buzz.validate(bad), /must be an object/);
 });
 
+test('label: on Buzz, under which identity; never the key or the relay', () => {
+  assert.equal(buzz.label({ identity: 'CTO', npub: NPUB, relay: 'wss://buzz.example', channel: 'chan-1' }), 'Buzz #CTO');
+});
+
 test('display: #identity, plus (npub) and on relay when set', () => {
   assert.deepEqual(buzz.display({ identity: 'CTO' }, {}), { text: 'Buzz #CTO' });
   assert.deepEqual(buzz.display({ identity: 'CTO', npub: NPUB }, {}), { text: `Buzz #CTO (${NPUB})` });

@@ -1,7 +1,7 @@
 'use strict';
-const { isKind } = require('../../shared/kinds');
+const { isKind, isKindId } = require('../../shared/kinds');
 const { can } = require('../../shared/access');
-const { cleanCwd, cleanSession } = require('../../shared/clean');
+const { cleanCwd, cleanSession, cleanName, cleanLabel } = require('../../shared/clean');
 const { parseSleepAfter } = require('../../shared/sleep');
 const { uuidv7, UUID_RE } = require('../ids');
 const { fail } = require('./errors');
@@ -40,6 +40,9 @@ function agentStatus(row, state, instance) {
   return row.enabled ? 'missing' : 'disabled';
 }
 
+// What an agent's instance says of it on a host that describes its agents (a hello's host.describes 'host').
+const DESCRIBED = ['name', 'kind', 'cwd', 'profile', 'workspace_label'];
+
 // Fields the API accepts on create/PUT/PATCH; keys a client may echo back from GET are ignored.
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
 const DEFAULTS = { workspace_label: null, expires_at: null, sleep_after: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
@@ -56,6 +59,18 @@ function agentsModel(ctx) {
   const nextRevision = () => db.prepare('SELECT COALESCE(MAX(revision), 0) + 1 r FROM agents').get().r;
   const boundInstance = (row) => db.prepare('SELECT * FROM instances WHERE agent_id = ? AND node_id = ? ORDER BY observed_at DESC LIMIT 1')
     .get(row.id, row.node_id) || null;
+  // A node's host as its last hello described it, and what follows from it. A node whose client never connected
+  // has none yet and is taken for one that launches and is named by rostr, as every node was before hosts.
+  const hostOf = (nodeId) => parse(m.nodeRow(nodeId).host);
+  const launches = (host) => !host || host.can.includes('launch');
+  const describesItself = (host) => host?.describes === 'host';
+  // A host that launches starts the agent's program again, so its kind must be one rostr can resume. A host that
+  // cannot is never given an agent to start (`placing`): its agents are adopted or registered from what it shows.
+  function requireRunnable(cols, { placing }) {
+    const host = hostOf(cols.node_id);
+    if (launches(host)) { if (!isKind(cols.kind)) fail('invalid', `unknown kind ${cols.kind}`); return; }
+    if (placing) fail('host_cannot_launch', `${m.nodeRow(cols.node_id).name} runs its agents in ${host.type}, where rostr starts none; adopt one it shows instead`);
+  }
 
   // Fields common to public agent views, agent events and node desired state.
   function desiredRow(row) {
@@ -83,7 +98,7 @@ function agentsModel(ctx) {
       ORDER BY ord, CASE source WHEN 'configured' THEN 0 ELSE 1 END, created_at, id`).all(row.id, row.node_id);
     return rows.map((c) => {
       const detail = parse(c.detail);
-      const entry = { id: c.id, type: c.type, source: c.source, config: parse(c.config), display: detail.display ?? null, state: c.state };
+      const entry = { id: c.id, type: c.type, source: c.source, label: detail.label ?? null, config: parse(c.config), display: detail.display ?? null, state: c.state };
       if (state && c.source === 'observed' && entry.display?.commands) {
         const commands = entry.display.commands;
         if ((Object.hasOwn(commands, 'send_text') || Object.hasOwn(commands, 'submit'))
@@ -117,7 +132,7 @@ function agentsModel(ctx) {
     const instance = boundInstance(row);
     const channels = detail && m.canDo(caller, 'contact', m.agentTarget(row))
       ? channelEntries(row, { state, instance, nowMs })
-      : channelEntries(row).map(({ id, type, source, state: s }) => ({ id, type, source, state: s }));
+      : channelEntries(row).map(({ id, type, source, label, state: s }) => ({ id, type, source, label, state: s }));
     const status = agentStatus(row, state, instance);
     return {
       ...desiredRow(row), reports_to: reportsToView(caller, row.reports_to), node_id: row.node_id, node_name: node.name,
@@ -228,7 +243,7 @@ function agentsModel(ctx) {
           if (!m.nodeRow(v)) fail('not_found', `unknown node ${v}`); out.node_id = v; break;
         }
         case 'name': out.name = requireName(v); break;
-        case 'kind': if (!isKind(v)) fail('invalid', `unknown kind ${v}`); out.kind = v; break;
+        case 'kind': if (!isKindId(v)) fail('invalid', `unknown kind ${v}`); out.kind = v; break; // what the node can run: requireRunnable
         case 'profile':
           if (typeof v !== 'string' || !v || v.length > 64) fail('bad_request', 'profile must be 1..64 characters');
           out.profile = v; break;
@@ -320,6 +335,7 @@ function agentsModel(ctx) {
     requireAll(body || {});
     const cols = normalize(body);
     requirePlacement(caller, cols.space_id, cols.node_id);
+    requireRunnable(cols, { placing: true });
     if (cols.reports_to !== undefined) cols.reports_to = reportsToTarget(caller, { space_id: cols.space_id }, cols.reports_to);
     const row = m.tx(() => insertAgent(caller, cols, 'agent_created'));
     return { agent: view(caller, row, { detail: true }) };
@@ -337,6 +353,10 @@ function agentsModel(ctx) {
     if (cols.reports_to !== undefined) next.reports_to = reportsToTarget(caller, next, cols.reports_to);
     if (next.space_id !== row.space_id && !m.canDo(caller, 'manage', { space: next.space_id })) fail('forbidden', 'operator on the new space required');
     if (next.node_id !== row.node_id) requirePlacement(caller, next.space_id, next.node_id);
+    if (next.node_id !== row.node_id || next.kind !== row.kind) requireRunnable(next, { placing: next.node_id !== row.node_id });
+    if (describesItself(hostOf(row.node_id)) && next.node_id === row.node_id && DESCRIBED.some((k) => next[k] !== row[k])) {
+      fail('conflict', `in ${hostOf(row.node_id).type} an agent's name, kind, folder, profile and workspace label are its instance's: change them there`);
+    }
     if (row.asleep_at && (next.kind !== row.kind || next.node_id !== row.node_id || next.cwd !== row.cwd)) {
       fail('conflict', 'wake the agent before changing its kind, node or cwd');
     }
@@ -389,11 +409,33 @@ function agentsModel(ctx) {
   }
 
   // A workspace label as the host reported it, as an agent's: a host may set no length limit, so a longer one is cut.
-  const observedLabel = (label) => (typeof label === 'string' && label ? label.slice(0, MAX_LABEL) : null);
+  const observedLabel = (label) => cleanLabel(label);
 
-  // Build a record from an untracked instance the node reported, and bind that instance to it.
+  // Inside tx(): what a node says its host shows of an agent the host describes (name, kind, folder, profile,
+  // workspace label), stored as an agent's own change. `fields` are already checked; none differing changes nothing.
+  function describeRow(row, fields, actorId) {
+    const changes = Object.fromEntries(Object.entries(fields).filter(([k, v]) => v !== row[k]).map(([k, v]) => [k, { old: row[k], new: v }]));
+    if (!Object.keys(changes).length) return row;
+    const next = { ...row, ...fields, revision: nextRevision() };
+    db.prepare(`UPDATE agents SET ${Object.keys(changes).map((k) => `${k} = @${k}`).join(', ')}, revision = @revision WHERE id = @id`).run(next);
+    m.append({ type: 'agent_changed', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { changes, by: 'node' } });
+    return agentRow(row.id);
+  }
+
+  // Inside tx(): an agent its host ended, back under the same id because the host shows its instance again.
+  function restoreRow(row, inst, actorId) {
+    db.prepare('UPDATE agents SET retired_at = NULL, retired_cause = NULL, revision = ? WHERE id = ?').run(nextRevision(), row.id);
+    db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(row.id, inst.node_id, inst.id);
+    const restored = agentRow(row.id);
+    m.append({ type: 'agent_restored', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id,
+      data: { instance_id: inst.id, by: 'node', agent: desiredRow(restored) } });
+    return restored;
+  }
+
+  // Build a record from an untracked instance the node reported, and bind that instance to it. The name and the
+  // profile default to what the host says of the instance (herdr says no profile: there the caller names one).
   function adoptAgent(caller, body = {}) {
-    for (const k of ['node', 'instance_id', 'space', 'name', 'profile']) if (body[k] == null) fail('bad_request', `missing ${k}`);
+    for (const k of ['node', 'instance_id', 'space']) if (body[k] == null) fail('bad_request', `missing ${k}`);
     if (typeof body.instance_id !== 'string') fail('bad_request', 'instance_id must be a string');
     // Placement first: a caller who may not place agents on this node learns nothing about its instances or their agents.
     const place = normalize({ space: body.space, node: body.node });
@@ -402,8 +444,11 @@ function agentsModel(ctx) {
     if (!inst || !inst.kind) fail('not_found', `no observed agent in instance ${body.instance_id}`);
     if (inst.agent_id) fail('conflict', `instance ${body.instance_id} is already bound to ${inst.agent_id}`);
     if (!cleanCwd(inst.cwd)) fail('invalid', 'observed instance has no absolute cwd');
-    const cols = normalize({ name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd, workspace_label: observedLabel(inst.workspace_label),
+    const described = { name: body.name ?? cleanName(inst.name), profile: body.profile ?? inst.profile };
+    for (const k of ['name', 'profile']) if (described[k] == null) fail('bad_request', `missing ${k}`);
+    const cols = normalize({ ...described, kind: inst.kind, cwd: inst.cwd, workspace_label: observedLabel(inst.workspace_label),
       ...(Object.hasOwn(body, 'expires_at') ? { expires_at: body.expires_at } : {}) });
+    requireRunnable({ ...place, ...cols }, { placing: false });
     const row = m.tx(() => adoptInstance(caller, inst, { ...place, ...cols, session_id: cleanSession(inst.session_id) }));
     return { agent: view(caller, row, { detail: true }) };
   }
@@ -488,7 +533,8 @@ function agentsModel(ctx) {
   return {
     agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, boundInstance, resolveRef, listAgents, getAgent,
     createAgent, updateAgent, retireAgent, wakeAgent, adoptAgent, addChannel, updateChannel, removeChannel,
-    normalize, adoptInstance, observedLabel, retireRow, wakeRow, reportsLoop, setReportsTo,
+    normalize, adoptInstance, observedLabel, retireRow, wakeRow, reportsLoop, setReportsTo, describeRow, restoreRow,
+    hostOf, launches, describesItself,
   };
 }
 

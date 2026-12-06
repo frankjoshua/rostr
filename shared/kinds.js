@@ -10,4 +10,7 @@ const KINDS = {
   omp:    { resumeArgs: (id) => [`--resume=${id}`], continueArgs: ['--continue'] },
 };
 const isKind = (k) => Object.prototype.hasOwnProperty.call(KINDS, k);
-module.exports = { KINDS, isKind };
+// Any kind's id, as a host may report one rostr cannot start (an agent of a host that launches nothing).
+const KIND_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const isKindId = (k) => typeof k === 'string' && KIND_RE.test(k);
+module.exports = { KINDS, isKind, isKindId };

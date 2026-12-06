@@ -31,6 +31,8 @@ function validateSettings(settings) {
 function display({ identity, npub, relay }) {
   return { text: `Buzz #${identity}${npub ? ` (${npub})` : ''}${relay ? ` on ${relay}` : ''}` };
 }
+// For anyone who sees the agent: that it is on Buzz and under which identity, never the key or the relay.
+const label = ({ identity }) => `Buzz #${identity}`;
 
 function setup({ settings, instance, sys }) {
   const home = sys.env.HOME;
@@ -157,4 +159,4 @@ function npub(hex) {
   return `npub1${[...words, ...sum].map((w) => C[w]).join('')}`;
 }
 
-module.exports = { id: 'buzz', version: 1, source: 'configured', hosts: ['herdr'], validate, validateSettings, display, status, attach, detach, observe, stoppedByHand, blocksSleep };
+module.exports = { id: 'buzz', version: 1, source: 'configured', hosts: ['herdr'], validate, validateSettings, display, label, status, attach, detach, observe, stoppedByHand, blocksSleep };

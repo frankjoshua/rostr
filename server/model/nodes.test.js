@@ -407,7 +407,10 @@ test('report: untracked_seen once per new untracked pane', () => {
   w.report({ instances: [w.inst(), stray] });
   assert.equal(w.types().filter((t) => t === 'untracked_seen').length, 1);
   assert.deepEqual(w.model.getNode(w.alice(), w.office.id).node.untracked,
-    [{ instance_id: 'w9:p1', kind: 'claude', name: null, cwd: '/x', workspace_label: 'cio', status: 'working' }]);
+    [{ instance_id: 'w9:p1', kind: 'claude', name: null, cwd: '/x', workspace_label: 'cio', profile: null, status: 'working' }]);
+  // what the host says it runs the agent with, when it says (kept as rostr keeps names)
+  w.report({ instances: [w.inst(), { ...stray, profile: ` ${'p'.repeat(70)} ` }] });
+  assert.equal(w.model.getNode(w.alice(), w.office.id).node.untracked[0].profile, 'p'.repeat(64));
 });
 
 const inference = (extra = {}) => ({
@@ -589,7 +592,7 @@ test('report: observed channel added, re-verified, moved (address_changed), gone
   w.report();
   assert.deepEqual(w.after(s).map((e) => e.type), []);
   const c1 = w.model.contact(w.alice(), 'CIO').channels[0];
-  assert.deepEqual(c1, { id: c1.id, type: 'herdr-pane', source: 'observed', config: w.chan().config, display: w.chan().display, state: 'ok',
+  assert.deepEqual(c1, { id: c1.id, type: 'herdr-pane', source: 'observed', label: null, config: w.chan().config, display: w.chan().display, state: 'ok',
     node: { id: w.office.id, name: 'workstation' }, verified_at: new Date(T0 + 30_000).toISOString(), changed_at: new Date(T0).toISOString() });
   w.report({ channels: [{ ...w.chan(), display: { text: 'pane w1:p1, renamed' } }] });   // display alone is not an address change
   assert.deepEqual(w.after(s).map((e) => e.type), []);
@@ -626,7 +629,7 @@ test('report: configured channel state comes from the node; transitions logged; 
   let s = w.seq();
   w.clock.ms += 1000;
   w.report({ channels: [w.chan(), w.att(ch.id, 'attached', { display }), w.att(foreign.id, 'attached'), w.att('no-such-id', 'attached')] });
-  assert.deepEqual(buzz(), { id: ch.id, type: 'buzz', source: 'configured', config: { identity: 'CIO', npub: 'npub1abc' }, display,
+  assert.deepEqual(buzz(), { id: ch.id, type: 'buzz', source: 'configured', label: null, config: { identity: 'CIO', npub: 'npub1abc' }, display,
     state: 'attached', verified_at: iso(T0 + 1000), changed_at: iso(T0 + 1000) });
   assert.equal(w.db.prepare('SELECT node_id FROM channels WHERE id = ?').get(ch.id).node_id, w.office.id);
   assert.equal(w.model.contact(w.alice(), rover.id).channels[0].state, 'pending');       // the laptop's agent: the office cannot set it
@@ -885,7 +888,7 @@ test('events: channel settings, addresses and attach reasons only to callers who
   const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
   const member = w.person('m', [{ role: 'member', object_type: 'agent', object: { agent: w.cio.id } }]);
   const s = w.seq();
-  w.report();
+  w.report({ channels: [{ ...w.chan(), label: 'w1:p1 · cio' }] });
   const ch = w.buzz();
   w.model.updateChannel(w.alice(), 'CIO', ch.id, { config: { identity: 'CIO', npub: 'npub1xyz' } });
   w.report({ channels: [w.chan(), w.att(ch.id, 'failed', { reason: 'no pinned Buzz identity /home/alice/.config/buzz/CIO.env' })] });
@@ -903,7 +906,8 @@ test('events: channel settings, addresses and attach reasons only to callers who
   const bare = seen(viewer);
   assert.deepEqual(bare.map((e) => [e.type, e.agent_id]), TYPES.map((t) => [t, w.cio.id]));       // still told, so a client refetches
   assert.deepEqual(bare.map((e) => e.data), [
-    { channel_id: pane, type: 'herdr-pane' }, { channel_id: ch.id, type: 'buzz' }, { channel_id: ch.id },
+    { channel_id: pane, type: 'herdr-pane', label: 'w1:p1 · cio' }, // where it lives now: what a viewer reads on the agent anyway
+    { channel_id: ch.id, type: 'buzz' }, { channel_id: ch.id },
     { channel_id: ch.id, type: 'buzz', from: 'pending', to: 'failed' }, { channel_id: ch.id, type: 'buzz', from: 'failed', to: 'attached' },
     { channel_id: ch.id, type: 'buzz', from: 'attached', to: 'detached' }, { channel_id: ch.id, type: 'buzz', by: 'hand' },
     { channel_id: pane, type: 'herdr-pane' },
@@ -1460,4 +1464,203 @@ test('agent_changes register: the folder is stored canonical, an unsafe session 
   w.changes([{ op: 'retire', agent_id: deep.id, cause: 'owner', reason: 'worktree_removed', path: '/w//b/./' }]);   // a worktree path is stored in the same spelling
   assert.ok(w.model.agentRow(deep.id).retired_at);
   assert.equal(w.after(seq).find((e) => e.type === 'agent_retired').data.path, '/w/b');
+});
+
+// A node whose host describes its own agents and keeps a record of what ended (a T3 Code environment), with one
+// thread it shows that no agent is bound to.
+const T3 = { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true };
+function threads() {
+  const w = world();
+  w.hello(w.laptop.id, { host: T3, channel_types: ['t3-thread'], profiles: [], accepted_spaces: ['work', 'personal'] });
+  w.thread = (o = {}) => ({ id: 'thread-1', uid: null, workspace_label: 'app', cwd: '/home/alice/app', kind: 'codex', name: 'Fix the build',
+    profile: 'codex-work', status: 'idle', session_id: 'thread-1', agent_id: null, ...o });
+  w.reg = (o = {}) => ({ op: 'register', instance_id: 'thread-1', name: 'Fix the build', space: 'work', kind: 'codex', cwd: '/home/alice/app',
+    profile: 'codex-work', workspace_label: 'app', session_id: 'thread-1', reports_to: null, ...o });
+  w.revision = () => w.model.desiredFor(w.laptop.id).revision;
+  w.send = (o = {}) => w.model.applyReport(w.laptop.id, { instances: [w.thread()], conflicts: [], channels: [], sessions: [], results: [], revision: w.revision(), ...o });
+  w.agents = () => w.db.prepare('SELECT * FROM agents WHERE node_id = ? ORDER BY created_at, id').all(w.laptop.id);
+  w.grant = () => w.model.issueGrant(w.alice(), { subject_type: 'principal', subject: { principal: w.laptop.id }, role: 'operator', object_type: 'space', object: { space: 'work' } }).grant;
+  return w;
+}
+
+test('hello: the host a node serves is shown on the node; one that says none, or nonsense, has none', () => {
+  const w = threads();
+  assert.deepEqual(w.model.getNode(w.alice(), w.laptop.id).node.host, T3);
+  assert.deepEqual(w.model.getNode(w.alice(), w.laptop.id).node.channel_types, ['t3-thread']);
+  assert.equal(w.model.getNode(w.alice(), w.office.id).node.host, null); // never connected
+  w.hello(w.office.id, { host: { type: 'Not A Type', can: ['launch'] } });
+  assert.equal(w.model.getNode(w.alice(), w.office.id).node.host, null);
+  w.hello(w.office.id, { host: { type: 'herdr', id: 'x'.repeat(200), can: ['launch', 7, 'c'.repeat(40)], describes: 'whatever', durable: 'yes', extra: 1 } });
+  assert.deepEqual(w.model.getNode(w.alice(), w.office.id).node.host, { type: 'herdr', id: null, can: ['launch'], describes: 'rostr', durable: false });
+});
+
+test('register where a space operator consented: an agent an operator placed is live there on the node, or the node holds operator on the space', () => {
+  const w = threads();
+  w.send({ agent_changes: [w.reg()] });
+  assert.deepEqual(w.agents(), []); // accepted, but nobody said this node may fill the space
+  const seq = w.seq();
+  const grant = w.grant();
+  w.send({ agent_changes: [w.reg({ space: 'personal' })] });
+  assert.deepEqual(w.agents(), []); // the grant is for work
+  w.send({ agent_changes: [w.reg()] });
+  const [a] = w.agents();
+  assert.deepEqual([a.space_id, a.name, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.relaunch_on_exit],
+    [w.space.work, 'Fix the build', 'codex', 'codex-work', '/home/alice/app', 'app', 'thread-1', 0]);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'adopted').map((e) => [e.data.instance_id, e.data.by, e.data.reason]), [['thread-1', 'node', 'seen']]);
+  assert.deepEqual(w.model.desiredFor(w.laptop.id).bindings, { [a.id]: { instance_id: 'thread-1' } });
+  // the grant gone, the agent it placed still vouches for the space, as on any node
+  w.model.revokeGrant(w.alice(), grant.id);
+  const second = w.thread({ id: 'thread-2', name: 'Another', session_id: 'thread-2' });
+  w.send({ instances: [w.thread({ agent_id: a.id }), second], agent_changes: [w.reg({ instance_id: 'thread-2', name: 'Another', session_id: 'thread-2' })] });
+  assert.deepEqual(w.agents().map((x) => x.name), ['Fix the build', 'Another']);
+});
+
+test('register on a host that launches nothing and names its own agents: no profile of the node, any kind, and a name as it is, shared or not', () => {
+  const w = threads();
+  w.grant();
+  const twin = (n) => w.thread({ id: `thread-${n}`, name: 'New thread', kind: 'gemini', profile: 'gemini-work', session_id: `thread-${n}` });
+  const item = (n) => w.reg({ instance_id: `thread-${n}`, name: 'New thread', kind: 'gemini', profile: 'gemini-work', session_id: `thread-${n}` });
+  w.send({ instances: [twin(1), twin(2)], agent_changes: [item(1), item(2)] });
+  assert.deepEqual(w.agents().map((a) => [a.name, a.kind, a.profile]), [['New thread', 'gemini', 'gemini-work'], ['New thread', 'gemini', 'gemini-work']]);
+  // the same items from a host that launches (herdr): a profile this node has and a kind rostr can resume, or nothing
+  const h = workers();
+  h.changes([h.reg({ kind: 'gemini', profile: 'omp' })], [h.inst(), h.worker({ kind: 'gemini' })]);
+  h.changes([h.reg({ profile: 'gemini-work' })]);
+  assert.equal(h.live().length, 1);
+  // and a profile the host does not say is no agent there either
+  w.send({ instances: [w.thread({ id: 'thread-3', profile: null })], agent_changes: [w.reg({ instance_id: 'thread-3', profile: null, session_id: 'thread-3' })] });
+  assert.equal(w.agents().length, 2);
+});
+
+test('describe: on a host that describes its agents, an agent follows its instance; agent_changed by the node, once', () => {
+  const w = threads();
+  w.grant();
+  w.send({ agent_changes: [w.reg({ name: 'New thread' })] });
+  const [a] = w.agents();
+  const bound = (o = {}) => w.thread({ agent_id: a.id, ...o });
+  const seq = w.seq(), revision = w.revision();
+  const now = { op: 'describe', agent_id: a.id, name: `  Fix the build ${'!'.repeat(80)}`, kind: 'claude', cwd: '/home/alice/app/.worktrees//fix/', profile: 'claude-work', workspace_label: 'app 2' };
+  w.send({ instances: [bound()], agent_changes: [now] });
+  const after = w.model.agentRow(a.id);
+  assert.deepEqual([after.name, after.kind, after.cwd, after.profile, after.workspace_label],
+    [`Fix the build ${'!'.repeat(50)}`, 'claude', '/home/alice/app/.worktrees/fix', 'claude-work', 'app 2']);
+  assert.ok(w.revision() > revision); // the node gets it back and stops saying so
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_changed').map((e) => e.data), [{ by: 'node', changes: {
+    name: { old: 'New thread', new: after.name }, kind: { old: 'codex', new: 'claude' }, cwd: { old: '/home/alice/app', new: after.cwd },
+    profile: { old: 'codex-work', new: 'claude-work' }, workspace_label: { old: 'app', new: 'app 2' } } }]);
+  const again = w.seq();
+  w.send({ instances: [bound()], agent_changes: [now, { op: 'describe', agent_id: a.id, name: after.name }] });
+  assert.deepEqual(w.after(again).filter((e) => e.type === 'agent_changed'), []); // resent before the node saw the result: nothing new
+  w.send({ instances: [bound()], agent_changes: [{ op: 'describe', agent_id: a.id, workspace_label: 'app 3' }] });
+  assert.deepEqual(w.after(again).filter((e) => e.type === 'agent_changed').map((e) => e.data.changes), [{ workspace_label: { old: 'app 2', new: 'app 3' } }]);
+});
+
+test('describe: an item with a field that cannot be kept, for an agent that is not this node\'s, or from a host rostr names agents on, changes nothing', () => {
+  const w = threads();
+  w.grant();
+  w.send({ agent_changes: [w.reg()] });
+  const [a] = w.agents();
+  const before = w.model.agentRow(a.id), seq = w.seq();
+  const describe = (o) => w.send({ instances: [w.thread({ agent_id: a.id })], agent_changes: [{ op: 'describe', agent_id: a.id, ...o }] });
+  for (const bad of [{ name: '   ' }, { name: 7 }, { kind: 'Not A Kind' }, { cwd: 'relative/path' }, { cwd: `/${'x'.repeat(5000)}` }, { profile: '' }, { workspace_label: '' },
+    { name: 'fine', kind: null }]) describe(bad);
+  w.send({ instances: [w.thread({ agent_id: a.id })], agent_changes: [{ op: 'describe', agent_id: w.cio.id, name: 'taken over' }, { op: 'describe', agent_id: 'nobody', name: 'x' }, { op: 'describe', name: 'x' }] });
+  assert.deepEqual(w.model.agentRow(a.id), before);
+  assert.equal(w.model.agentRow(w.cio.id).name, 'CIO');
+  // herdr: rostr names the pane's agent, a pane never renames the agent
+  w.hello(w.office.id, { host: { type: 'herdr', id: 'default', can: ['launch', 'rename'], describes: 'rostr', durable: false } });
+  w.report({ agent_changes: [{ op: 'describe', agent_id: w.cio.id, name: 'renamed in its pane' }] });
+  assert.equal(w.model.agentRow(w.cio.id).name, 'CIO');
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_changed'), []);
+});
+
+test('restore: on a host that keeps a record, an instance back with the session of an agent the host ended brings that agent back, same id', () => {
+  const w = threads();
+  w.grant();
+  w.send({ agent_changes: [w.reg()] });
+  const [a] = w.agents();
+  w.model.updateAgent(w.alice(), a.id, { notes: 'the one with the flaky test', tags: ['build'] });
+  w.send({ instances: [], agent_changes: [{ op: 'retire', agent_id: a.id, cause: 'owner', reason: 'settled', instance_id: 'thread-1' }] });
+  const retired = w.model.agentRow(a.id);
+  assert.deepEqual([!!retired.retired_at, retired.retired_cause], [true, 'owner']);
+  assert.deepEqual(w.model.desiredFor(w.laptop.id).agents, []);
+  // the thread is reopened: the node sees an untracked instance and registers it, as it would any
+  const seq = w.seq(), revision = w.revision();
+  w.send({ agent_changes: [w.reg({ name: 'Fix the build, again' })] });
+  const back = w.model.agentRow(a.id);
+  assert.deepEqual([back.retired_at, back.retired_cause, back.notes, back.tags, back.name], [null, null, 'the one with the flaky test', '["build"]', 'Fix the build']);
+  assert.equal(w.agents().length, 1); // no second agent
+  assert.ok(w.revision() > revision);
+  assert.deepEqual(w.model.desiredFor(w.laptop.id).bindings, { [a.id]: { instance_id: 'thread-1' } });
+  const [restored] = w.after(seq).filter((e) => e.type === 'agent_restored');
+  assert.deepEqual([restored.data.instance_id, restored.data.by, restored.data.agent.id, restored.data.agent.name], ['thread-1', 'node', a.id, 'Fix the build']);
+  assert.equal(w.model.getAgent(w.alice(), a.id).agent.status, 'idle');
+  // resent before the node saw it: bound now, so nothing more
+  w.send({ instances: [w.thread()], agent_changes: [w.reg()], revision });
+  assert.equal(w.after(seq).filter((e) => e.type === 'agent_restored' || e.type === 'adopted').length, 1);
+});
+
+test('restore: never an agent a person retired or one that expired, never on a host that forgets, never into a space the node gave up', () => {
+  const settle = (w, id) => w.send({ instances: [], agent_changes: [{ op: 'retire', agent_id: id, cause: 'owner', reason: 'settled' }] });
+  // a person retired it: the thread back is a new agent
+  let w = threads();
+  w.grant();
+  w.send({ agent_changes: [w.reg()] });
+  let [a] = w.agents();
+  w.model.retireAgent(w.alice(), a.id);
+  assert.equal(w.model.agentRow(a.id).retired_cause, null);
+  w.send({ agent_changes: [w.reg()] });
+  assert.deepEqual(w.agents().map((x) => [x.id === a.id, !!x.retired_at]), [[true, true], [false, false]]);
+  // it expired
+  w = threads();
+  w.grant();
+  w.send({ agent_changes: [w.reg()] });
+  [a] = w.agents();
+  const expires_at = new Date(w.clock.ms + 1000).toISOString();
+  w.model.updateAgent(w.alice(), a.id, { expires_at });
+  w.clock.ms += 2000;
+  w.send({ instances: [w.thread({ agent_id: a.id })], results: [{ seq: 1, type: 'expired', agent_id: a.id, detail: { expires_at, instance_id: 'thread-1' } }] });
+  assert.equal(w.model.agentRow(a.id).retired_cause, 'deadline');
+  w.send({ agent_changes: [w.reg()] });
+  assert.equal(!!w.model.agentRow(a.id).retired_at, true);
+  assert.equal(w.agents().length, 2);
+  // the node no longer accepts the agent's space: it stays retired, and nothing is registered where nobody consented
+  w = threads();
+  w.grant();
+  w.send({ agent_changes: [w.reg()] });
+  [a] = w.agents();
+  settle(w, a.id);
+  w.hello(w.laptop.id, { host: T3, accepted_spaces: ['personal'] });
+  w.send({ agent_changes: [w.reg()] });
+  assert.deepEqual(w.agents().map((x) => !!x.retired_at), [true]);
+  // herdr forgets what ended: a pane with an old session is a new agent, as before
+  const h = workers();
+  h.changes([h.reg({ reports_to: null })]);
+  const first = h.named('CIO-68');
+  h.changes([{ op: 'retire', agent_id: first.id, cause: 'owner', reason: 'closed', instance_id: 'w8:p1' }], [h.inst()]);
+  h.changes([h.reg({ reports_to: null })]);
+  assert.notEqual(h.named('CIO-68').id, first.id);
+  assert.equal(h.after(0).some((e) => e.type === 'agent_restored'), false);
+});
+
+test('channel labels: one line a plug-in gives for a channel, shown to everyone who may see the agent; settings stay with those who may contact it', () => {
+  const w = world();
+  w.hello();
+  const ch = w.buzz();
+  w.report({ channels: [{ ...w.chan(), label: 'w1:p1 · cio' }, w.att(ch.id, 'attached', { label: 'Buzz #CIO', display: { text: 'Buzz #CIO (npub1abc)' } })] });
+  assert.deepEqual(w.model.contact(w.alice(), 'CIO').channels.map((c) => [c.type, c.label]), [['buzz', 'Buzz #CIO'], ['herdr-pane', 'w1:p1 · cio']]);
+  const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  const summary = w.model.getAgent(viewer.caller(), w.cio.id).agent.channels;
+  assert.deepEqual(summary.map((c) => ({ ...c, id: null })), [
+    { id: null, type: 'buzz', source: 'configured', label: 'Buzz #CIO', state: 'attached' },
+    { id: null, type: 'herdr-pane', source: 'observed', label: 'w1:p1 · cio', state: 'ok' }]);
+  assert.deepEqual(w.model.listAgents(viewer.caller()).agents.find((a) => a.id === w.cio.id).channels.map((c) => c.label), ['Buzz #CIO', 'w1:p1 · cio']);
+  // a label is one short line of text, or nothing
+  const labelled = (label) => { w.report({ channels: [{ ...w.chan(), label }] }); return w.model.contact(w.alice(), 'CIO', 'herdr-pane').channels[0].label; };
+  assert.equal(labelled(` two\nlines\t${'x'.repeat(200)} `), `two lines ${'x'.repeat(118)}`);
+  for (const none of [undefined, null, '', '   ', 7, { text: 'x' }]) assert.equal(labelled(none), null);
+  // a label alone is no address change
+  const seq = w.seq();
+  labelled('renamed');
+  assert.deepEqual(w.after(seq).map((e) => e.type), []);
 });

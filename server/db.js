@@ -132,6 +132,7 @@ CREATE TABLE IF NOT EXISTS instances (
   cwd TEXT,
   kind TEXT,
   name TEXT,
+  profile TEXT,
   status TEXT NOT NULL DEFAULT 'unknown',
   session_id TEXT,
   agent_id TEXT REFERENCES agents(id),
@@ -228,6 +229,7 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
   ['nodes', 'may_sleep', 'INTEGER NOT NULL DEFAULT 0'],
   ['nodes', 'host', 'TEXT'],
   ['agents', 'retired_cause', 'TEXT'],
+  ['instances', 'profile', 'TEXT'],
   // Only a table from before protocol 2 lacks uid, and it still has address here.
   ['instances', 'uid', 'TEXT', "UPDATE instances SET uid = json_extract(address, '$.terminal_id') WHERE json_type(address, '$.terminal_id') = 'text'"]];
 

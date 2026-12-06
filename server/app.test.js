@@ -130,7 +130,7 @@ test('contact: 404 unknown, 403 without contact, 409 {status} without a channel,
   const ok = await call('GET', `/v1/agents/${a.id}/contact?type=buzz`);
   assert.equal(ok.status, 200);
   assert.deepEqual(ok.body.agent, { id: a.id, name: 'reach', space: 'work' });
-  assert.deepEqual(ok.body.channels, [{ id: ch.body.channel.id, type: 'buzz', source: 'configured', config, display: null, state: 'pending',
+  assert.deepEqual(ok.body.channels, [{ id: ch.body.channel.id, type: 'buzz', source: 'configured', label: null, config, display: null, state: 'pending',
     verified_at: null, changed_at: ch.body.channel.changed_at }]);
   assert.equal((await call('GET', `/v1/agents/${a.id}/contact?type=herdr-pane`)).status, 409);
   assert.equal((await call('DELETE', `/v1/agents/${a.id}/channels/${ch.body.channel.id}`)).status, 204);
