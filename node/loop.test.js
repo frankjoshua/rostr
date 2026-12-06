@@ -117,7 +117,8 @@ async function sandbox(t, { cached = [], replies = {}, server = true, onHello = 
     for (const s of subscribers) s.destroy();
     await new Promise((r) => events.close(r));
     if (server) await new Promise((r) => { for (const c of wss.clients) c.terminate(); wss.close(r); });
-    fs.rmSync(dir, { recursive: true, force: true });
+    // a scripted herdr call the killed loop had started may still write its line
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   return {
     dir, state, sock, frames, run, lock, within, config: path.join(dir, 'node.toml'),

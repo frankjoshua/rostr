@@ -16,6 +16,7 @@ const traits = {
   describes: 'rostr',  // rostr names the pane's agent and expects its program and folder there
   durable: false,      // a pane is gone after a restart whatever happened to it: only an end this run watched counts
   sessions: 'native',  // herdr reports the agent programs' own session references
+  reads: ['usage', 'model', 'effort'], // all from those sessions' files, for the kinds rostr has a reader for
   idlePassMs: 10_000,  // herdr announces no session-wide status change, so this bounds status lag
 };
 

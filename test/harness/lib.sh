@@ -27,7 +27,7 @@ settle() { sleep "$PASS_S"; } # before checking that something did NOT happen: a
 say() { local now=$SECONDS; echo "== [+$((now - ${_SAY_AT:-0}))s] $*"; _SAY_AT=$now; }
 logs() {
   echo "--- loop.log"; tail -n 60 "$STATE/loop.log" 2>/dev/null || true
-  for f in "$STATE"/sessions/*/loop.log; do if [ -e "$f" ]; then echo "--- $f"; tail -n 60 "$f"; fi; done
+  for f in "$STATE"/sessions/*/loop.log "$TMP"/*.node.log; do if [ -e "$f" ]; then echo "--- $f"; tail -n 60 "$f"; fi; done
   echo "--- server.log"; tail -n 30 "$TMP/server.log" 2>/dev/null || true
   echo "--- herdr.log"; tail -n 20 "$TMP/herdr.log" 2>/dev/null || true
   echo "--- launches.log"; cat "$FAKE/launches.log" 2>/dev/null || true
@@ -70,10 +70,13 @@ herdr_kill() { # the server dies as in an OOM kill; its panes and agents die wit
 }
 herdr_stop() { herdr server stop >/dev/null; wait "$HERDR_PID" 2>/dev/null || true; HERDR_PID=''; pkill -f '^herdr-buzz ' || true; }
 
-setup() { # [accepted space…] (default: personal)
-  local spaces; spaces=$(printf '"%s",' "${@:-personal}"); spaces="[${spaces%,}]"
+server_init() { # a new rostr server with its owner and two spaces
   OWNER=$(ROSTR_SPACES='personal:Personal,other:Other' node "$ROOT/server/index.js" init --owner harness | jq -r .token)
   server_start
+}
+setup() { # [accepted space…] (default: personal)
+  local spaces; spaces=$(printf '"%s",' "${@:-personal}"); spaces="[${spaces%,}]"
+  server_init
   local node; node=$(api POST /v1/nodes '{"name":"harness"}')
   NODE_ID=$(jq -r .id <<<"$node")
   mkdir -p "$HOME/.config/rostr" "$HOME/.config/herdr" "$HOME/.config/buzz-acp/agents" "$MARKS"

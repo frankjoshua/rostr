@@ -3,6 +3,7 @@
 const USAGE = `usage: rostr-node enroll <server-url> <node-id> [<token>] [--host <type>] [--config <file> | --session <name>]
          (the node token is read from standard input when it is left out or "-", which keeps it off the command line)
        rostr-node run [--config <file> | --session <name>]   (the loop in the foreground; herdr's plugin normally starts it)
+       rostr-node login [--config <file>]   (sign the node in to its host, where the host asks for it: T3 Code)
 One node per host, one config file per node: --config names it (default: ROSTR_NODE_CONFIG, else
 ~/.config/rostr/node.toml). --host: the system the node serves (default herdr). --session <name>: the node of that
 herdr session, whose file is node.<name>.toml.`;
@@ -34,7 +35,10 @@ if (cmd === 'enroll' && (args.length === 2 || args.length === 3)) {
       server: args[0], nodeId: args[1], token, file, host,
       set: session && session !== 'default' ? { session } : {},
     });
-    console.log(`enrolled: wrote ${written.file} and ${written.tokenFile} (0600). Next: set accepted_spaces and [profiles.*] in ${written.file}.`);
+    const adapter = require('../node/hosts').getHost(host ?? 'herdr');
+    const next = [`set accepted_spaces and ${adapter.traits.can.includes('launch') ? '[profiles.*]' : '[register]'} in ${written.file}`,
+      ...(adapter.login ? [`sign the node in to its host with \`rostr-node login --config ${written.file}\``] : [])];
+    console.log(`enrolled: wrote ${written.file} and ${written.tokenFile} (0600). Next: ${next.join(', then ')}.`);
   } catch (e) {
     console.error(`rostr-node enroll: ${e.message}`);
     process.exit(1);
@@ -48,6 +52,15 @@ if (cmd === 'enroll' && (args.length === 2 || args.length === 3)) {
     }
     require('../node/loop').main(file).catch(fail);
   } catch (e) { fail(e); }
+} else if (cmd === 'login' && args.length === 0 && !host && !session) {
+  // The host's own sign-in, kept beside the node's config; a running loop reads the new one by itself.
+  (async () => {
+    const cfg = require('../node/config').loadConfig(file);
+    const adapter = require('../node/hosts').getHost(cfg.host.type);
+    if (!adapter.login) throw new Error(`a ${cfg.host.type} node needs no sign-in`);
+    const done = await adapter.login({ settings: cfg.host, cfg, say: (text) => console.error(text) });
+    console.log(`signed in: wrote ${cfg.host_credential_file} (0600)${done.expires_at ? `, good until ${done.expires_at}` : ''}`);
+  })().catch((e) => { console.error(`rostr-node login: ${e.message}`); process.exit(1); });
 } else {
   usage();
 }

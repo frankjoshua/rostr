@@ -1810,7 +1810,7 @@ components:
         where an agent runs or ran: a herdr pane, a T3 Code thread.
       type: [object, 'null']
       additionalProperties: false
-      required: [type, id, can, describes, durable]
+      required: [type, id, can, describes, durable, reads]
       properties:
         type: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$', description: 'Which system: `herdr`, `t3code`. Clients fall back for one they do not know.' }
         id: { type: [string, 'null'], maxLength: 128, description: 'Which one of that type the node serves: a herdr session name, a T3 Code environment id.' }
@@ -1835,6 +1835,18 @@ components:
             settled, archived or deleted) and comes back under the same id when its instance does
             (`agent_restored`). false: the host forgets, and only an end the node watched retires an agent.
           type: boolean
+        reads:
+          description: |
+            What rostr learns of an agent's work on this host: `usage` (its tokens and cost: `GET /v1/usage`, the
+            stream's `usage` frames), `model` and `effort` (`inference.model`, `inference.effort`). One that is
+            missing is never reported from this host, so its absence on an agent says nothing: no usage is not
+            "spent nothing", a null effort is not "none set". One that is listed is read where the agent's program
+            leaves it: in herdr from the session files of the kinds rostr has a reader for (`omp`, `claude`,
+            `codex`), in T3 Code from the thread (its model only). A node whose `host` is null is to be taken as
+            reading all three.
+          type: array
+          maxItems: 16
+          items: { type: string, maxLength: 32 }
     UntrackedInstance:
       type: object
       additionalProperties: false
@@ -1881,7 +1893,9 @@ components:
           description: |
             Type-specific. Reduced for channel events when the caller may not contact the agent: see `GET /v1/events`.
             `address_changed` carries the channel's `label` (`ChannelLabel`) beside its old and new settings: where the
-            agent lives now, for every reader.
+            agent lives now, for every reader. `channel_attached`, `channel_detached` and `channel_failed` carry the
+            `label` the node gave with that state (null when it gave none); `channel_added` has none, a configured
+            channel is named by the node that attaches it.
             A node's retirement writes `agent_retired` with `by: node`, a `cause` and a `reason`, plus `instance_id`
             and `path` when the node gave them: cause `owner` (its owner ended it in the host: reason `closed`, an
             instance closed by hand; `worktree_removed`; `settled`, `archived` or `deleted` for a thread), cause
@@ -2142,6 +2156,7 @@ components:
             can: { type: array, items: { type: string }, description: 'Stored: its strings of at most 32 characters, at most 16.' }
             describes: { type: string, enum: [rostr, host], description: 'Anything but `host` counts as `rostr`.' }
             durable: { type: boolean, description: Anything but true counts as false. }
+            reads: { type: array, items: { type: string }, description: 'Stored like `can`. Without it nothing is read there.' }
         versions: { type: object, additionalProperties: { type: string }, description: 'Stored: at most 16 entries whose name and value are strings of at most 64 characters; the rest is dropped.' }
         channel_types: { type: array, items: { type: string }, description: Channel types the node has plug-ins for. }
         profiles: { type: array, items: { type: string } }

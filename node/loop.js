@@ -26,6 +26,7 @@ const { watch, unobserved, keepEnded, released: letGo, retiring, pruneRemoved, C
 const sys = require('./sys');
 
 const DEBOUNCE_MS = 2_000;      // spec §6.3: a pass this long after the host last announced something
+const FAILING_EVERY_MS = 600_000; // a pass that keeps failing the same way says so this often (a host that is down fails every pass)
 const DESIRED_WAIT_MS = 15_000; // how long the first pass waits for the server's desired state before using the cached one
 const HOST_CHANGES = new Set(['launch', 'rename', 'relabel', 'expire', 'sleep', 'wake']);
 
@@ -38,7 +39,7 @@ async function main(file = configArg() ?? configPath()) {
   const cfg = loadConfig(file);
   useStateDir(cfg.state_dir);
   const adapter = getHost(cfg.host.type);
-  const { can, describes, durable } = adapter.traits;
+  const { can, describes, durable, reads } = adapter.traits;
   const readers = adapter.traits.sessions === 'native'; // the kind readers apply: session ids are the programs' own files here
   const knobs = timings(); // harness knobs; production sets none
   const idlePassMs = knobs.idlePassMs ?? adapter.traits.idlePassMs, desiredWaitMs = knobs.desiredWaitMs ?? DESIRED_WAIT_MS;
@@ -87,6 +88,7 @@ async function main(file = configArg() ?? configPath()) {
   const node = { name: os.hostname().split('.')[0], ssh_target: cfg.ssh_target };
   let running = false, again = null, debounceTimer = null, idleTimer = null, confirmTimer = null;
   let link = null;
+  let failing = null; // the failure the passes are in: {message, at, more}
 
   function stop(code, why) { log(`${why}; exiting`); link?.close(); process.exit(code); }
   // A state file written from a host or WebSocket handler, outside a pass: a full disk there must not end the
@@ -114,7 +116,7 @@ async function main(file = configArg() ?? configPath()) {
     },
   });
   const hello = {
-    host: { type: adapter.type, id: host.id, can, describes, durable },
+    host: { type: adapter.type, id: host.id, can, describes, durable, reads },
     channelTypes: Object.keys(types),
     versions: { node: require('../package.json').version, ...host.versions },
   };
@@ -338,8 +340,14 @@ async function main(file = configArg() ?? configPath()) {
         inference, ...step, agentChanges: work.changes, sleepRequests, wakeRequests });
       link.send(frame, () => { markSent(pending, frame); save('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
+      if (failing) { log(`passes work again${failing.more ? ` (${failing.more + 1} failed)` : ''}`); failing = null; }
     } catch (e) {
-      log(`pass (${why}) failed: ${e.message}`);
+      const now = Date.now();
+      if (failing?.message === e.message && now - failing.at < FAILING_EVERY_MS) failing.more += 1;
+      else {
+        log(`pass (${why}) failed: ${e.message}${failing?.message === e.message ? ` (as the ${failing.more + 1} before it)` : ''}`);
+        failing = { message: e.message, at: now, more: 0 };
+      }
     }
   }
 }

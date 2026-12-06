@@ -16,6 +16,8 @@ const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD pe
 // another. Its token is beside it under the same name: node.toml → node.token.
 const configPath = () => process.env.ROSTR_NODE_CONFIG || path.join(os.homedir(), '.config/rostr/node.toml');
 const tokenFileFor = (file) => `${file.replace(/\.toml$/, '')}.token`;
+// What a host's own sign-in is kept in, for a host that needs one (`rostr-node login`): node.t3.toml → node.t3.host.json.
+const hostCredentialFor = (file) => `${file.replace(/\.toml$/, '')}.host.json`;
 const expandHome = (p) => (p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
 const isTable = (v) => typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Date);
 
@@ -152,6 +154,7 @@ function loadConfig(file = configPath()) {
     server: base,
     ws_url: `${base.replace(/^http/, 'ws')}/v1/node`,
     token_file: expandHome(raw.token_file || tokenFileFor(file)),
+    host_credential_file: hostCredentialFor(file),
     node_id: raw.node_id,
     ssh_target: raw.ssh_target || null,
     host,
@@ -194,4 +197,4 @@ function timings(env = process.env) {
   return out;
 }
 
-module.exports = { loadConfig, readToken, configPath, tokenFileFor, expandHome, timings };
+module.exports = { loadConfig, readToken, configPath, tokenFileFor, hostCredentialFor, expandHome, timings };

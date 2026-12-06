@@ -45,7 +45,7 @@ function connect(url, token, opts = {}) {
     });
   };
   const send = (f) => ws.send(JSON.stringify(f));
-  const hello = (over = {}) => send({ type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch'], describes: 'rostr', durable: false }, versions: { node: '0.2.0' }, channel_types: ['herdr-pane'], profiles: ['omp'], accepted_spaces: ['work'], ssh_target: null, last_revision: 0, ...over });
+  const hello = (over = {}) => send({ type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] }, versions: { node: '0.2.0' }, channel_types: ['herdr-pane'], profiles: ['omp'], accepted_spaces: ['work'], ssh_target: null, last_revision: 0, ...over });
   const opened = new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
   const closed = new Promise((resolve) => ws.once('close', (code) => resolve(code)));
   return { ws, frames, next, send, hello, opened, closed };
@@ -500,8 +500,8 @@ test('GET /v1/nodes shows the host and channel types of the last hello; no host 
   laptop.hello({ host: { type: 't3code', id: 'x'.repeat(129), can: ['describe', 7, 'y'.repeat(33), ...Array(20).fill('more')], describes: 'host', durable: true, extra: 1 } });
   await Promise.all([office.next('desired'), laptop.next('desired')]);
   assert.deepEqual(await shown(), {
-    [s.office.id]: [{ type: 'herdr', id: 'default', can: ['launch'], describes: 'rostr', durable: false }, ['herdr-pane', 'buzz']],
-    [s.laptop.id]: [{ type: 't3code', id: null, can: ['describe', ...Array(15).fill('more')], describes: 'host', durable: true }, ['herdr-pane']],
+    [s.office.id]: [{ type: 'herdr', id: 'default', can: ['launch'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] }, ['herdr-pane', 'buzz']],
+    [s.laptop.id]: [{ type: 't3code', id: null, can: ['describe', ...Array(15).fill('more')], describes: 'host', durable: true, reads: [] }, ['herdr-pane']],
   });
   for (const host of [undefined, 'herdr', { type: 'Herdr' }, { id: 'default' }]) {
     const again = connect(s.url, s.office.token);

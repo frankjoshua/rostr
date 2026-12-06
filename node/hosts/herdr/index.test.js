@@ -54,5 +54,6 @@ test("[host] label and repo: how a worktree's agent is told to be someone's work
 });
 
 test('traits: herdr forgets what ended, launches and names its panes, and reports the programs own sessions', () => {
-  assert.deepEqual(herdr.traits, { can: ['launch', 'rename', 'relabel', 'close', 'sleep'], describes: 'rostr', durable: false, sessions: 'native', idlePassMs: 10_000 });
+  assert.deepEqual(herdr.traits, { can: ['launch', 'rename', 'relabel', 'close', 'sleep'], describes: 'rostr', durable: false, sessions: 'native',
+    reads: ['usage', 'model', 'effort'], idlePassMs: 10_000 });
 });

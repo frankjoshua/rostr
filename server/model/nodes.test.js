@@ -633,7 +633,7 @@ test('report: configured channel state comes from the node; transitions logged; 
     state: 'attached', verified_at: iso(T0 + 1000), changed_at: iso(T0 + 1000) });
   assert.equal(w.db.prepare('SELECT node_id FROM channels WHERE id = ?').get(ch.id).node_id, w.office.id);
   assert.equal(w.model.contact(w.alice(), rover.id).channels[0].state, 'pending');       // the laptop's agent: the office cannot set it
-  assert.deepEqual(transitions(s), [{ type: 'channel_attached', data: { channel_id: ch.id, type: 'buzz', from: 'pending', to: 'attached', reason: null } }]);
+  assert.deepEqual(transitions(s), [{ type: 'channel_attached', data: { channel_id: ch.id, type: 'buzz', label: null, from: 'pending', to: 'attached', reason: null } }]);
   s = w.seq();
   w.clock.ms += 30_000;
   const pane = w.model.contact(w.alice(), 'CIO', 'herdr-pane').channels[0];
@@ -892,8 +892,8 @@ test('events: channel settings, addresses and attach reasons only to callers who
   const ch = w.buzz();
   w.model.updateChannel(w.alice(), 'CIO', ch.id, { config: { identity: 'CIO', npub: 'npub1xyz' } });
   w.report({ channels: [w.chan(), w.att(ch.id, 'failed', { reason: 'no pinned Buzz identity /home/alice/.config/buzz/CIO.env' })] });
-  w.report({ channels: [w.chan(), w.att(ch.id, 'attached')] });
-  w.report({ channels: [w.chan(), w.att(ch.id, 'detached')] });
+  w.report({ channels: [w.chan(), w.att(ch.id, 'attached', { label: '#cio' })] });
+  w.report({ channels: [w.chan(), w.att(ch.id, 'detached', { label: '#cio' })] });
   w.report({ channel_changes: [{ op: 'remove', agent_id: w.cio.id, channel_id: ch.id }] });
   w.report({ instances: [], channels: [] });
   const TYPES = ['address_changed', 'channel_added', 'channel_changed', 'channel_failed', 'channel_attached', 'channel_detached', 'channel_removed', 'channel_gone'];
@@ -908,8 +908,9 @@ test('events: channel settings, addresses and attach reasons only to callers who
   assert.deepEqual(bare.map((e) => e.data), [
     { channel_id: pane, type: 'herdr-pane', label: 'w1:p1 · cio' }, // where it lives now: what a viewer reads on the agent anyway
     { channel_id: ch.id, type: 'buzz' }, { channel_id: ch.id },
-    { channel_id: ch.id, type: 'buzz', from: 'pending', to: 'failed' }, { channel_id: ch.id, type: 'buzz', from: 'failed', to: 'attached' },
-    { channel_id: ch.id, type: 'buzz', from: 'attached', to: 'detached' }, { channel_id: ch.id, type: 'buzz', by: 'hand' },
+    // a configured channel is named by the node that attaches it: the label comes with its state, for every reader
+    { channel_id: ch.id, type: 'buzz', label: null, from: 'pending', to: 'failed' }, { channel_id: ch.id, type: 'buzz', label: '#cio', from: 'failed', to: 'attached' },
+    { channel_id: ch.id, type: 'buzz', label: '#cio', from: 'attached', to: 'detached' }, { channel_id: ch.id, type: 'buzz', by: 'hand' },
     { channel_id: pane, type: 'herdr-pane' },
   ]);
   assert.deepEqual(w.model.eventFor(viewer.caller(), w.model.eventsAfter(s).find((e) => e.type === 'channel_added')).data, { channel_id: ch.id, type: 'buzz' });
@@ -1468,7 +1469,7 @@ test('agent_changes register: the folder is stored canonical, an unsafe session 
 
 // A node whose host describes its own agents and keeps a record of what ended (a T3 Code environment), with one
 // thread it shows that no agent is bound to.
-const T3 = { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true };
+const T3 = { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true, reads: ['model'] };
 function threads() {
   const w = world();
   w.hello(w.laptop.id, { host: T3, channel_types: ['t3-thread'], profiles: [], accepted_spaces: ['work', 'personal'] });
@@ -1490,8 +1491,10 @@ test('hello: the host a node serves is shown on the node; one that says none, or
   assert.equal(w.model.getNode(w.alice(), w.office.id).node.host, null); // never connected
   w.hello(w.office.id, { host: { type: 'Not A Type', can: ['launch'] } });
   assert.equal(w.model.getNode(w.alice(), w.office.id).node.host, null);
-  w.hello(w.office.id, { host: { type: 'herdr', id: 'x'.repeat(200), can: ['launch', 7, 'c'.repeat(40)], describes: 'whatever', durable: 'yes', extra: 1 } });
-  assert.deepEqual(w.model.getNode(w.alice(), w.office.id).node.host, { type: 'herdr', id: null, can: ['launch'], describes: 'rostr', durable: false });
+  w.hello(w.office.id, { host: { type: 'herdr', id: 'x'.repeat(200), can: ['launch', 7, 'c'.repeat(40)], describes: 'whatever', durable: 'yes', reads: ['usage', null, 'r'.repeat(40)], extra: 1 } });
+  assert.deepEqual(w.model.getNode(w.alice(), w.office.id).node.host, { type: 'herdr', id: null, can: ['launch'], describes: 'rostr', durable: false, reads: ['usage'] });
+  w.hello(w.office.id, { host: { type: 'herdr', id: 'default', can: 'launch' } }); // says nothing of what rostr reads there: nothing
+  assert.deepEqual(w.model.getNode(w.alice(), w.office.id).node.host, { type: 'herdr', id: 'default', can: [], describes: 'rostr', durable: false, reads: [] });
 });
 
 test('register where a space operator consented: an agent an operator placed is live there on the node, or the node holds operator on the space', () => {

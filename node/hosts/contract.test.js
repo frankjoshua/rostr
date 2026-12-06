@@ -5,7 +5,7 @@ const { adapterProblems, hostProblems, snapshotProblems } = require('./contract'
 
 const adapter = (over = {}, traits = {}) => ({
   type: 'example', placeholders: ['thread_id'], settings: () => ({}), open: async () => ({}),
-  traits: { can: [], describes: 'host', durable: true, sessions: 'host', idlePassMs: 15_000, ...traits }, ...over,
+  traits: { can: [], describes: 'host', durable: true, sessions: 'host', reads: ['model'], idlePassMs: 15_000, ...traits }, ...over,
 });
 const host = (over = {}) => ({ id: 'env-1', observe: async () => ({ instances: [] }), channel: () => null, linkValues: () => ({}), fate: async () => ({}), ...over });
 const instance = (over = {}) => ({ id: 't1', uid: null, kind: 'claude', name: 'Fix the build', cwd: '/home/alice/app', status: 'idle', session_id: 't1', workspace_id: 'p1', workspace_label: 'app', focused: null, tokens: [], ...over });
@@ -25,6 +25,12 @@ test('the module: type, traits the engine knows, placeholders, entry points', ()
   assert.match(problems({}, { describes: 'both' })[0], /describes must be "rostr" or "host"/);
   assert.match(problems({}, { durable: 'yes' })[0], /durable must be true or false/);
   assert.match(problems({}, { sessions: undefined })[0], /sessions must be "native" or "host"/);
+  assert.match(problems({}, { reads: undefined })[0], /traits\.reads must list each of usage, model, effort at most once/);
+  assert.match(problems({}, { reads: ['model', 'cost'] })[0], /traits\.reads must list each of/);
+  assert.deepEqual(problems({}, { reads: ['usage', 'model'] }), ['traits.reads: usage is read from native sessions only']);
+  assert.deepEqual(problems({}, { reads: [] }), []); // a host that says nothing of its agents' work
+  assert.deepEqual(problems({}, { sessions: 'native', reads: ['model'] }), ['with native sessions rostr reads usage, model, effort: traits.reads must list them all']);
+  assert.deepEqual(problems({}, { sessions: 'native', reads: ['effort', 'usage', 'model'] }), []);
   assert.match(problems({}, { idlePassMs: 10 })[0], /idlePassMs must be a whole number of milliseconds/);
   assert.match(problems({}, { match: 'instance' })[0], /traits\.match is not a trait the engine knows/);
   assert.match(problems({}, { can: ['rename'] })[0], /describes its agents is never asked to rename/);

@@ -16,7 +16,7 @@ One client loop runs per herdr session that has a node config. Its state directo
 
 - `loop.log`: what the loop did (`connected to …`, passes, launches, errors). Read it first. An older part
   is in `loop.log.1` (set aside when a loop starts and the log is over 5 MiB).
-- `loop.pid`: `{pid, socket, since}` of the running loop; `loop.lock` holds the SQLite process lock that prevents two starters from taking over a stale pidfile together.
+- `loop.pid`: `{pid, config, started, since}` of the running loop; `loop.lock` holds the SQLite process lock that prevents two starters from taking over a stale pidfile together.
 - `desired.json` (what the server wants here), `bindings.json` (agent → pane), `backoff.json` (launch
   retries, 20 s holds and the pane of a launch herdr never detected), `report.json` (results not yet sent),
   `usage.json` (read positions in session files).
@@ -86,6 +86,24 @@ If cleanup is delayed, check the computer's clock, the node's `loop.log` and the
 The computer and herdr must be running; a stopped client cannot close panes. A restarted client honors
 expired dates in its cache without relaunching those agents. Failed closes retry; ambiguous identities and
 conflicts never justify closing an unrelated pane. Update old clients before relying on expiration.
+
+## A T3 Code node
+
+Its client is no herdr plugin: it runs as its own service (`rostr-node run --config <file>`), logs where that
+service logs (`journalctl --user -u <unit>`), and keeps its state in `~/.local/state/rostr/<node id>/`. Restart
+it with the service (`systemctl --user restart <unit>`); that is safe, it only reads.
+
+| the log says | meaning |
+|---|---|
+| `not signed in to …: run rostr-node login …` (it exits) | no sign-in beside the config yet |
+| `pass (…) failed: … does not answer` | T3 Code is not running or `[host] url` is wrong; the node shows `stale`, then `offline`, and retires nothing |
+| `… refuses this sign-in: run rostr-node login …` | the sign-in was revoked in T3, or the environment was set up anew |
+| `the sign-in to … ran out on …` / `runs out on …` | T3's 30 days are over, or nearly: its owner signs in again (`rostr-node login`) |
+| `passes work again` | the failure before it is over |
+
+A failure that lasts is logged once, then every 10 minutes. Threads that are missing as agents: is `[register]`
+set, does the node hold `operator` on its space (`rostr get /v1/nodes/<id>` lists them as `untracked` when
+not), is the thread settled, a subagent's or a workflow step (those are no agents)?
 
 ## Buzz channels
 

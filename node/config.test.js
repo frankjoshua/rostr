@@ -228,3 +228,19 @@ test('a TOML syntax error names the file it is in', () => {
   const file = write('server = "https://rostr.example.net"\nnode_id = \n');
   assert.throws(() => loadConfig(file), (e) => e.message.startsWith(`${file}: `) && /TOML/.test(e.message));
 });
+
+test('a T3 Code node: [host] url, its own [links] placeholders, its own state directory, its sign-in beside the config', () => {
+  const head = 'server = "http://x"\nnode_id = "n-t3"\naccepted_spaces = ["work"]\n';
+  const file = write(`${head}[host]\ntype = "t3code"\nurl = "http://localhost:3773/mcp"\n\n[register]\nspace = "work"\n\n`
+    + '[links]\nopen = "https://t3.example.net/{environment_id}/{thread_id}?p={project_id}"\n', { name: 'node.t3.toml' });
+  const c = loadConfig(file);
+  assert.deepEqual(c.host, { type: 't3code', url: 'http://localhost:3773', subagents: false, home: null });
+  assert.deepEqual(c.register, { space: 'work', profiles: {}, paths: [] }); // no launch profile: a thread's provider is its profile
+  assert.equal(c.state_dir, path.join(home, '.local/state/rostr/n-t3'));
+  assert.equal(c.host_credential_file, file.replace(/\.toml$/, '.host.json'));
+  assert.equal(c.token_file, file.replace(/\.toml$/, '.token'));
+  const bad = (host, rest, re) => assert.throws(() => loadConfig(write(`${head}[host]\ntype = "t3code"\n${host}\n${rest}`)), re);
+  bad('', '', /host: url must be the address of the T3 Code environment, e\.g\. "http:\/\/localhost:3773"/);
+  bad('url = "http://localhost:3773"\nsession = "default"', '', /host: unknown key "session"/);
+  bad('url = "http://localhost:3773"', '[links]\nweb = "https://x/?pane={pane_id}"\n', /links\.web: unknown placeholder \{pane_id\} \(known: \{environment_id\}, \{thread_id\}, \{project_id\}\)/);
+});

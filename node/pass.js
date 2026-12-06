@@ -136,8 +136,8 @@ function buildReport({ observed, bindings, conflicts, pending, host, getType, no
     if (!channel) continue;
     const type = getType(channel.type);
     type.validate(channel.config);
-    observedChannels.push({ agent_id: agentOn.get(p.id), type: channel.type, source: 'observed', config: channel.config, display: type.display(channel.config, { node }),
-      label: type.label(channel.config, { node }) });
+    observedChannels.push({ agent_id: agentOn.get(p.id), type: channel.type, source: 'observed', config: channel.config,
+      display: type.display(channel.config, { node, instance: p }), label: type.label(channel.config, { node, instance: p }) });
   }
   return {
     type: 'report',
@@ -182,7 +182,7 @@ function queueResults(pending, results, now = Date.now()) {
   pending.results = [...pending.results, ...results.map((r) => ({ ...r, seq: ++pending.seq }))].slice(-MAX_PENDING_RESULTS);
 }
 
-// hello: what this node is. host: {type, id, can, describes, durable} (the adapter's type and traits, the open
+// hello: what this node is. host: {type, id, can, describes, durable, reads} (the adapter's type and traits, the open
 // host's id); channelTypes: the ids of the channel types that work on this host; versions: {node, …the host's}.
 function helloFrame(cfg, { host, channelTypes, versions }, lastRevision) {
   return {

@@ -236,7 +236,7 @@ test('queueResults numbers results in order from a time-based seed, so numbers g
 
 test('hello: the protocol, the host and what it can do, its channel types; profile names only, never argv or env; may_sleep', () => {
   const what = {
-    host: { type: 'herdr', id: 'default', can: ['launch', 'rename', 'relabel', 'close', 'sleep'], describes: 'rostr', durable: false },
+    host: { type: 'herdr', id: 'default', can: ['launch', 'rename', 'relabel', 'close', 'sleep'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] },
     channelTypes: ['herdr-pane', 'buzz'], versions: { node: '0.2.0', herdr: '0.8.2', plugin: '0.2.0' },
   };
   const h = helloFrame({ ...cfg, may_sleep: false }, what, 7);

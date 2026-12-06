@@ -139,3 +139,46 @@ test('rejects a bad server URL or token before writing anything', () => {
   assert.throws(() => enroll({ server: 'http://x', nodeId: 'n', token: 'abc', file }), /token must start with rostr_/);
   assert.ok(!fs.existsSync(file));
 });
+
+test('a T3 Code node: the template has its [host] address and [register], and nothing about launching', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-enroll-'));
+  const file = path.join(dir, 'node.t3.toml');
+  const r = enroll({ server: 'https://rostr.example.net', nodeId: 'n-t3', token: 'rostr_secret', file, host: 't3code' });
+  assert.equal(r.tokenFile, path.join(dir, 'node.t3.token'));
+  const text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /^\[host\] .*\ntype = "t3code"\nurl = "http:\/\/localhost:3773" /m);
+  assert.match(text, /^# \[register\]/m);
+  assert.doesNotMatch(text, /profiles|buzz/);
+  const c = loadConfig(file); // the template is a valid config as it is
+  assert.deepEqual([c.host, c.register], [{ type: 't3code', url: 'http://localhost:3773', subagents: false, home: null }, null]);
+  // the herdr template still offers launch profiles and Buzz settings, and no [register] it does not need to work
+  const herdr = path.join(dir, 'node.toml');
+  enroll({ server: 'https://rostr.example.net', nodeId: 'n-1', token: 'rostr_secret', file: herdr });
+  const herdrText = fs.readFileSync(herdr, 'utf8');
+  assert.match(herdrText, /^# \[profiles\.claude\]/m);
+  assert.match(herdrText, /^# \[channels\.buzz\]/m);
+  assert.doesNotMatch(herdrText, /\[register\]|url = /);
+  assert.throws(() => enroll({ server: 'https://rostr.example.net', nodeId: 'n', token: 'rostr_x', file: path.join(dir, 'x.toml'), host: 'screen' }), /"screen" is not a host this client knows \(herdr, t3code\)/);
+});
+
+test('rostr-node enroll --host t3code says what is next: its spaces and [register], then the sign-in; login is refused where no host asks for one', () => {
+  const bin = path.join(__dirname, '../bin/rostr-node');
+  const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
+  const env = { PATH: process.env.PATH, HOME: cliHome };
+  const file = path.join(cliHome, '.config/rostr/node.t3.toml');
+  const t3 = spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', 'n-t3', '--host', 't3code', '--config', file], { input: 'rostr_t3\n', encoding: 'utf8', env });
+  assert.equal(t3.status, 0, t3.stderr);
+  assert.equal(t3.stdout, `enrolled: wrote ${file} and ${file.replace(/\.toml$/, '.token')} (0600). Next: set accepted_spaces and [register] in ${file}, `
+    + `then sign the node in to its host with \`rostr-node login --config ${file}\`.\n`);
+  const herdr = spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', 'n-1'], { input: 'rostr_h\n', encoding: 'utf8', env });
+  assert.match(herdr.stdout, /Next: set accepted_spaces and \[profiles\.\*\] in \S+node\.toml\.\n$/);
+  const login = spawnSync(process.execPath, [bin, 'login'], { encoding: 'utf8', env });
+  assert.equal(login.status, 1);
+  assert.equal(login.stderr, 'rostr-node login: a herdr node needs no sign-in\n');
+  // a T3 Code environment that does not answer: the sign-in says so and leaves nothing behind
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('http://localhost:3773', 'http://127.0.0.1:1'));
+  const down = spawnSync(process.execPath, [bin, 'login', '--config', file], { encoding: 'utf8', env });
+  assert.equal(down.status, 1);
+  assert.match(down.stderr, /^rostr-node login: finding the sign-in: http:\/\/127\.0\.0\.1:1\/\.well-known\/oauth-protected-resource\/mcp does not answer/);
+  assert.equal(fs.existsSync(file.replace(/\.toml$/, '.host.json')), false);
+});

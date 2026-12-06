@@ -344,7 +344,7 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal(unauthorized, 401);
   const node = connect(office.token);
   await node.opened;
-  node.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false }, versions: { node: '0.2.0', herdr: '0.8.2' }, channel_types: ['herdr-pane', 'buzz'], profiles: ['claude', 'omp'],
+  node.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] }, versions: { node: '0.2.0', herdr: '0.8.2' }, channel_types: ['herdr-pane', 'buzz'], profiles: ['claude', 'omp'],
     accepted_spaces: ['work', 'personal'], may_sleep: true, ssh_target: 'alice@workstation', last_revision: 0 });
   assert.equal((await node.next('desired')).agents.length, 3);
   const uid = (id) => `t-${id}`;
@@ -425,7 +425,7 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual(nodes.map((n) => [n.name, n.may_sleep]), [['laptop', false], ['workstation', true]]);
   const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;
   assert.deepEqual(officeNode.untracked.map((u) => u.instance_id), ['w1:p2']);
-  assert.deepEqual([officeNode.host, officeNode.channel_types], [{ type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false }, ['herdr-pane', 'buzz']]);
+  assert.deepEqual([officeNode.host, officeNode.channel_types], [{ type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] }, ['herdr-pane', 'buzz']]);
   assert.deepEqual(nodes.map((n) => [n.name, n.host?.type ?? null]), [['laptop', null], ['workstation', 'herdr']]);
   assert.equal(officeNode.conflicts.length, 1);
   await expect(404, 'GET', '/v1/nodes/{id}', { params: { id: 'nope' } });
@@ -697,7 +697,7 @@ test('responses conform to openapi.yaml', async (t) => {
   // instance, is retired when the host ends it and comes back under the same id
   const t3 = connect(laptop.token);
   await t3.opened;
-  t3.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true },
+  t3.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true, reads: ['model'] },
     versions: { node: '0.2.0', t3code: '0.1.13' }, channel_types: ['t3-thread'], profiles: [], accepted_spaces: ['work'], may_sleep: true, ssh_target: null, last_revision: 0 });
   await t3.next('desired');
   assert.equal((await expect(409, 'POST', '/v1/agents', { body: agentBody({ name: 'placed', node: laptop.id }) })).error, 'host_cannot_launch');
@@ -714,7 +714,7 @@ test('responses conform to openapi.yaml', async (t) => {
   };
   await t3Report({ agent_changes: [threadItem] }); // accepted space, but nobody said this node may fill it
   const laptopNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: laptop.id } })).node;
-  assert.deepEqual(laptopNode.host, { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true });
+  assert.deepEqual(laptopNode.host, { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true, reads: ['model'] });
   assert.deepEqual(laptopNode.untracked, [{ instance_id: 'thread-1', kind: 'gemini', name: 'New thread', cwd: thread.cwd, workspace_label: 'app', profile: 'gemini-work', status: 'idle' }]);
   await expect(201, 'POST', '/v1/grants', { body: { subject_type: 'principal', subject: { principal: laptop.id }, role: 'operator', object_type: 'space', object: { space: 'work' } } });
   await t3Report({ agent_changes: [threadItem] });

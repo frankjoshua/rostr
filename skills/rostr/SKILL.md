@@ -6,14 +6,16 @@ description: "Use rostr to find coding agents, inspect activity, models/effort, 
 # rostr
 
 rostr is a registry, reconciler and address book for long-running coding agents (Claude Code, Codex, Pi, omp)
-in herdr panes. The server holds the desired state: which agents should exist, in which space, on which
-computer (node), in which folder, with which launch profile, and who each reports to. A client per herdr
-session (`rostr-node`, started by rostr's herdr plugin) makes herdr match: it launches what is missing,
+in herdr panes and T3 Code threads. The server holds the desired state: which agents should exist, in which
+space, on which computer (node), in which folder, with which launch profile, and who each reports to. A client
+per herdr session (`rostr-node`, started by rostr's herdr plugin) makes herdr match: it launches what is missing,
 brings agents back after crashes and herdr restarts with their own session, name and workspace label, keeps
-its bindings (agent → pane), and reports status and addresses. rostr also stores an inventory of schedules
-(cron, systemd and the like); it never discovers or runs them.
+its bindings (agent → pane), and reports status and addresses. A client per T3 Code environment only reads:
+each open thread there is an agent. rostr also stores an inventory of schedules (cron, systemd and the like);
+it never discovers or runs them.
 
-rostr never sends prompts or carries messages, sends no alerts, and never starts, stops or restarts herdr.
+rostr never sends prompts or carries messages, sends no alerts, and never starts, stops or restarts herdr or
+T3 Code.
 
 The full command list is `rostr --help`; the API, every JSON field and event type are in `openapi.yaml` and
 the README of a rostr checkout (`~/development/workspace/rostr` on this machine).
@@ -29,12 +31,29 @@ the README of a rostr checkout (`~/development/workspace/rostr` on this machine)
 - An agent `<ref>` is its id or unique name. A name used in two spaces answers `409 ambiguous`; use the id.
   Names resolve only live agents, so a retired agent needs its id.
 
+## Hosts
+
+A node serves one host, the system its agents run in; `rostr get /v1/nodes` shows it as `host` (`type`, and
+what rostr can do there: `can`, `describes`, `durable`, `reads`). An agent's place there is its instance: a
+herdr pane, a T3 Code thread. Most of this skill describes herdr. In **T3 Code** (`host.type` `t3code`):
+
+- rostr only reads. An unsettled thread is an agent; its name, kind, profile, folder and workspace label are
+  the thread's title, provider, worktree and project, and follow the thread. `agent edit` of those answers
+  `409`: change them in T3. Space, tags, notes, artifacts, reports-to and expiry are still rostr's.
+- `agent add` on such a node answers `409 host_cannot_launch`; threads are started in T3 and registered by
+  the node, or adopted (`rostr adopt --node <id> --instance <thread id> --space <space>`).
+- Settling, archiving or deleting the thread in T3 retires the agent; reopening a settled or archived thread
+  brings the same agent back. `agent retire` leaves the thread alone. An expiry retires and closes nothing.
+- `host.reads` is `model` only: no usage and no effort are ever reported, so none shown is not zero.
+- When T3 Code is down the node reports nothing (`stale`, then `offline`); nothing is retired meanwhile.
+
 ## Statuses
 
 `idle` ready for input; `working`; `blocked` a question or permission prompt is waiting for a person, or (omp)
-a provider error stopped the turn; `done`
-finished in the background, not yet looked at; `asleep` the omp session is saved and the pane can wake it;
-`exited` the program ended, pane still open; `unknown` herdr cannot tell; `missing` should run, no pane yet;
+a provider error stopped the turn, or (T3 Code) the run failed; `done`
+finished in the background, not yet looked at (T3 Code: its last run completed); `asleep` the omp session is
+saved and the pane can wake it;
+`exited` the program ended, pane still open; `unknown` the host cannot tell; `missing` should run, no pane yet;
 `disabled`; `retired`; `node_offline`. Node state: `stale` after 90 s of silence, `offline` after 10 min; a
 node with `may_sleep = true` (a laptop) is neither while away.
 
@@ -64,6 +83,10 @@ An `asleep` agent may be waiting for its sleep screen, especially after a restar
 only after verifying the sleep screen is still in the foreground of that pane; never type raw input into a
 shell. When you can't verify it, use `rostr agent wake`, wait for omp, then use normal `herdr agent prompt`.
 Typing directly into a visible sleep screen and pressing Enter also works while the server is unreachable.
+
+An agent in T3 Code has a `t3-thread` channel: `prompt` is `t3 thread send <thread> '<text>'` (a busy thread
+takes it as its next turn, nothing is interrupted) and `read` is `t3 thread show <thread>`, both run on the
+environment's computer as printed (they may carry `--base-dir`); its `web` link opens the thread in T3.
 
 `contact` errors: `404` unknown or not visible, exit 2 missing `member`, `409 no_channel` nothing usable now.
 
@@ -129,7 +152,7 @@ not echo a filtered view back. Store safe summaries, never raw commands, environ
 
 ## References
 
-- `references/setup.md`: adding rostr to a computer or extra herdr session, CLI config, grants and roles,
-  Tailscale sign-in.
+- `references/setup.md`: adding rostr to a computer, an extra herdr session or a T3 Code environment, CLI
+  config, grants and roles, Tailscale sign-in.
 - `references/troubleshoot.md`: client files per session, forcing a pass, restarting the client, `/health`
-  reasons, `launch_failed`, expiration cleanup, Buzz bridges.
+  reasons, `launch_failed`, expiration cleanup, Buzz bridges, a T3 Code node.

@@ -607,8 +607,8 @@ test('cwd is stored as one canonical absolute folder on create, update and adopt
 });
 
 // What a node's client said of the system it serves, at its last hello.
-const T3 = { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true };
-const HERDR = { type: 'herdr', id: 'default', can: ['launch', 'rename', 'relabel', 'close', 'sleep'], describes: 'rostr', durable: false };
+const T3 = { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true, reads: ['model'] };
+const HERDR = { type: 'herdr', id: 'default', can: ['launch', 'rename', 'relabel', 'close', 'sleep'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] };
 const serving = (w, node, host) => w.model.nodeConnected(node, { host, profiles: ['omp', 'cl'], accepted_spaces: ['work', 'personal'] });
 
 test('kind: any id; where the host launches it must be a program rostr can start again, also before the node ever connected', () => {

@@ -1,21 +1,23 @@
 # rostr
 
 A registry, reconciler and address book for long-running coding agents (Claude Code, Codex, Pi, omp)
-that live in [herdr](https://github.com/herdrdev/herdr) panes on one or more computers.
+that live in [herdr](https://github.com/herdrdev/herdr) panes or [T3 Code](https://github.com/pingdotgg/t3code)
+threads on one or more computers.
 
 You tell rostr which agents should exist — in which folder, on which computer, launched how — or let it pick up
 the agents you start in herdr yourself. A small client on each computer makes herdr match: it launches what is
 missing, puts agents back after a herdr restart or a crash with their own session, name and label, and never
-starts a duplicate. rostr also keeps the current way to reach every agent (its pane, its Buzz channel, ready-made
-commands), so scripts look addresses up instead of guessing them.
+starts a duplicate. In T3 Code rostr only reads: every thread you have open there is an agent, for as long as
+you keep it open. rostr also keeps the current way to reach every agent (its pane or thread, its Buzz channel,
+ready-made commands), so scripts look addresses up instead of guessing them.
 
-rostr never sends prompts or carries messages, and never starts or stops herdr itself.
+rostr never sends prompts or carries messages, and never starts or stops herdr or T3 Code itself.
 
 ```mermaid
 flowchart LR
   subgraph computer[each computer]
-    H[herdr server] -- "startup hook" --> C[rostr-node]
-    C -- "herdr socket: observe, launch, rename" --> H
+    H[host: a herdr server<br/>or a T3 Code environment] -- "herdr: startup hook" --> C[rostr-node]
+    C -- "host adapter: observe; in herdr also launch, rename" --> H
     C -- "channel plug-ins (e.g. Buzz bridge)" --> B[bridges]
   end
   C <-- "WebSocket: desired state ⇄ report" --> S[rostr server<br/>REST API · SQLite]
@@ -27,6 +29,9 @@ flowchart LR
 - **Registry.** Agents, the computers (nodes) that run them, and spaces that group them. Each agent
   has a kind (`claude`, `codex`, `pi`, `omp`), a folder, a launch profile, an optional workspace label
   and the last session it reported.
+- **Hosts.** A node serves one host, the system its agents run in: a herdr session, where rostr runs the
+  agents, or a T3 Code environment, where it reads them. The server and the API name no host; a node says what
+  its host lets rostr do. See [Hosts](#hosts).
 - **Reconciler.** `rostr-node` runs next to herdr on every computer. On every herdr event it watches (panes
   detected, exited or closed, workspaces closed or renamed, workspace tokens changed, worktrees removed) and at
   least every 10 s it compares what should run with what herdr shows, then launches, renames,
@@ -48,11 +53,13 @@ flowchart LR
 - **Address book.** `GET /v1/agents/:ref/contact` returns every channel of an agent with its state
   and, for herdr panes, runnable commands (`herdr agent prompt …` when awake, pane commands when asleep).
   For another computer the whole command is one quoted argument of `ssh <target>`.
-- **Channels.** A channel type is a plug-in on the client. `herdr-pane` is observed (the agent's
-  current pane). `buzz` is configured: the node runs a [herdr-buzz](https://github.com/frankjoshua/herdr-buzz)
-  bridge on the agent's pane, keeps it attached across restarts and relaunches, and reports its state. It
-  reads the bridge's state only through herdr-buzz's `bridge status <pane>` interface (herdr-buzz ≥ ad34eeb).
-  The server stores channel settings as opaque JSON and never interprets them.
+- **Channels.** A channel type is a plug-in on the client. `herdr-pane` and `t3-thread` are observed (the
+  agent's current pane, its thread). `buzz` is configured: the node runs a
+  [herdr-buzz](https://github.com/frankjoshua/herdr-buzz) bridge on the agent's pane, keeps it attached across
+  restarts and relaunches, and reports its state. It reads the bridge's state only through herdr-buzz's `bridge
+  status <pane>` interface (herdr-buzz ≥ ad34eeb). The server stores channel settings as opaque JSON and never
+  interprets them. Every channel has a `label`, one line its plug-in wrote for everyone who may see the agent
+  (`w1:p1 · cio`, a thread's title), so a client shows where an agent lives without reading the settings.
 - **Hand changes are kept.** The client may change what should be only from a deliberate action it
   saw in herdr: a Buzz bridge attached by hand on an agent's pane is saved as that agent's channel,
   one detached by hand is removed, an agent whose pane (or workspace) you close by hand is retired, and so
@@ -78,10 +85,63 @@ flowchart LR
   The page calls the API relative to its own address, so it also works under a path prefix behind a proxy (open
   it with the trailing slash, e.g. `https://example.net/rostr/`).
 
+## Hosts
+
+A node serves one **host**: the system its agents run in, named in its config (`[host] type`). Where an agent
+runs there is its **instance**: a herdr pane, a T3 Code thread. The node tells the server what the host lets
+rostr do, and `GET /v1/nodes` shows it as `host`: `type`, `id` (which one of that type), `can`, `describes`,
+`durable` and `reads`. Clients decide by those, never by the host's name; `host` is `null` until the node's
+client has connected once.
+
+| | herdr | T3 Code |
+|---|---|---|
+| a node is | one herdr session | one T3 Code environment (its server) |
+| an instance is | a pane | a thread that is not settled |
+| `can` | `launch`, `rename`, `relabel`, `close`, `sleep` | nothing: rostr only reads |
+| `describes` | `rostr`: you name the agent, rostr names its pane | `host`: the agent follows its thread |
+| `durable` | `false`: herdr forgets a pane that is gone | `true`: T3 keeps the thread and says what became of it |
+| `reads` | `usage`, `model`, `effort` | `model` |
+| agents come from | the API, adoption, `[register]` | adoption, `[register]` |
+| an agent ends when | you retire it, close its pane by hand, its program ends (`relaunch_on_exit` false) or its date passes | you retire it, or settle, archive or delete its thread; its date passes |
+| channels | `herdr-pane`, `buzz` | `t3-thread` |
+
+`reads` is what rostr learns of an agent's work there: its token `usage`, its `model`, its `effort`. What a
+host does not list is never reported from it, so for an agent in T3 Code no usage does not mean it spent
+nothing.
+
+**herdr** is the host the rest of this page describes unless it says otherwise.
+
+**T3 Code.** The node reads the environment as an outside program, signed in for read-only access
+([step 3](#3-add-a-t3-code-environment-optional)), at least every 5 s. Every unsettled thread T3 lists is an
+instance, described by T3:
+
+- `name` is the thread's title (two agents may share one), `kind` its provider's program (`claude`, `codex`,
+  `pi`, …, `acp` for an agent T3 runs over ACP; any id, as rostr starts none of them), `profile` its provider,
+  `cwd` its worktree or else its project's folder, `workspace_label` its project. The node keeps the agent
+  equal to its thread (`agent_changed` with `by: node`), and the API refuses to change those five (409
+  `conflict`). What rostr keeps of an agent stays yours to set: its space, tags, notes, artifacts, reports-to,
+  grants and expiration.
+- Status: `working` while a run is under way or background work holds the thread, `blocked` while an approval
+  or a question waits for you or the run failed, `done` after a completed run, else `idle`.
+- `links.web` is T3's own link to the thread, `inference.model` its model, and its tokens (source `t3-thread`)
+  are `pr`, `branch`, `mode` and `snoozed`.
+- The threads of an agent's subagents and the agent steps of workflow runs, which T3 keeps out of its own
+  thread lists, are no agents. With `[host] subagents = true` a subagent's thread is one, reporting to the
+  agent of its parent thread.
+- Settle, archive or delete a thread and its agent is retired (`agent_retired`, cause `owner`, reason
+  `settled`, `archived` or `deleted`). Open a settled or archived thread again and it is the same agent again,
+  with its id, history and everything rostr kept of it (`agent_restored`). An agent you retire in rostr leaves
+  its thread alone, and that thread is not registered again while it stays open.
+- rostr starts nothing there: `POST /v1/agents` on such a node, and moving an agent to it, answer 409
+  `host_cannot_launch`. Agents come from `[register]` or `rostr adopt`. An expiration date retires the agent
+  and leaves its thread. There is no relaunch, sleep, session resume or usage metering.
+- While T3 Code does not answer, the node reports nothing and decides nothing: it shows `stale` after 90 s and
+  `offline` after 10 min, and its agents come back as they were when T3 does.
+
 ## Set up
 
-Use Node.js 22.13 or newer (or Docker) for the server, and herdr ≥ 0.8.2 plus Node.js 22.13 or newer on each
-computer that runs agents. The server can run anywhere the computers can reach; one computer can do both.
+Use Node.js 22.13 or newer (or Docker) for the server, and herdr ≥ 0.8.2 or T3 Code ≥ 0.1.13 plus Node.js 22.13
+or newer on each computer that runs agents. The server can run anywhere the computers can reach; one computer can do both.
 Nodes that put omp agents to sleep require Node.js 22.15 or newer.
 
 ### 1. Run the server (once)
@@ -181,7 +241,57 @@ Its loop keeps its files in `~/.local/state/herdr/plugins/rostr/sessions/work2/`
 the default session's node keeps `node.toml`, `node.token` and the state directory itself. `rostr-node run
 --session work2` runs that node in the foreground.
 
-### 3. Add agents
+### 3. Add a T3 Code environment (optional)
+
+A T3 Code environment (its server: `t3 serve`, or the one the desktop app runs) gets a node of its own, on
+the computer it runs on. The client reads it over the environment's MCP endpoint with a read-only sign-in you
+approve once; nothing here restarts T3 Code or changes a thread. Run these on that computer, with `ROSTR_URL`
+and `ROSTR_TOKEN` as in step 2, and the client from step 2.1.
+
+1. **Register the node** and write its config (any file name; one config file per node):
+   ```bash
+   bin/rostr node add --name workstation-t3 --ssh-target alice@workstation | {
+     read -r id token && printf '%s\n' "$token" |
+       bin/rostr-node enroll "$ROSTR_URL" "$id" --host t3code --config ~/.config/rostr/node.t3.toml
+   }   # writes node.t3.toml + node.t3.token (0600)
+   ```
+2. **Say what it serves.** In `node.t3.toml` set `[host] url` to the environment's own address (the default
+   is `http://localhost:3773`; T3 Code signs outside programs in only at `https://` or `localhost` addresses),
+   `accepted_spaces`, and `[register] space`: the space its threads become agents in.
+3. **Let it register there.** A node is a principal; give it `operator` on that space. Until then its
+   threads are listed as untracked and left alone (`rostr adopt` takes them one by one).
+   ```bash
+   bin/rostr grant add --principal <node id> --role operator --space work
+   ```
+4. **Sign the node in.** `login` prints an address: open it in a browser signed in to the environment (or
+   enter a pairing code from T3's *Settings → Sharing & access*, or from `t3 auth pairing create`), choose
+   **Read only**, approve.
+   ```bash
+   bin/rostr-node login --config ~/.config/rostr/node.t3.toml
+   ```
+   A browser on another computer ends on an address it cannot open: paste that address into the waiting
+   command. The sign-in is kept in `node.t3.host.json` (0600) and lasts 30 days, T3's limit: the client logs a
+   reminder in its last week, and `login` again at any time replaces it under the running client. Take it
+   away in T3's *Settings → Sharing & access*.
+5. **Run the client** and keep it running, for example as a systemd user service:
+   ```ini
+   # ~/.config/systemd/user/rostr-t3.service, then: systemctl --user enable --now rostr-t3
+   [Unit]
+   Description=rostr node for T3 Code
+   [Service]
+   ExecStart=%h/rostr/bin/rostr-node run --config %h/.config/rostr/node.t3.toml
+   Restart=always
+   RestartSec=10
+   [Install]
+   WantedBy=default.target
+   ```
+6. **Check.** The service's log shows `rostr-node up: … host=t3code` and `connected to …`; the node is
+   `online` with `host.type` `t3code` in `bin/rostr get /v1/nodes`, and `bin/rostr agents` lists your threads.
+
+It keeps its state in `~/.local/state/rostr/<node id>/`. To remove it, stop the service; its threads are
+untouched, and its agents show `node_offline` until you retire them.
+
+### 4. Add agents
 
 ```bash
 rostr agent add --space work --name reviewer --kind claude --node <node id> --profile claude --cwd ~/src/app
@@ -193,7 +303,8 @@ Agents already running in herdr can be adopted instead: `rostr adopt --node <id>
 --name reviewer --profile claude` (the instance is the pane's id). (The herdr action *rostr: adopt this pane* does the same when
 `ROSTR_TOKEN` is set in herdr's environment.) With `[register]` in the computer's `node.toml`, the client does
 this by itself for every agent it sees running, once you have placed one agent of the target space on that
-computer.
+computer or given the node `operator` on that space. A T3 Code thread is adopted the same way, by its thread id;
+its name and profile are the thread's: `rostr adopt --node <id> --instance <thread id> --space work`.
 
 An agent's `--cwd` is an absolute path (the server refuses `~/…`; let your shell expand it) and is stored without
 `.`, `..`, doubled or trailing slashes, so it compares equal to the folder herdr reports. Limits per agent: notes
@@ -259,7 +370,7 @@ The full contract is [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1), also served b
 | `GET/PUT /v1/settings/sleep-after`, `POST /v1/agents/:ref/wake` | read or set the global sleep policy; wake one agent |
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
-| `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers; enrolment returns the node token once |
+| `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers, each with its `host` (what it serves and what rostr can do there, see [Hosts](#hosts)); enrolment returns the node token once |
 | `GET/POST /v1/schedules`, `GET/PATCH/DELETE /v1/schedules/:id` | independent schedule inventory; registry writes only, never native scheduler control |
 | `POST /v1/principals`, `PUT/DELETE /v1/principals/:id/tailscale`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, Tailscale logins, tokens, grants |
 | `GET /v1/events[?since=&space=&agent=&limit=&order=desc]`, `GET /v1/stream[?since=]` | the event log (oldest first from `since`; `order=desc`: newest first); Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
@@ -343,6 +454,7 @@ Conflicts are not resolved automatically. Agent views include `sleep_after`, `as
 
 **Links.** Agent views carry `links`: name → URL, the `[links]` templates of the agent's node filled for its bound
 pane (e.g. `web` → a web terminal on that pane; see [Configuration](#configuration)), `{}` when it has no bound pane.
+A host may give links of its own, which a template of the same name replaces: in T3 Code `web` opens the thread.
 They change with the pane: a client that refetches agents on `address_changed`, `status_changed` and `links_changed`
 (links that change while the agent keeps a pane, e.g. after the node restarted with other templates) stays current.
 
@@ -354,7 +466,8 @@ read them: `herdr-workspace` or `herdr-pane` (a name set at both levels shows tw
 most 16 per source (the first 16 by name), so 32 in all; names match `^[a-z][a-z0-9_-]{0,31}$`, `text` is
 at most 120 code points and kept byte-exact (icon-font glyphs included); others are dropped. A change while the agent
 keeps its pane is `tokens_changed`. Workspace tokens reach rostr within seconds (herdr announces them); pane tokens,
-like agent status, on the node's next pass (at most 10 s).
+like agent status, on the node's next pass (at most 10 s). In T3 Code the tokens are the thread's own, with source
+`t3-thread`: `pr` (its linked pull request and state), `branch`, `mode` and `snoozed`.
 
 **Inference.** Agent views carry read-only `inference`, null without usable metadata for the bound agent's
 current kind/session. Otherwise it contains independent nullable `model` and `effort` observations:
@@ -375,6 +488,9 @@ current kind/session. Otherwise it contains independent nullable `model` and `ef
   }
 }
 ```
+
+Which of these a host can report at all is its `reads` (see [Hosts](#hosts)): in T3 Code the `model` is the
+thread's (source `t3-thread`) and `effort` is never known.
 
 These are **last-reported facts**, not a guarantee of the next selected model or current provider compute.
 `configured` is an explicit selector, `level` the reported level; either may be null. `auto` and its resolved
@@ -421,17 +537,22 @@ rostr agent edit reviewer --artifacts '[]'
 
 **Last active.** Agent views carry `last_active_at`: now while the agent is `working`, else the time of its latest `status_changed` to or from `working`, `null` when none is left in the event log.
 
-**Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`,
-`agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
-`session_recorded`), channels (`channel_*`, `address_changed`), what nodes saw (`status_changed`,
+**Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`
+(with `by: "node"` when a node made the agent follow its instance), `agent_retired`, `agent_restored`,
+`reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
+`session_recorded`), channels (`channel_*`, `address_changed`; `address_changed`, `channel_attached`,
+`channel_detached` and `channel_failed` carry the channel's `label`), what nodes saw (`status_changed`,
 `conflict`, `untracked_seen`, `launched`, `resumed`, `launch_failed`, `launch_refused`, `renamed`,
 `relabeled`, `exited`, `links_changed` and `tokens_changed` with `{old, new, instance_id}`), nodes (`node_*`) and access
 (`principal_created`, `credential_*`, `grant_*`). What a node did by itself carries `by: "node"` and a `reason`:
 `adopted` with `seen` (an agent it saw running) or
 `worktree` (a worktree's agent, with its manager); `agent_retired` with a `cause` as well: `owner` with `closed`
-(its pane closed by hand, with `instance_id`) or `worktree_removed` (with `path`), `program` with `exited` (its
-program ended in `instance_id`, `relaunch_on_exit` false), `deadline` with `expired`. An instance is the place an
-agent runs in on its computer: in herdr a pane, and `instance_id` its pane id.
+(its pane closed by hand, with `instance_id`), `worktree_removed` (with `path`) or `settled`, `archived` or
+`deleted` (its T3 Code thread, with `instance_id`), `program` with `exited` (its program ended in `instance_id`,
+`relaunch_on_exit` false), `deadline` with `expired`. `agent_restored` (`{instance_id, by: "node", agent}`) is
+an agent its host had ended, live again under the same id because the host shows its instance again. An instance
+is the place an agent runs in on its computer: in herdr a pane and `instance_id` its pane id, in T3 Code a thread
+and its thread id.
 
 `GET /v1/events` pages forward from `since`, oldest first; repeat with `since=<next>` until `next` stops
 changing. `order=desc` returns the newest first instead (`next` is still the highest seq returned, or `since`
@@ -501,7 +622,7 @@ or a node. A principal can do nothing until a **grant** gives it a **role** on a
 
 | role | adds | lets you |
 |---|---|---|
-| `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, links, channel types and states (not their settings); read events and usage; a space grant also reads its schedule inventory |
+| `viewer` | `see` | list agents: status, folder, profile name, session, notes, tags, reports-to, links, channel types, labels and states (not their settings); read events and usage; a space grant also reads its schedule inventory |
 | `member` | `contact` | read an agent's channels and the commands to reach it |
 | `operator` | `manage` | add, adopt, edit, enable/disable, retire agents; add or remove channels; a space grant also registers, edits or removes schedule records (not native scheduler configuration) |
 | `owner` | `admin` | issue and revoke grants on the object; owners of a **space** also create people, services and service tokens (only the server owner links Tailscale logins) |
@@ -603,14 +724,19 @@ token can only create tokens of its scope or lower. The scope also caps what the
 **What a node can do.** A node's token is a principal of type node, so treat it like an operator's token
 for that computer. It receives its own desired state and reports what it sees: instances, observed
 channels, sessions, usage numbers. It may change what should be only for agents on its own computer: register
-any coding agent it sees running in herdr that no agent is bound to (into a space it accepts where it already
-runs a live agent, which an operator placed there first, with one of its own profiles; a worktree's agent into
+any coding agent it sees running in its host that no agent is bound to (into a space it accepts where an
+operator of the space agreed to it: it already runs a live agent an operator placed there, or it holds
+`operator` on the space itself; with one of its own profiles where the host launches; a worktree's agent into
 its manager's space); and, only from a deliberate action it saw in herdr while it ran, add or remove a Buzz
 channel attached or detached by hand, retire an agent whose pane or workspace was closed by hand or, when its
 `relaunch_on_exit` is false, whose program ended, and retire its
-agents when herdr reports their worktree removed. It sets an agent's reports-to only when it has none (never
+agents when herdr reports their worktree removed. In a host that describes its agents and keeps a record
+(T3 Code) it keeps its agents' name, kind, folder, profile and workspace label equal to their instances',
+retires an agent whose instance the host says its owner ended, and brings back one the host shows again.
+It sets an agent's reports-to only when it has none (never
 overwriting or clearing one). A compromised node token can therefore add agents to, and retire agents from, that
-computer within those spaces, but never elsewhere. Placing an agent on a computer needs
+computer within those spaces, but never elsewhere: a node token opens only the nodes' WebSocket, never the REST
+API, so a grant to a node is no more than this consent. Placing an agent on a computer needs
 `operator` on the space and ownership of (or `operator` on) the node, and the computer's own
 `accepted_spaces` is final: the server cannot make a computer run agents for a space it did not accept.
 With auto-sleep enabled, a node can also request sleep for an eligible agent it runs, or report that an
@@ -620,10 +746,12 @@ the global policy; it gets the current value in its desired state.
 **What rostr doesn't hold, and why.** rostr isn't a transcript store: it keeps no conversations, outputs or
 messages, because that isn't its job, not as a privacy rule. Short display text that plugins put in herdr
 (tokens such as a prompt's first line or a terminal title) is relayed as-is, visible to whoever can see the
-agent. Launch profiles (commands, accounts, environment) and channel secrets stay in each computer's
-`node.toml` and channel files. `contact` tells a caller *how* to reach an agent; actually running `herdr …`
-or `ssh …` still needs that caller's own access to the computer. rostr never sends prompts, and never starts
-or stops herdr.
+agent; so is a T3 Code thread's title, which is its agent's name and its channel's label. Launch profiles (commands, accounts, environment) and channel secrets stay in each computer's
+`node.toml` and channel files. A T3 Code node's sign-in to its environment (read-only, in `node.<name>.host.json`
+beside its config, 0600) stays on its computer too: the server never sees it, and it lets its holder read
+that environment's projects and threads, so guard it like the node token. `contact` tells a caller *how* to
+reach an agent; actually running `herdr …`, `t3 …` or `ssh …` still needs that caller's own access to the
+computer. rostr never sends prompts, and never starts or stops herdr or T3 Code.
 
 **What is open.** `GET /health` (issues name nodes and agents unless `ROSTR_HEALTH_DETAIL=0`),
 `GET /metrics` (agent and space names, token and cost totals), `GET /openapi.yaml` and the status page
@@ -679,8 +807,8 @@ With the compose file (`deploy/docker-compose.yml`), set these in the environmen
 `ROSTR_HEALTH_DETAIL`, `ROSTR_EVENT_RETENTION_DAYS` and `ROSTR_USAGE_RETENTION_DAYS`, which pass through to
 the server.
 
-**Node** (`~/.config/rostr/node.toml`, or `node.<session>.toml` for a named herdr session, written by `rostr-node
-enroll`; launch profiles and channel settings never leave the computer):
+**Node** (`~/.config/rostr/node.toml`, or `node.<session>.toml` for a named herdr session, or the file
+`--config` names, written by `rostr-node enroll`; launch profiles and channel settings never leave the computer):
 
 ```toml
 server = "https://rostr.example.net"
@@ -721,6 +849,32 @@ profiles = { omp = "omp", claude = "claude" }  # profile a registered agent is r
 web = "https://workstation.example.net:7317/?pane={pane_id}"
 ```
 
+A T3 Code node (see [Hosts](#hosts)) has no profiles and no channel settings:
+
+```toml
+server = "https://rostr.example.net"
+node_id = "…"
+accepted_spaces = ["work"]
+
+[host]
+type = "t3code"
+url = "http://localhost:3773"        # the environment's own address (with or without its /mcp)
+subagents = false                    # optional: true makes the threads of its agents' subagents agents too
+# home = "~/.t3-work"                # optional: its data directory (T3CODE_HOME) when not T3's default;
+#                                    # `rostr contact` then prints `t3 thread … --base-dir` commands for it
+
+[register]                           # every thread this node sees becomes an agent
+space = "work"                       # where: one of accepted_spaces, on which this node holds operator
+[register.paths]                     # optional: another space for threads in a folder (the longest match wins)
+"/home/alice/personal" = "personal"
+
+[links]                              # optional; each thread already carries T3's own link as `web`
+board = "https://board.example.net/?thread={thread_id}"   # {environment_id}, {thread_id}, {project_id}
+```
+
+Its sign-in is beside it under its name (`node.t3.toml` → `node.t3.host.json`, written by `rostr-node login`),
+and its state in `~/.local/state/rostr/<node id>/`.
+
 Token usage: every 10 s pass the node reads the new lines of each bound agent's own session files
 (omp: `~/.omp/agent/sessions`, with advisors and subagents; Claude Code: `projects/` in the profile's
 `CLAUDE_CONFIG_DIR` or `~/.claude`; Codex: `sessions/` in `CODEX_HOME` or `~/.codex`) and reports only
@@ -743,7 +897,8 @@ Links: `[links]` holds up to 8 `name = "template"` entries (names match `^[a-z][
 `https://` or `http://`). For every pane with an agent the node fills `{pane_id}`, `{herdr_name}` (empty when the
 agent exited), `{session}` (the herdr session) and `{workspace_id}`, each URL-encoded, and reports the links with the
 pane; the agent's view shows those of its bound pane. Each `node.<session>.toml` has its own `[links]`. The node reads
-it at start, so restart the loop after editing it.
+it at start, so restart the loop after editing it. The placeholders are the host's own: a T3 Code node fills
+`{environment_id}`, `{thread_id}` and `{project_id}`, and a template naming another host's is refused at start.
 
 Registering: with `[register]`, every coding agent the node sees running in herdr (`omp`, `claude`, … started
 by hand in any pane) that no agent of this node is bound to is registered as an agent on this computer and
@@ -756,13 +911,19 @@ one, except in a herdr linked worktree (`herdr worktree create`) whose workspace
 there it reports to the agent named by the pattern's first group (matched case-insensitively among this node's
 agents; none or several → no manager) and joins that agent's space; with `[host] repo = true`, a worktree no
 `label` match resolves reports to the one agent of this node whose folder is the repo's main checkout. A kind without a `profiles` entry is skipped. The server
-registers only into a space this computer accepts where it already runs an agent an operator placed, so it
-registers nothing until you have added one agent of `space` to the computer yourself. An agent already running in
+registers only into a space this computer accepts where an operator of the space agreed to it: the computer
+already runs an agent an operator placed there, or the node itself holds `operator` on the space (`rostr grant
+add --principal <node id> --role operator --space <space>`). Without either it registers nothing. An agent already running in
 a worktree gets its manager link only while it reports to no one; the node never overwrites or clears a link. An
 agent you retire (or move to another computer) while it runs keeps its pane and is not registered again while it
 runs there (`released.json` in the state directory); a new agent started in that pane later is. Likewise an
 agent retired because its program ended leaves a plain shell, which is not registered; start the program there
 again and it is registered as a new agent.
+
+On a T3 Code node `[register]` is how threads become agents at all, and it reads differently where the host
+describes its agents: the profile is the thread's provider (`profiles` is not used), the name is the thread's
+title as it is (not made unique), and a thread reopened after its owner settled or archived it brings its agent
+back instead of registering a new one.
 
 Hand closes: closing an agent's pane or workspace by hand while herdr runs (`herdr pane close`, `herdr workspace
 close`, the close key in herdr's UI) retires that agent and it is not relaunched. The client calls it a hand close
@@ -791,7 +952,8 @@ test/harness/run --shell     # a sandbox with its own herdr, rostr server and no
 ```
 
 The harness bind-mounts this computer's `herdr` binary and runs each scenario in its own container
-with fake agents and a fake Buzz bridge; it touches nothing else on the machine. Each scenario's
+with fake agents, a fake Buzz bridge and, for the `t3` scenario, a fake T3 Code environment
+(`test/harness/bin/fake-t3`); it touches nothing else on the machine. Each scenario's
 output goes to its own log; the runner prints a line per scenario as it finishes and the whole log of
 each failure. The harness shortens the node's timings through four environment variables the node
 reads once at start (unset in production, which keeps the defaults): `ROSTR_IDLE_PASS_MS` (the idle
@@ -803,19 +965,26 @@ copy, 15000).
 herdr session and checks they survive a herdr kill. GitHub Actions runs the unit tests and the
 harness on every push and pull request.
 
-Layout: `shared/` (pure policy: reconcile, access, names, kinds), `server/` (API, WebSocket hub,
-SQLite model), `node/` (the client: loop, herdr adapters, channel plug-ins), `herdr-plugin/` (the herdr
-plugin manifest: startup hook and actions that run `node/`), `bin/` (CLI and `rostr-node`), `web/` (status
-page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
+Layout: `shared/` (pure policy: reconcile, access, kinds), `server/` (API, WebSocket hub,
+SQLite model), `node/` (the client: the loop, the host adapters in `node/hosts/`, the channel plug-ins in
+`node/channels/`), `herdr-plugin/` (the herdr plugin manifest: startup hook and actions that run `node/`),
+`bin/` (CLI and `rostr-node`), `web/` (status page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
+
+A host is one adapter: a directory in `node/hosts/` listed in `node/hosts/index.js`, exporting its `type`, its
+`traits` (what rostr can ask of it and whose word an agent's description is), its `[host]` settings and
+`open()`, which returns `observe()` and one method per thing it `can` do. `node/hosts/contract.js` holds the
+checks every adapter's tests run; nothing outside an adapter's directory knows its host, and the server, the
+API and the CLI never name one. A host with its own way to reach an agent adds a channel type in `node/channels/`.
 
 ## Glossary
 
 | term | meaning |
 |---|---|
 | **agent** | A long-running coding agent (Claude Code, Codex, Pi, omp) that rostr knows should exist: its kind, folder, computer, launch profile, space. |
-| **kind** | Which program the agent is: `claude`, `codex`, `pi` or `omp`. |
-| **node** | A computer as rostr sees it — more exactly one herdr session on a computer, with the client that runs for it. |
-| **client**, `rostr-node` | The program on each computer that makes herdr match what should run, and reports back. Started by the herdr plugin. |
+| **kind** | Which program the agent is: `claude`, `codex`, `pi` or `omp`, the ones rostr can start again; a host rostr starts nothing in may report any other. |
+| **node** | A computer as rostr sees it — more exactly one host on a computer (a herdr session, a T3 Code environment), with the client that runs for it. |
+| **host** | The system a node's agents run in: herdr, where rostr launches and names them, or T3 Code, where it reads them. See [Hosts](#hosts). |
+| **client**, `rostr-node` | The program on each computer that makes its host match what should run where it can, and reports back. Started by the herdr plugin; for T3 Code, by a service of yours. |
 | **herdr session** | One herdr server on a computer (`default`, or a named one like `work2`). Each has its own rostr node. |
 | **space** | A group of agents with its own access, e.g. `personal`, `work`. Every agent is in exactly one. |
 | **principal** | Anyone or anything that calls the API: a person, a service, an agent or a node. |
@@ -827,16 +996,17 @@ page), `skills/` (agent skill), `deploy/` (Docker), `test/harness/`.
 | **claim**, **join rules** | A fact about a login (e.g. its Tailscale domain); a space's join rules say which claims may be granted on it. |
 | **profile** | A named way to launch an agent on one computer (`argv`, `env`), defined in that computer's `node.toml`. Only its name leaves the computer. |
 | **desired state** | The agents that should run on a node, pushed from the server to the client. |
-| **instance**, **observed** | What the client actually sees in herdr: panes with agents, their status and session. |
-| **binding** | Which herdr pane an agent currently lives in. |
-| **untracked** | An agent running in herdr that rostr has no record of. With `[register]` the client registers it; without, it is shown and left alone. |
+| **instance**, **observed** | What the client actually sees in its host: herdr panes with agents, T3 Code threads, their status and session. |
+| **binding** | Which instance (herdr pane, T3 Code thread) an agent currently lives in. |
+| **untracked** | An agent running in a host that rostr has no record of. With `[register]` the client registers it; without, it is shown and left alone. |
 | **conflict** | One agent apparently running in two panes. Reported, never resolved for you. |
-| **adopt** | Register an agent that is already running in a pane, instead of launching a new one. |
+| **adopt** | Register an agent that is already running in an instance, instead of launching a new one. |
+| **thread**, **settle** | T3 Code's unit of work with one agent, and what its owner does when it is finished. An unsettled thread is an agent; settling it retires the agent, reopening it restores the same one. |
 | **register** | What the client does with `[register]`: adopt an untracked agent it sees, by itself, as an agent on its computer, retired when its program ends. |
 | **hand close** | A pane or workspace you close in herdr while it runs and the client watches; retires the agent in it. A crash, an exit or a herdr restart is not one. |
 | **relaunch on exit** | An agent's `relaunch_on_exit`: true, its program ending brings it back; false (registered agents), ending it while the client watches retires it. herdr restarts bring both back. |
 | **retire** | Remove an agent from what should run; rostr leaves its pane alone and keeps its history. |
-| **channel** | A way to reach an agent. `herdr-pane` is observed; `buzz` is configured (a bridge the client runs). |
+| **channel** | A way to reach an agent. `herdr-pane` and `t3-thread` are observed; `buzz` is configured (a bridge the client runs). Its `label` says where in one line. |
 | **contact** | The address-book answer for an agent: its channels and ready-made commands. |
 | **reports to** | The one agent or person an agent works for. Describes only; grants nothing. |
 | **worker** | An agent the client registered in a herdr worktree that belongs to another agent; it reports to that agent. |

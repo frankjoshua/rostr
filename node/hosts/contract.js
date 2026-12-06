@@ -6,6 +6,8 @@
 const { CAN } = require('../../shared/reconcile');
 
 const METHODS = { launch: ['launch'], rename: ['rename'], relabel: ['relabel'], close: ['close'], sleep: ['screens', 'quiet', 'sleep', 'wake'] };
+// What rostr may learn of an agent's work on a host (traits.reads): its token usage, its model, its effort.
+const READS = ['usage', 'model', 'effort'];
 const isFn = (v) => typeof v === 'function';
 const nullOr = (type) => (v) => v === null || v === undefined || typeof v === type;
 
@@ -19,8 +21,13 @@ function adapterProblems(adapter, type) {
   if (!['rostr', 'host'].includes(t.describes)) problems.push('traits.describes must be "rostr" or "host"');
   if (typeof t.durable !== 'boolean') problems.push('traits.durable must be true or false');
   if (!['native', 'host'].includes(t.sessions)) problems.push('traits.sessions must be "native" or "host"');
+  // Clients read `reads` to tell "nothing yet" from "never said here". The programs' own session files say all
+  // three (node/usage); without them there is no meter, and the model and effort are what the host's instances carry.
+  if (!Array.isArray(t.reads) || t.reads.some((r) => !READS.includes(r)) || new Set(t.reads).size !== t.reads.length) problems.push(`traits.reads must list each of ${READS.join(', ')} at most once`);
+  else if (t.sessions === 'native' && t.reads.length !== READS.length) problems.push(`with native sessions rostr reads ${READS.join(', ')}: traits.reads must list them all`);
+  else if (t.sessions === 'host' && t.reads.includes('usage')) problems.push('traits.reads: usage is read from native sessions only');
   if (!Number.isInteger(t.idlePassMs) || t.idlePassMs < 1000) problems.push('traits.idlePassMs must be a whole number of milliseconds, at least 1000');
-  for (const key of Object.keys(t)) if (!['can', 'describes', 'durable', 'sessions', 'idlePassMs'].includes(key)) problems.push(`traits.${key} is not a trait the engine knows`);
+  for (const key of Object.keys(t)) if (!['can', 'describes', 'durable', 'sessions', 'reads', 'idlePassMs'].includes(key)) problems.push(`traits.${key} is not a trait the engine knows`);
   // rostr can only name what it may rename, and expects its program only where it may start it
   if (t.describes === 'host' && Array.isArray(t.can) && t.can.includes('rename')) problems.push('a host that describes its agents is never asked to rename them');
   if (!Array.isArray(adapter.placeholders) || adapter.placeholders.some((p) => typeof p !== 'string' || !/^[a-z][a-z_]*$/.test(p))) problems.push('placeholders must be a list of names');

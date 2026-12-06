@@ -56,7 +56,8 @@ or `operator` on, the node).
 7. Check: `~/.local/state/herdr/plugins/rostr/loop.log` shows `connected to …` and passes;
    `rostr get /v1/nodes` shows the computer `online`; `rostr agents --node workstation` lists its agents.
    Then add or adopt agents (`rostr agent add`, `rostr adopt`). With `[register]`, nothing is registered
-   into a space until an operator has placed one agent of that space on the computer.
+   into a space until an operator has placed one agent of that space on the computer, or granted the node
+   `operator` on the space.
 
 To remove rostr from a computer: `herdr plugin unlink rostr`, then stop each loop (see
 `troubleshoot.md`). Its agents keep running; herdr just stops being reconciled.
@@ -74,6 +75,33 @@ bin/rostr node add --name workstation-work2 --ssh-target alice@workstation | {
 # set accepted_spaces and [profiles.*] in ~/.config/rostr/node.work2.toml, then:
 herdr --session work2 plugin action invoke reconcile --plugin rostr
 ```
+
+## A T3 Code environment
+
+A T3 Code environment (≥ 0.1.13) gets a node of its own on the computer its server runs on. The client only
+reads it, with a sign-in its owner approves; nothing restarts T3 Code or changes a thread.
+
+```bash
+bin/rostr node add --name workstation-t3 --ssh-target alice@workstation | {
+  read -r id token && printf '%s\n' "$token" |
+    bin/rostr-node enroll "$ROSTR_URL" "$id" --host t3code --config ~/.config/rostr/node.t3.toml
+}   # node.t3.toml + node.t3.token
+```
+
+1. In `node.t3.toml`: `[host] url` (the environment's own address, default `http://localhost:3773`; `home`
+   too when its data directory is not T3's default), `accepted_spaces`, and `[register] space`.
+2. `rostr grant add --principal <node id> --role operator --space <space>`: lets the node register its
+   threads there. Without it they stay untracked.
+3. `bin/rostr-node login --config ~/.config/rostr/node.t3.toml` prints an address. Its owner opens it in a
+   browser signed in to the environment (or enters a pairing code from T3's Settings → Sharing & access),
+   chooses **Read only** and approves; from another computer, the address the browser ends on is pasted back
+   into the command. Approving is the owner's decision: an agent does it only when the owner asked it to set
+   this node up. It lasts 30 days (`login` again
+   renews it, also under a running client) and is revoked in T3's Settings → Sharing & access.
+4. Keep `bin/rostr-node run --config ~/.config/rostr/node.t3.toml` running, e.g. as a systemd user service
+   with `Restart=always` (the README has the unit).
+5. Check: `rostr get /v1/nodes` shows the node `online` with `host.type` `t3code`; `rostr agents` lists the
+   threads.
 
 ## Access and grants
 

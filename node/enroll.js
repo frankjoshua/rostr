@@ -4,31 +4,44 @@ const path = require('node:path');
 const TOML = require('smol-toml');
 const { configPath, tokenFileFor, expandHome } = require('./config');
 const { getHost, hostTypes } = require('./hosts');
+const { channelTypesFor } = require('./channels');
 
 // The [host] table of a new config: the system the node serves, then what was asked for it (`rostr-node enroll
-// --session work2`: the herdr session).
+// --session work2`: the herdr session), then the host's own starting lines (its adapter's `template`).
 const hostTable = (host, set) => `[host]                          # the system this node serves
 type = ${JSON.stringify(host)}
-${Object.entries(set).map(([key, value]) => `${key} = ${JSON.stringify(value)}\n`).join('')}`; // a JSON string is a valid TOML basic string
+${Object.entries(set).map(([key, value]) => `${key} = ${JSON.stringify(value)}\n`).join('')}${getHost(host).template ?? ''}`; // a JSON string is a valid TOML basic string
 
-const template = (host, set) => `# rostr node config (spec §6.2). Profiles and env never leave this computer.
+// What rostr starts agents with, on a host it starts them in.
+const PROFILES = `
+# [profiles.claude]             # a launch profile: what runs for the agent (a wrapper script works too)
+# argv = ["claude"]
+# [profiles.claude-work]
+# argv = ["claude"]
+# env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+`;
+const BUZZ = `
+# [channels.buzz]               # settings for the buzz channel plug-in
+# bridge = "~/herdr-buzz/bin/bridge"         # herdr-buzz's bridge script (with \`bridge status\`); required for buzz channels
+# identities = "~/.config/buzz-acp/agents"  # default
+`;
+// A host that describes its own agents has them started in it: they become agents by being registered.
+const REGISTER = `
+# [register]                    # every agent this node sees in its host becomes an agent in rostr
+# space = ""                    # the space they go to: one of accepted_spaces, where this node holds the operator role
+`;
+
+const template = (host, set) => {
+  const { traits } = getHost(host);
+  return `# rostr node config (spec §6.2). Profiles and env never leave this computer.
 server = ""
 node_id = ""
 # token_file = "…"                   # default: beside this file under its name (node.toml → node.token)
 # ssh_target = "you@this-computer"   # contact commands then start with "ssh you@this-computer"
 accepted_spaces = []            # space slugs this computer runs agents for, e.g. ["personal", "work"]
 
-${hostTable(host, set)}
-# [profiles.claude]             # a launch profile: what runs in the pane (a wrapper script works too)
-# argv = ["claude"]
-# [profiles.claude-work]
-# argv = ["claude"]
-# env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
-
-# [channels.buzz]               # settings for the buzz channel plug-in
-# bridge = "~/herdr-buzz/bin/bridge"         # herdr-buzz's bridge script (with \`bridge status\`); required for buzz channels
-# identities = "~/.config/buzz-acp/agents"  # default
-`;
+${hostTable(host, set)}${traits.can.includes('launch') ? PROFILES : ''}${Object.hasOwn(channelTypesFor(host), 'buzz') ? BUZZ : ''}${traits.describes === 'host' ? REGISTER : ''}`;
+};
 
 // Replace `key = …` above the first [table], or add it at the top. Line edits keep the user's comments.
 function setTopLevel(text, key, value) {

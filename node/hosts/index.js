@@ -3,6 +3,7 @@
 // host a node's config names is loaded.
 const HOSTS = {
   herdr: () => require('./herdr'),
+  t3code: () => require('./t3code'),
 };
 
 const getHost = (type) => (Object.hasOwn(HOSTS, type) ? HOSTS[type]() : null);

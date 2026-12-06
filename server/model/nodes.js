@@ -38,13 +38,15 @@ const RETIRE_REASON_RE = /^[a-z][a-z0-9_]{0,31}$/;
 const MAX_HOST_ID = 128;
 const MAX_CAN = 16;
 const MAX_CAN_CHARS = 32;
+// A hello's list of words (what a host can be asked, what rostr reads there) as stored: the server keeps them for
+// clients and gives a meaning to few, so it checks their shape only.
+const words = (v) => list(v).filter((c) => typeof c === 'string' && c.length <= MAX_CAN_CHARS).slice(0, MAX_CAN);
 // A node's host as stored (JSON text, null without a usable type): what the hello says of the system the node serves.
 function storedHost(h) {
   if (!isObject(h) || typeof h.type !== 'string' || !HOST_TYPE_RE.test(h.type)) return null;
   return JSON.stringify({
     type: h.type, id: typeof h.id === 'string' && h.id.length <= MAX_HOST_ID ? h.id : null,
-    can: list(h.can).filter((c) => typeof c === 'string' && c.length <= MAX_CAN_CHARS).slice(0, MAX_CAN),
-    describes: h.describes === 'host' ? 'host' : 'rostr', durable: h.durable === true,
+    can: words(h.can), describes: h.describes === 'host' ? 'host' : 'rostr', durable: h.durable === true, reads: words(h.reads),
   });
 }
 const str = (v) => (typeof v === 'string' && v ? v : null);
@@ -549,7 +551,7 @@ function nodesModel(ctx) {
       if (typeof given.reason === 'string') detail.reason = given.reason;
       const changed = c.state !== item.state;
       update.run(item.state, JSON.stringify(detail), nodeId, at, changed ? at : c.changed_at, c.id);
-      if (changed) event(`channel_${item.state}`, c.agent_id, { channel_id: c.id, type: c.type, from: c.state, to: item.state, reason: detail.reason ?? null });
+      if (changed) event(`channel_${item.state}`, c.agent_id, { channel_id: c.id, type: c.type, label: detail.label ?? null, from: c.state, to: item.state, reason: detail.reason ?? null });
     }
   }
 
