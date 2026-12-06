@@ -62,8 +62,11 @@ up() {
   local env="env = { XDG_CONFIG_HOME = \"$REAL_CONFIG\", XDG_STATE_HOME = \"$REAL_STATE\" }"
   cat >"$ROSTR_NODE_CONFIG" <<EOF
 token_file = "$DIR/node.token"
-herdr_session = "$SESSION"
 accepted_spaces = ["personal"]
+
+[host]
+type = "herdr"
+session = "$SESSION"
 
 [profiles.omp]
 argv = ["omp"]

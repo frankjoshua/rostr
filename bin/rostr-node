@@ -1,36 +1,53 @@
 #!/usr/bin/env node
 'use strict';
-const USAGE = `usage: rostr-node enroll <server-url> <node-id> [<token>] [--session <name>]
+const USAGE = `usage: rostr-node enroll <server-url> <node-id> [<token>] [--host <type>] [--config <file> | --session <name>]
          (the node token is read from standard input when it is left out or "-", which keeps it off the command line)
-       rostr-node run [--session <name>]   (the loop in the foreground; the herdr plugin normally starts it)
-One node per herdr session: --session names it (default: the session of HERDR_SOCKET_PATH for run, else default).`;
+       rostr-node run [--config <file> | --session <name>]   (the loop in the foreground; herdr's plugin normally starts it)
+One node per host, one config file per node: --config names it (default: ROSTR_NODE_CONFIG, else
+~/.config/rostr/node.toml). --host: the system the node serves (default herdr). --session <name>: the node of that
+herdr session, whose file is node.<name>.toml.`;
 const [cmd, ...args] = process.argv.slice(2);
 
 const usage = () => { console.error(USAGE); process.exit(2); };
-const at = args.indexOf('--session');
-let session;
-if (at >= 0) {
-  session = args[at + 1];
-  args.splice(at, 2);
-  try { require('../node/herdr').checkSession(session); } catch (e) { console.error(`rostr-node: --session: ${e.message}`); usage(); }
+const flag = (name) => {
+  const at = args.indexOf(`--${name}`);
+  if (at < 0) return undefined;
+  const [, value] = args.splice(at, 2);
+  if (value === undefined) usage();
+  return value;
+};
+const config = flag('config'), session = flag('session'), host = flag('host');
+if (config && session) usage();
+// --session is herdr's: the file of that session's node, which must say it serves that session.
+const herdr = () => require('../node/hosts/herdr/cli');
+if (session) {
+  try { herdr().checkSession(session); } catch (e) { console.error(`rostr-node: --session: ${e.message}`); usage(); }
 }
+const file = config ?? (session ? herdr().configFor(session) : undefined);
 
 if (cmd === 'enroll' && (args.length === 2 || args.length === 3)) {
   try {
     const fromStdin = args[2] === undefined || args[2] === '-';
     if (fromStdin && process.stdin.isTTY) console.error('node token (paste it, then Enter and Ctrl-D):');
     const token = fromStdin ? require('node:fs').readFileSync(0, 'utf8').trim() : args[2];
-    const { file, tokenFile } = require('../node/enroll').enroll({ server: args[0], nodeId: args[1], token, session });
-    console.log(`enrolled: wrote ${file} and ${tokenFile} (0600). Next: set accepted_spaces and [profiles.*] in ${file}.`);
+    const written = require('../node/enroll').enroll({
+      server: args[0], nodeId: args[1], token, file, host,
+      set: session && session !== 'default' ? { session } : {},
+    });
+    console.log(`enrolled: wrote ${written.file} and ${written.tokenFile} (0600). Next: set accepted_spaces and [profiles.*] in ${written.file}.`);
   } catch (e) {
     console.error(`rostr-node enroll: ${e.message}`);
     process.exit(1);
   }
-} else if (cmd === 'run' && args.length === 0) {
-  if (session) process.env.ROSTR_NODE_SESSION = session;
+} else if (cmd === 'run' && args.length === 0 && !host) {
+  const fail = (e) => { console.error(`rostr-node: ${e.message}`); process.exit(1); };
   try {
-    require('../node/loop').main();
-  } catch (e) { console.error(`rostr-node: ${e.message}`); process.exit(1); }
+    if (session) {
+      const served = require('../node/config').loadConfig(file).host;
+      if (served.type !== 'herdr' || served.session !== session) throw new Error(`${file} is not the config of herdr session "${session}"`);
+    }
+    require('../node/loop').main(file).catch(fail);
+  } catch (e) { fail(e); }
 } else {
   usage();
 }

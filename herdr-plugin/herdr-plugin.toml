@@ -5,16 +5,16 @@ min_herdr_version = "0.8.2"
 platforms = ["linux", "macos"]
 
 [[startup]]
-command = ["node", "../node/start.js"]
+command = ["node", "../node/hosts/herdr/startup.js"]
 
 [[actions]]
 id = "adopt"
 title = "rostr: adopt this pane as a registered agent"
 contexts = ["pane"]
-command = ["node", "../node/adopt.js"]
+command = ["node", "../node/hosts/herdr/adopt.js"]
 
 [[actions]]
 id = "reconcile"
 title = "rostr: reconcile now"
 contexts = ["workspace"]
-command = ["node", "../node/reconcile-now.js"]
+command = ["node", "../node/hosts/herdr/reconcile.js"]

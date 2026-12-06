@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   owner_id TEXT NOT NULL REFERENCES principals(id),
   ssh_target TEXT,
   versions TEXT NOT NULL DEFAULT '{}',
-  plugins TEXT NOT NULL DEFAULT '[]',
+  channel_types TEXT NOT NULL DEFAULT '[]',
+  host TEXT,
   profiles TEXT NOT NULL DEFAULT '[]',
   accepted_spaces TEXT NOT NULL DEFAULT '[]',
   conflicts TEXT NOT NULL DEFAULT '[]',
@@ -68,7 +69,6 @@ CREATE TABLE IF NOT EXISTS agents (
   name TEXT NOT NULL,
   kind TEXT NOT NULL,
   node_id TEXT NOT NULL REFERENCES nodes(id),
-  launcher TEXT NOT NULL DEFAULT 'herdr',
   profile TEXT NOT NULL,
   cwd TEXT NOT NULL,
   workspace_label TEXT,
@@ -83,13 +83,14 @@ CREATE TABLE IF NOT EXISTS agents (
   asleep_at TEXT,
   idle_since TEXT,
   sleep_reason TEXT,
-  sleep_terminal_id TEXT,
+  sleep_uid TEXT,
   last_wake_at TEXT,
   sleep_activity_at TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   principal_id TEXT NOT NULL REFERENCES principals(id),
   created_at TEXT NOT NULL,
   retired_at TEXT,
+  retired_cause TEXT,
   expires_at TEXT,
   reports_to TEXT REFERENCES principals(id)
 );
@@ -125,12 +126,12 @@ CREATE TABLE IF NOT EXISTS schedule_agents (
 CREATE INDEX IF NOT EXISTS schedule_agents_agent ON schedule_agents(agent_id);
 CREATE TABLE IF NOT EXISTS instances (
   node_id TEXT NOT NULL REFERENCES nodes(id),
-  pane_id TEXT NOT NULL,
-  address TEXT NOT NULL,
+  id TEXT NOT NULL,
+  uid TEXT,
   workspace_label TEXT,
   cwd TEXT,
   kind TEXT,
-  herdr_name TEXT,
+  name TEXT,
   status TEXT NOT NULL DEFAULT 'unknown',
   session_id TEXT,
   agent_id TEXT REFERENCES agents(id),
@@ -138,7 +139,7 @@ CREATE TABLE IF NOT EXISTS instances (
   links TEXT,
   tokens TEXT,
   inference TEXT,
-  PRIMARY KEY (node_id, pane_id)
+  PRIMARY KEY (node_id, id)
 );
 CREATE INDEX IF NOT EXISTS instances_agent ON instances(agent_id);
 CREATE TABLE IF NOT EXISTS channels (
@@ -200,6 +201,12 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
 `;
 
+// Columns renamed after a release (protocol 2: instances, not panes), renamed in place on open so every row stays.
+const RENAMED_COLUMNS = [['nodes', 'plugins', 'channel_types'], ['agents', 'sleep_terminal_id', 'sleep_uid'],
+  ['instances', 'pane_id', 'id'], ['instances', 'herdr_name', 'name']];
+// Columns dropped after a release, once the added columns that read them are filled.
+const DROPPED_COLUMNS = [['instances', 'address'], ['agents', 'launcher']];
+
 // Columns added after a release: CREATE TABLE IF NOT EXISTS leaves an older table as it was, so each is
 // added on open when missing. Nullable or with a constant default: SQLite allows that ALTER with foreign keys on.
 const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'], ['instances', 'links', 'TEXT'], ['instances', 'tokens', 'TEXT'],
@@ -210,7 +217,7 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
   ['agents', 'asleep_at', 'TEXT'],
   ['agents', 'idle_since', 'TEXT'],
   ['agents', 'sleep_reason', 'TEXT'],
-  ['agents', 'sleep_terminal_id', 'TEXT'],
+  ['agents', 'sleep_uid', 'TEXT'],
   ['agents', 'last_wake_at', 'TEXT'],
   ['agents', 'sleep_activity_at', 'TEXT', `UPDATE agents SET sleep_activity_at = (
     SELECT at FROM events WHERE agent_id = agents.id AND type = 'status_changed' AND (
@@ -218,20 +225,29 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
       OR (json_extract(data, '$.old') IN ('idle', 'working', 'blocked', 'done')
         AND json_extract(data, '$.new') IN ('idle', 'working', 'blocked', 'done')))
     ORDER BY seq DESC LIMIT 1)`],
-  ['nodes', 'may_sleep', 'INTEGER NOT NULL DEFAULT 0']];
+  ['nodes', 'may_sleep', 'INTEGER NOT NULL DEFAULT 0'],
+  ['nodes', 'host', 'TEXT'],
+  ['agents', 'retired_cause', 'TEXT'],
+  // Only a table from before protocol 2 lacks uid, and it still has address here.
+  ['instances', 'uid', 'TEXT', "UPDATE instances SET uid = json_extract(address, '$.terminal_id') WHERE json_type(address, '$.terminal_id') = 'text'"]];
 
 function openDb(path = ':memory:') {
   const db = new Database(path);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
+  const has = (table, column) => db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
+  for (const [table, from, to] of RENAMED_COLUMNS) {
+    if (has(table, from) && !has(table, to)) db.exec(`ALTER TABLE ${table} RENAME COLUMN ${from} TO ${to}`);
+  }
   for (const [table, column, type, backfill] of ADDED_COLUMNS) {
-    if (db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column)) continue;
+    if (has(table, column)) continue;
     db.transaction(() => {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
       if (backfill) db.exec(backfill);
     })();
   }
+  for (const [table, column] of DROPPED_COLUMNS) if (has(table, column)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
   return db;
 }
 

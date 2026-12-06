@@ -45,7 +45,7 @@ function connect(url, token, opts = {}) {
     });
   };
   const send = (f) => ws.send(JSON.stringify(f));
-  const hello = () => send({ type: 'hello', versions: { node: '0.2.0' }, plugins: ['herdr'], profiles: ['omp'], accepted_spaces: ['work'], ssh_target: null, last_revision: 0 });
+  const hello = (over = {}) => send({ type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch'], describes: 'rostr', durable: false }, versions: { node: '0.2.0' }, channel_types: ['herdr-pane'], profiles: ['omp'], accepted_spaces: ['work'], ssh_target: null, last_revision: 0, ...over });
   const opened = new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
   const closed = new Promise((resolve) => ws.once('close', (code) => resolve(code)));
   return { ws, frames, next, send, hello, opened, closed };
@@ -150,17 +150,17 @@ test('report updates instances and observed channels; a recorded session is push
   await node.next('desired');
   node.send({
     type: 'report',
-    instances: [{ pane_id: 'w25:p4', address: { herdr_session: 'default', socket_path: '/s', workspace_id: 'w25', pane_id: 'w25:p4', terminal_id: 't4' },
-      workspace_label: 'cio', cwd: '/a/cio', kind: 'omp', herdr_name: 'cio', status: 'working', session_id: 'S1', agent_id: a.id }],
+    instances: [{ id: 'w25:p4', uid: 't4',
+      workspace_label: 'cio', cwd: '/a/cio', kind: 'omp', name: 'cio', status: 'working', session_id: 'S1', agent_id: a.id }],
     conflicts: [],
     channels: [{ agent_id: a.id, type: 'herdr-pane', source: 'observed', config: { herdr_session: 'default', socket_path: '/s', pane_id: 'w25:p4', herdr_name: 'cio' },
       display: { text: 'pane w25:p4 on workstation', commands: { prompt: ['herdr', 'agent', 'prompt', 'cio', '<text>'], remote_prefix: ['ssh', 'alice@workstation'] } } }],
     sessions: [{ agent_id: a.id, session_id: 'S1' }],
-    results: [{ seq: 1, agent_id: a.id, type: 'launched', detail: { pane_id: 'w25:p4' } }],
+    results: [{ seq: 1, agent_id: a.id, type: 'launched', detail: { instance_id: 'w25:p4' } }],
   });
   const d = await node.next('desired');
   assert.equal(d.agents[0].session_id, 'S1');
-  assert.deepEqual(d.bindings, { [a.id]: { pane_id: 'w25:p4', terminal_id: 't4' } });
+  assert.deepEqual(d.bindings, { [a.id]: { instance_id: 'w25:p4', uid: 't4' } });
   const c = await s.call('GET', `/v1/agents/${a.id}/contact?type=herdr-pane`);
   assert.equal(c.status, 200);
   assert.equal(c.body.status, 'working');
@@ -189,7 +189,7 @@ test('policy and status changes push desired; journal activity affects sleep wit
   assert.equal(policy.sleep_after, '2s');
   assert.equal((await laptop.next('desired')).sleep_after, '2s');
 
-  const pane = { agent_id: a.id, pane_id: 'w1:p1', address: { terminal_id: 't1' }, kind: a.kind, cwd: a.cwd, focused: false, session_id: 'S1' };
+  const pane = { agent_id: a.id, id: 'w1:p1', uid: 't1', kind: a.kind, cwd: a.cwd, focused: false, session_id: 'S1' };
   let revision = policy.revision;
   const report = async (report_id, status, extra = {}, observation = {}) => {
     office.send({ type: 'report', report_id, revision, instances: [{ ...pane, status, ...observation }], ...extra });
@@ -217,11 +217,11 @@ test('policy and status changes push desired; journal activity affects sleep wit
   await report(6, 'done', {}, { session_mtime });
   assert.deepEqual(office.frames, []);
   now += 2000;
-  const sleep_request = { agent_id: a.id, pane_id: pane.pane_id, terminal_id: pane.address.terminal_id, sleep_after: '2s', revision: started.agents[0].revision };
+  const sleep_request = { agent_id: a.id, instance_id: pane.id, uid: pane.uid, sleep_after: '2s', revision: started.agents[0].revision };
   await report(7, 'done', { sleep_requests: [sleep_request] }, { session_mtime });
   const asleep = (await office.next('desired')).agents[0];
   assert.equal(asleep.idle_since, session_mtime);
-  assert.equal(asleep.sleep_terminal_id, 't1');
+  assert.equal(asleep.sleep_uid, 't1');
   const pending = (await s.call('GET', ref)).body.agent;
   assert.equal(pending.asleep_at, asleep.asleep_at);
   assert.equal(pending.status, 'done');
@@ -287,20 +287,20 @@ test('agent_changes push the node its new desired state: register (with its repo
   node.hello();
   let d = await node.next('desired');
   assert.deepEqual(d.agents.map((a) => a.reports_to), [null, null]);
-  const pane = { pane_id: 'w8:p1', address: {}, workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', herdr_name: 'cio-68', status: 'working', session_id: null, agent_id: null };
+  const pane = { id: 'w8:p1', workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', name: 'cio-68', status: 'working', session_id: null, agent_id: null };
   const report = (agentChanges) => node.send({ type: 'report', revision: d.revision, instances: [pane], conflicts: [], sessions: [], results: [], channels: [], agent_changes: agentChanges });
-  report([{ op: 'register', pane_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp', reports_to: lead.id }]);
+  report([{ op: 'register', instance_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp', reports_to: lead.id }]);
   d = await node.next('desired');
   const worker = d.agents.find((a) => a.name === 'CIO-68');
   assert.equal(worker.reports_to, lead.principal_id);
-  assert.deepEqual(d.bindings[worker.id], { pane_id: 'w8:p1' });
+  assert.deepEqual(d.bindings[worker.id], { instance_id: 'w8:p1' });
   report([{ op: 'link', agent_id: dev.id, reports_to: lead.id }]);
   d = await node.next('desired');
   assert.equal(d.agents.find((a) => a.id === dev.id).reports_to, lead.principal_id);
-  report([{ op: 'retire', agent_id: worker.id, checkout_path: '/w/a' }]);
+  report([{ op: 'retire', agent_id: worker.id, cause: 'owner', reason: 'worktree_removed', path: '/w/a' }]);
   d = await node.next('desired');
   assert.deepEqual(d.agents.map((a) => a.name).sort(), ['CIO', 'dev']);
-  report([{ op: 'retire', agent_id: worker.id, checkout_path: '/w/a' }]);   // resent, nothing changes: no push
+  report([{ op: 'retire', agent_id: worker.id, cause: 'owner', reason: 'worktree_removed', path: '/w/a' }]);   // resent, nothing changes: no push
   await sleep(150);
   assert.deepEqual(node.frames, []);
   node.ws.close();
@@ -316,7 +316,7 @@ test('expiration results retire through the normal desired push and durable repo
   node.hello();
   const before = await node.next('desired');
   assert.equal(before.agents[0].expires_at, expires_at);
-  const result = { seq: 1, agent_id: a.id, type: 'expired', detail: { expires_at, pane_id: null } };
+  const result = { seq: 1, agent_id: a.id, type: 'expired', detail: { expires_at, instance_id: null } };
   const report = (report_id) => ({ type: 'report', report_id, revision: before.revision, instances: [], conflicts: [],
     channels: [], sessions: [], results: [result] });
   node.send(report(1));
@@ -455,4 +455,59 @@ test('report acknowledgement follows committed usage; resending the absolute buc
     assert.equal(body.rows[0].output, 3);
   }
   node.ws.close();
+});
+
+test('a hello in another protocol gets an error telling to update rostr and a close; the node is not connected', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  for (const protocol of [1, 3, '2', undefined]) {
+    const old = connect(s.url, s.office.token);
+    await old.opened;
+    old.hello({ protocol, channel_types: ['old'] });
+    const error = await old.next('error');
+    assert.equal(error.error, 'protocol');
+    assert.match(error.detail, /protocol 2.*update rostr on this computer/);
+    assert.equal(await old.closed, 1008);
+    assert.equal(old.frames.some((f) => f.type === 'desired'), false);
+  }
+  const { node } = (await s.call('GET', `/v1/nodes/${s.office.id}`)).body;
+  assert.deepEqual([node.connected, node.last_seen_at, node.host, node.channel_types], [false, null, null, []]);
+  // a client refused every second until someone updates it leaves nothing in the log: it was never connected
+  const updated = connect(s.url, s.office.token);
+  await updated.opened;
+  updated.hello();
+  await updated.next('desired');
+  const log = () => s.db.prepare("SELECT type FROM events WHERE type IN ('node_connected', 'node_disconnected') ORDER BY seq").all().map((e) => e.type);
+  assert.deepEqual(log(), ['node_connected']);
+  // one that replaces a connected node and is refused did end that connection
+  const old = connect(s.url, s.office.token);
+  await old.opened;
+  old.hello({ protocol: 1 });
+  await old.closed;
+  await waitFor(() => log().length === 2);
+  assert.deepEqual(log(), ['node_connected', 'node_disconnected']);
+});
+
+test('GET /v1/nodes shows the host and channel types of the last hello; no host until one is said', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const shown = async () => Object.fromEntries((await s.call('GET', '/v1/nodes')).body.nodes.map((n) => [n.id, [n.host, n.channel_types]]));
+  assert.deepEqual(await shown(), { [s.office.id]: [null, []], [s.laptop.id]: [null, []] });
+  const office = connect(s.url, s.office.token);
+  const laptop = connect(s.url, s.laptop.token);
+  await Promise.all([office.opened, laptop.opened]);
+  office.hello({ channel_types: ['herdr-pane', 'buzz'] });
+  laptop.hello({ host: { type: 't3code', id: 'x'.repeat(129), can: ['describe', 7, 'y'.repeat(33), ...Array(20).fill('more')], describes: 'host', durable: true, extra: 1 } });
+  await Promise.all([office.next('desired'), laptop.next('desired')]);
+  assert.deepEqual(await shown(), {
+    [s.office.id]: [{ type: 'herdr', id: 'default', can: ['launch'], describes: 'rostr', durable: false }, ['herdr-pane', 'buzz']],
+    [s.laptop.id]: [{ type: 't3code', id: null, can: ['describe', ...Array(15).fill('more')], describes: 'host', durable: true }, ['herdr-pane']],
+  });
+  for (const host of [undefined, 'herdr', { type: 'Herdr' }, { id: 'default' }]) {
+    const again = connect(s.url, s.office.token);
+    await again.opened;
+    again.hello({ host });
+    await again.next('desired');
+    assert.equal((await shown())[s.office.id][0], null, JSON.stringify(host));
+  }
 });

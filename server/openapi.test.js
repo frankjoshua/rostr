@@ -100,7 +100,7 @@ test('inference schemas retain provider-only and unknown effort, constrain prove
     assert.equal(valid('Inference', { model: null, effort: { configured, level: 'high', source: 'omp-thinking', reported_at: null } }), true);
   }
   const event = { seq: 1, at: '2026-10-06T12:00:00.000Z', space_id: 'work', agent_id: 'agent', node_id: 'node', actor_id: 'node',
-    type: 'inference_changed', data: { old: null, new: observation, pane_id: 'w1:p1' } };
+    type: 'inference_changed', data: { old: null, new: observation, instance_id: 'w1:p1' } };
   assert.equal(valid('Event', event), true);
   assert.equal(valid('Event', { ...event, data: { ...event.data, filename: '/private/session' } }), false);
   assert.equal(valid('Event', { ...event, data: { old: null, new: observation } }), false);
@@ -110,27 +110,37 @@ test('expiration schemas cover explicit optional intent, cleanup results and ret
   const valid = (schema, body) => ajv.validate(`${SPEC_ID}${schemaOf(schema)}`, body);
   for (const expires_at of [null, '2026-11-15T12:00:00Z', '2026-11-15T14:00:00+02:00']) {
     assert.equal(valid('AgentPatch', { expires_at }), true);
-    assert.equal(valid('AdoptRequest', { node: 'node', pane_id: 'w1:p1', space: 'work', name: 'agent', profile: 'omp', expires_at }), true);
+    assert.equal(valid('AdoptRequest', { node: 'node', instance_id: 'w1:p1', space: 'work', name: 'agent', profile: 'omp', expires_at }), true);
   }
   for (const expires_at of [0, false, {}, 'soon', '2026-11-15', '2026-11-15T12:00:00']) {
     assert.equal(valid('AgentPatch', { expires_at }), false);
   }
-  const detail = { expires_at: '2026-11-15T12:00:00.000Z', pane_id: null };
+  const detail = { expires_at: '2026-11-15T12:00:00.000Z', instance_id: null };
   const result = { seq: 1, agent_id: 'agent', type: 'expired', detail };
   const report = (r) => ({ type: 'report', results: [r] });
   assert.equal(valid('NodeReport', report(result)), true);
-  assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, pane_id: 'w1:p1' } })), true);
+  assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, instance_id: 'w1:p1' } })), true);
   assert.equal(valid('NodeReport', report({ ...result, agent_id: null })), false);
   assert.equal(valid('NodeReport', report({ ...result, detail: {} })), false);
   assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, expires_at: null } })), false);
-  assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, pane_id: '' } })), false);
+  assert.equal(valid('NodeReport', report({ ...result, detail: { ...detail, instance_id: '' } })), false);
   assert.equal(valid('NodeReport', report({ ...result, type: 'expire_failed', detail: { ...detail, error: 'close failed' } })), true);
   const event = { seq: 1, at: detail.expires_at, space_id: 'work', node_id: 'node', agent_id: 'agent', actor_id: 'node',
-    type: 'agent_retired', data: { ...detail, by: 'node', reason: 'expired' } };
+    type: 'agent_retired', data: { ...detail, by: 'node', cause: 'deadline', reason: 'expired' } };
   assert.equal(valid('Event', event), true);
   assert.equal(valid('Event', { ...event, data: { ...event.data, expires_at: null } }), false);
   assert.equal(valid('Event', { ...event, data: { ...event.data, by: 'person' } }), false);
   assert.equal(valid('Event', { ...event, data: { by: 'node', reason: 'expired' } }), false);
+  assert.equal(valid('Event', { ...event, data: { ...event.data, cause: 'owner' } }), false);
+  const retire = (change) => ({ type: 'report', agent_changes: [{ op: 'retire', agent_id: 'agent', ...change }] });
+  assert.equal(valid('NodeReport', retire({ cause: 'owner', reason: 'closed', instance_id: 'w1:p1' })), true);
+  assert.equal(valid('NodeReport', retire({ cause: 'owner', reason: 'worktree_removed', path: '/w/a' })), true);
+  assert.equal(valid('NodeReport', retire({ cause: 'program', reason: 'exited', instance_id: 'w1:p1' })), true);
+  assert.equal(valid('NodeReport', retire({ cause: 'owner', reason: 'expired' })), false);
+  assert.equal(valid('NodeReport', retire({ cause: 'deadline', reason: 'closed' })), false);
+  assert.equal(valid('NodeReport', retire({ reason: 'closed', instance_id: 'w1:p1' })), false);
+  assert.equal(valid('NodeReport', retire({ cause: 'owner', reason: 'Closed' })), false);
+  assert.equal(valid('NodeReport', retire({ cause: 'owner', reason: 'worktree_removed', path: 'w/a' })), false);
 });
 
 test('sleep schemas distinguish a global policy, agent overrides, and node wake intents', () => {
@@ -146,7 +156,7 @@ test('sleep schemas distinguish a global policy, agent overrides, and node wake 
   ] });
   assert.equal(valid('NodeReport', wake('input')), true);
   assert.equal(valid('NodeReport', wake('operator')), false);
-  const observation = (fields) => ({ type: 'report', instances: [{ pane_id: 'w1:p1', ...fields }] });
+  const observation = (fields) => ({ type: 'report', instances: [{ id: 'w1:p1', ...fields }] });
   assert.equal(valid('NodeReport', observation({})), true);
   assert.equal(valid('NodeReport', observation({ session_mtime: '2026-11-30T00:00:00.000Z' })), true);
   assert.equal(valid('NodeReport', observation({ session_mtime: '2026-11-30' })), false);
@@ -334,10 +344,10 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal(unauthorized, 401);
   const node = connect(office.token);
   await node.opened;
-  node.send('NodeHello', { type: 'hello', versions: { node: '0.2.0', herdr: '0.8.2' }, plugins: ['herdr', 'herdr-pane', 'buzz'], profiles: ['claude', 'omp'],
+  node.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false }, versions: { node: '0.2.0', herdr: '0.8.2' }, channel_types: ['herdr-pane', 'buzz'], profiles: ['claude', 'omp'],
     accepted_spaces: ['work', 'personal'], may_sleep: true, ssh_target: 'alice@workstation', last_revision: 0 });
   assert.equal((await node.next('desired')).agents.length, 3);
-  const address = (pane) => ({ herdr_session: 'default', socket_path: '/run/herdr.sock', workspace_id: 'w1', pane_id: pane, terminal_id: `t-${pane}` });
+  const uid = (id) => `t-${id}`;
   const paneConfig = { herdr_session: 'default', socket_path: '/run/herdr.sock', pane_id: 'w1:p1', herdr_name: 'reviewer' };
   const web = 'https://workstation.example.net:7317/?pane=w1%3Ap1';
   // 120 supplementary-plane glyphs: 240 UTF-16 units, 120 code points, within the schema's maxLength
@@ -349,23 +359,23 @@ test('responses conform to openapi.yaml', async (t) => {
   const report = (o = {}) => ({
     type: 'report',
     instances: [
-      { pane_id: 'w1:p1', address: address('w1:p1'), workspace_label: 'app', cwd: '/home/alice/src/app', kind: 'claude', herdr_name: 'reviewer',
+      { id: 'w1:p1', uid: uid('w1:p1'), workspace_label: 'app', cwd: '/home/alice/src/app', kind: 'claude', name: 'reviewer',
         status: 'working', session_id: 'S1', agent_id: reviewer.id, links: { web }, tokens, inference },
-      { pane_id: 'w1:p2', address: address('w1:p2'), workspace_label: null, cwd: '/home/alice/src/other', kind: 'omp', herdr_name: 'other',
+      { id: 'w1:p2', uid: uid('w1:p2'), workspace_label: null, cwd: '/home/alice/src/other', kind: 'omp', name: 'other',
         status: 'idle', session_id: 'S2', agent_id: null },
     ],
-    conflicts: [{ agent_id: twin.id, pane_ids: ['w2:p1', 'w2:p2'] }],
+    conflicts: [{ agent_id: twin.id, instance_ids: ['w2:p1', 'w2:p2'] }],
     channels: [{ agent_id: reviewer.id, type: 'herdr-pane', source: 'observed', config: paneConfig,
       display: { text: 'pane w1:p1 on workstation', commands: { prompt: ['herdr', 'agent', 'prompt', 'reviewer', '<text>'], remote_prefix: ['ssh', 'alice@workstation'] } } }],
     sessions: [{ agent_id: reviewer.id, session_id: 'S1' }],
     channel_changes: [],
-    results: [{ seq: 1, agent_id: reviewer.id, type: 'launched', detail: { pane_id: 'w1:p1' } },
+    results: [{ seq: 1, agent_id: reviewer.id, type: 'launched', detail: { instance_id: 'w1:p1' } },
       { seq: 2, agent_id: twin.id, type: 'launch_refused', detail: { reason: 'already in two panes' } }],
     ...o,
   });
   node.send('NodeReport', report());
   const desired = await node.next('desired');                         // the recorded session is pushed back
-  assert.deepEqual(desired.bindings, { [reviewer.id]: { pane_id: 'w1:p1', terminal_id: 't-w1:p1' } });
+  assert.deepEqual(desired.bindings, { [reviewer.id]: { instance_id: 'w1:p1', uid: 't-w1:p1' } });
   node.send('NodeAck', { type: 'ack', revision: desired.revision });
 
   // -- reads with a populated registry
@@ -394,7 +404,7 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual(changedView.inference, providerOnly);
   const inferenceEvents = (await expect(200, 'GET', '/v1/events', { query: `?agent=reviewer&since=${beforeInference}` })).events;
   assert.deepEqual(inferenceEvents.filter((e) => e.type === 'inference_changed').map((e) => e.data),
-    [{ old: inference, new: providerOnly, pane_id: 'w1:p1' }]);
+    [{ old: inference, new: providerOnly, instance_id: 'w1:p1' }]);
   for (const event of inferenceEvents) validate(schemaOf('Event'), event, 'inference change over node WebSocket');
   node.send('NodeReport', report());
   await waitFor(() => db.prepare("SELECT COUNT(*) n FROM events WHERE seq > ? AND type = 'inference_changed'").get(beforeInference).n === 2);
@@ -414,7 +424,9 @@ test('responses conform to openapi.yaml', async (t) => {
   const nodes = (await expect(200, 'GET', '/v1/nodes')).nodes;
   assert.deepEqual(nodes.map((n) => [n.name, n.may_sleep]), [['laptop', false], ['workstation', true]]);
   const officeNode = (await expect(200, 'GET', '/v1/nodes/{id}', { params: { id: office.id } })).node;
-  assert.deepEqual(officeNode.untracked.map((u) => u.pane_id), ['w1:p2']);
+  assert.deepEqual(officeNode.untracked.map((u) => u.instance_id), ['w1:p2']);
+  assert.deepEqual([officeNode.host, officeNode.channel_types], [{ type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false }, ['herdr-pane', 'buzz']]);
+  assert.deepEqual(nodes.map((n) => [n.name, n.host?.type ?? null]), [['laptop', null], ['workstation', 'herdr']]);
   assert.equal(officeNode.conflicts.length, 1);
   await expect(404, 'GET', '/v1/nodes/{id}', { params: { id: 'nope' } });
 
@@ -471,12 +483,12 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(200, 'GET', '/metrics', { token: null });
 
   // -- adopt the untracked pane
-  const adopted = (await expect(201, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w1:p2', space: 'work',
+  const adopted = (await expect(201, 'POST', '/v1/agents/adopt', { body: { node: office.id, instance_id: 'w1:p2', space: 'work',
     name: 'other', profile: 'omp', expires_at: '2099-11-16T00:00:00Z' } })).agent;
   assert.equal(adopted.expires_at, '2099-11-16T00:00:00.000Z');
   assert.equal(adopted.session_id, 'S2');
-  await expect(409, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w1:p2', space: 'work', name: 'other', profile: 'omp' } });
-  await expect(404, 'POST', '/v1/agents/adopt', { body: { node: office.id, pane_id: 'w9:p9', space: 'work', name: 'ghost', profile: 'omp' } });
+  await expect(409, 'POST', '/v1/agents/adopt', { body: { node: office.id, instance_id: 'w1:p2', space: 'work', name: 'other', profile: 'omp' } });
+  await expect(404, 'POST', '/v1/agents/adopt', { body: { node: office.id, instance_id: 'w9:p9', space: 'work', name: 'ghost', profile: 'omp' } });
 
   // -- edits
   await expect(200, 'PATCH', '/v1/agents/{ref}', { params: { ref: 'reviewer' }, body: { notes: 'reviews pull requests', tags: ['review', 'ci'] } });
@@ -574,16 +586,16 @@ test('responses conform to openapi.yaml', async (t) => {
   // -- registered agents: a report registers an untracked worktree pane (reporting to reviewer) and one in a plain folder (no
   // manager), links `other`, then retires the worker (worktree removed) and the other one (pane closed by hand)
   const worktree = '/home/alice/src/app-wt/CTO-68';
-  const workerPane = { pane_id: 'w3:p1', address: address('w3:p1'), workspace_label: 'CTO-68', cwd: worktree, kind: 'omp', herdr_name: 'cto-68',
+  const workerPane = { id: 'w3:p1', uid: uid('w3:p1'), workspace_label: 'CTO-68', cwd: worktree, kind: 'omp', name: 'cto-68',
     status: 'working', session_id: 'S9', agent_id: null };
-  const notesPane = { pane_id: 'w4:p1', address: address('w4:p1'), workspace_label: 'notes', cwd: '/home/alice/notes', kind: 'omp', herdr_name: null,
+  const notesPane = { id: 'w4:p1', uid: uid('w4:p1'), workspace_label: 'notes', cwd: '/home/alice/notes', kind: 'omp', name: null,
     status: 'idle', session_id: null, agent_id: null };
   const agentNamed = (name) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name);
   const revision = db.prepare('SELECT MAX(revision) r FROM agents WHERE node_id = ?').get(office.id).r; // the desired state the node has
   node.send('NodeReport', report({ sessions: [], results: [], revision, instances: [...report().instances, workerPane, notesPane], agent_changes: [
-    { op: 'register', pane_id: 'w3:p1', name: 'CTO-68', space: 'work', kind: 'omp', cwd: worktree, profile: 'omp', workspace_label: 'CTO-68',
+    { op: 'register', instance_id: 'w3:p1', name: 'CTO-68', space: 'work', kind: 'omp', cwd: worktree, profile: 'omp', workspace_label: 'CTO-68',
       session_id: 'S9', reports_to: reviewer.id },
-    { op: 'register', pane_id: 'w4:p1', name: 'notes', space: 'work', kind: 'omp', cwd: '/home/alice/notes', profile: 'omp', workspace_label: 'notes',
+    { op: 'register', instance_id: 'w4:p1', name: 'notes', space: 'work', kind: 'omp', cwd: '/home/alice/notes', profile: 'omp', workspace_label: 'notes',
       session_id: null, reports_to: null },
     { op: 'link', agent_id: adopted.id, reports_to: reviewer.id },
   ] }));
@@ -592,20 +604,20 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual([worker.reports_to.name, worker.cwd], ['reviewer', worktree]);
   assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: 'notes' } })).agent.reports_to, null);
   assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: adopted.id } })).agent.reports_to.agent_id, reviewer.id);
-  node.send('NodeReport', report({ sessions: [], results: [], agent_changes: [{ op: 'retire', agent_id: worker.id, checkout_path: worktree },
-    { op: 'retire', agent_id: agentNamed('notes').id, reason: 'pane_closed', pane_id: 'w4:p1' }] }));
+  node.send('NodeReport', report({ sessions: [], results: [], agent_changes: [{ op: 'retire', agent_id: worker.id, cause: 'owner', reason: 'worktree_removed', path: worktree },
+    { op: 'retire', agent_id: agentNamed('notes').id, cause: 'owner', reason: 'closed', instance_id: 'w4:p1' }] }));
   await waitFor(() => agentNamed('CTO-68').retired_at && agentNamed('notes').retired_at);
 
   // -- explicit expiration: failed cleanup stays live, successful cleanup uses the normal durable ACK flow
   const deadline = '2020-01-01T00:00:00.000Z';
   const expiring = (await expect(201, 'POST', '/v1/agents', { body: agentBody({ name: 'expiring', expires_at: deadline }) })).agent;
   node.send('NodeReport', report({ sessions: [], report_id: 1, results: [
-    { seq: 3, agent_id: expiring.id, type: 'expire_failed', detail: { expires_at: deadline, pane_id: null, error: 'cleanup failed' } },
+    { seq: 3, agent_id: expiring.id, type: 'expire_failed', detail: { expires_at: deadline, instance_id: null, error: 'cleanup failed' } },
   ] }));
   assert.equal((await node.next('report_ack')).report_id, 1);
   assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: expiring.id } })).agent.retired_at, null);
   node.send('NodeReport', report({ sessions: [], report_id: 2, results: [
-    { seq: 4, agent_id: expiring.id, type: 'expired', detail: { expires_at: deadline, pane_id: null } },
+    { seq: 4, agent_id: expiring.id, type: 'expired', detail: { expires_at: deadline, instance_id: null } },
   ] }));
   assert.equal((await node.next('report_ack')).report_id, 2);
   assert.equal((await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: expiring.id } })).agent.status, 'retired');
@@ -626,9 +638,9 @@ test('responses conform to openapi.yaml', async (t) => {
   const agentPath = '/v1/agents/{ref}';
   const edited = (await expect(200, 'PATCH', agentPath, { params, body: { notes: 'Keep my override' } })).agent;
   assert.equal(edited.sleep_after, '1s');
-  const pane_id = 'w5:p1';
-  const instance = { agent_id: sleeper.id, pane_id, address: address(pane_id), kind: 'omp', cwd: sleeper.cwd,
-    status: 'idle', focused: false, session_id: 'sleep-session', herdr_name: 'sleeper' };
+  const instance_id = 'w5:p1';
+  const instance = { agent_id: sleeper.id, id: instance_id, uid: uid(instance_id), kind: 'omp', cwd: sleeper.cwd,
+    status: 'idle', focused: false, session_id: 'sleep-session', name: 'sleeper' };
   clockOffset = 2000;
   const instances = [...report().instances, instance];
   node.send('NodeReport', report({ instances, report_id: 3, sessions: [{ agent_id: sleeper.id, session_id: instance.session_id }], results: [] }));
@@ -636,16 +648,16 @@ test('responses conform to openapi.yaml', async (t) => {
   const ready = model.desiredFor(office.id);
   const sleeperRevision = ready.agents.find((a) => a.id === sleeper.id).revision;
   node.send('NodeReport', report({ instances, report_id: 4, revision: ready.revision, sessions: [], results: [], sleep_requests: [
-    { agent_id: sleeper.id, pane_id, terminal_id: instance.address.terminal_id, revision: sleeperRevision, sleep_after: '1s' },
+    { agent_id: sleeper.id, instance_id, uid: instance.uid, revision: sleeperRevision, sleep_after: '1s' },
   ] }));
   assert.equal((await node.next('report_ack')).report_id, 4);
   await waitFor(() => node.frames.some((f) => f.type === 'desired' && f.sleep_after === '60s' &&
-    f.agents.some((a) => a.id === sleeper.id && a.asleep_at && a.sleep_terminal_id === instance.address.terminal_id)));
+    f.agents.some((a) => a.id === sleeper.id && a.asleep_at && a.sleep_uid === instance.uid)));
   const pending = (await expect(200, 'GET', agentPath, { params })).agent;
   assert.equal(pending.status, 'idle');
   assert.ok(pending.asleep_at);
   assert.deepEqual((await expect(200, 'GET', '/v1/agents', { query: '?status=asleep' })).agents, []);
-  const screen = { ...instance, status: 'asleep', kind: null, session_id: null, herdr_name: null };
+  const screen = { ...instance, status: 'asleep', kind: null, session_id: null, name: null };
   node.send('NodeReport', report({ instances: [...report().instances, screen], report_id: 5, sessions: [], results: [] }));
   assert.equal((await node.next('report_ack')).report_id, 5);
   const sleeping = (await expect(200, 'GET', '/v1/agents', { query: '?status=asleep' })).agents;

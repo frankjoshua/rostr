@@ -11,12 +11,14 @@ function sessionMtime(sessionId, now, stat = fs.statSync) {
   } catch { return null; }
 }
 
+// When each bound omp agent's session file was last written (session_mtime): activity a status change does not
+// show. omp's session id is its session file, on a host whose session ids are the agent programs' own.
 function observeSessionActivity(observed, bindings, agents, now) {
-  const omp = new Map(agents.filter((a) => a.kind === 'omp' && a.session_id).map((a) => [bindings[a.id]?.pane_id, a.session_id]));
-  for (const pane of observed) {
-    if (pane.kind !== 'omp' || !pane.session_id || pane.session_id !== omp.get(pane.pane_id)) continue;
-    const mtime = sessionMtime(pane.session_id, now);
-    if (mtime) pane.session_mtime = mtime;
+  const omp = new Map(agents.filter((a) => a.kind === 'omp' && a.session_id).map((a) => [bindings[a.id]?.instance_id, a.session_id]));
+  for (const inst of observed) {
+    if (inst.kind !== 'omp' || !inst.session_id || inst.session_id !== omp.get(inst.id)) continue;
+    const mtime = sessionMtime(inst.session_id, now);
+    if (mtime) inst.session_mtime = mtime;
   }
 }
 

@@ -189,8 +189,8 @@ rostr agents
 rostr contact reviewer
 ```
 
-Agents already running in herdr can be adopted instead: `rostr adopt --node <id> --pane w3:p1 --space work
---name reviewer --profile claude`. (The herdr action *rostr: adopt this pane* does the same when
+Agents already running in herdr can be adopted instead: `rostr adopt --node <id> --instance w3:p1 --space work
+--name reviewer --profile claude` (the instance is the pane's id). (The herdr action *rostr: adopt this pane* does the same when
 `ROSTR_TOKEN` is set in herdr's environment.) With `[register]` in the computer's `node.toml`, the client does
 this by itself for every agent it sees running, once you have placed one agent of the target space on that
 computer.
@@ -425,12 +425,13 @@ rostr agent edit reviewer --artifacts '[]'
 `agent_retired`, `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
 `session_recorded`), channels (`channel_*`, `address_changed`), what nodes saw (`status_changed`,
 `conflict`, `untracked_seen`, `launched`, `resumed`, `launch_failed`, `launch_refused`, `renamed`,
-`relabeled`, `exited`, `links_changed` and `tokens_changed` with `{old, new, pane_id}`), nodes (`node_*`) and access
+`relabeled`, `exited`, `links_changed` and `tokens_changed` with `{old, new, instance_id}`), nodes (`node_*`) and access
 (`principal_created`, `credential_*`, `grant_*`). What a node did by itself carries `by: "node"` and a `reason`:
 `adopted` with `seen` (an agent it saw running) or
-`worktree` (a worktree's agent, with its manager); `agent_retired` with `pane_closed` (its pane closed by hand,
-with `pane_id`), `exited` (its program ended in `pane_id`, `relaunch_on_exit` false) or `worktree_removed` (with
-`checkout_path`).
+`worktree` (a worktree's agent, with its manager); `agent_retired` with a `cause` as well: `owner` with `closed`
+(its pane closed by hand, with `instance_id`) or `worktree_removed` (with `path`), `program` with `exited` (its
+program ended in `instance_id`, `relaunch_on_exit` false), `deadline` with `expired`. An instance is the place an
+agent runs in on its computer: in herdr a pane, and `instance_id` its pane id.
 
 `GET /v1/events` pages forward from `since`, oldest first; repeat with `since=<next>` until `next` stops
 changing. `order=desc` returns the newest first instead (`next` is still the highest seq returned, or `since`
@@ -684,11 +685,16 @@ enroll`; launch profiles and channel settings never leave the computer):
 ```toml
 server = "https://rostr.example.net"
 node_id = "…"
-token_file = "~/.config/rostr/node.token"
+token_file = "~/.config/rostr/node.token"   # optional: the default is beside this file, node.toml → node.token
 ssh_target = "alice@workstation"     # optional: contact commands for other computers start with ssh
-herdr_session = "default"            # the file's session (node.work2.toml: "work2", the default there)
 accepted_spaces = ["personal", "work"]
 may_sleep = false                    # optional: true for a computer that sleeps (a laptop), see Monitoring
+
+[host]                               # the system this node serves
+type = "herdr"
+session = "default"                  # optional: the herdr session (node.work2.toml: "work2")
+label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'   # optional: a worktree label whose group 1 names the agent it reports to
+repo = true                          # optional: a worktree of a registered agent's repo reports to that agent
 
 [profiles.claude]
 argv = ["claude"]
@@ -708,8 +714,8 @@ cache_write = 3.75
 [register]                           # optional: register every agent this node sees in herdr
 space = "personal"                   # space for an agent with no manager (one of accepted_spaces)
 profiles = { omp = "omp", claude = "claude" }  # profile a registered agent is relaunched with, per kind
-label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'   # optional: a worktree label whose group 1 names the agent it reports to
-repo = true                          # optional: a worktree of a registered agent's repo reports to that agent
+[register.paths]                     # optional: another space for agents in a folder (the longest match wins)
+"/home/alice/work" = "work"
 
 [links]                              # optional: links shown on each agent, filled for its pane
 web = "https://workstation.example.net:7317/?pane={pane_id}"
@@ -745,16 +751,16 @@ bound to its pane, with `relaunch_on_exit` false: it is relaunched after herdr r
 when you quit it (see Program exits below). Its name
 is the pane's herdr agent name, else its workspace label, else its folder's name; the server takes the first
 free `name`, `name-2`, `name-3`, … in the space, so two agents in one folder (with or without sessions) become
-`name` and `name-2`. It goes into `space`, reporting to no one, except in a herdr linked worktree (`herdr
-worktree create`) whose workspace label matches `label`: there it reports to the agent named by the
-pattern's first group (matched case-insensitively among this node's agents; none or several → no manager) and
-joins that agent's space; with `repo = true`, a worktree no `label` match resolves reports to the one agent of
-this node whose folder is the repo's main checkout. A kind without a `profiles` entry is skipped. The server
+`name` and `name-2`. It goes into `space` (or the space `[register.paths]` names for its folder), reporting to no
+one, except in a herdr linked worktree (`herdr worktree create`) whose workspace label matches `[host] label`:
+there it reports to the agent named by the pattern's first group (matched case-insensitively among this node's
+agents; none or several → no manager) and joins that agent's space; with `[host] repo = true`, a worktree no
+`label` match resolves reports to the one agent of this node whose folder is the repo's main checkout. A kind without a `profiles` entry is skipped. The server
 registers only into a space this computer accepts where it already runs an agent an operator placed, so it
 registers nothing until you have added one agent of `space` to the computer yourself. An agent already running in
 a worktree gets its manager link only while it reports to no one; the node never overwrites or clears a link. An
 agent you retire (or move to another computer) while it runs keeps its pane and is not registered again while it
-runs there (`released-panes.json` in the state directory); a new agent started in that pane later is. Likewise an
+runs there (`released.json` in the state directory); a new agent started in that pane later is. Likewise an
 agent retired because its program ended leaves a plain shell, which is not registered; start the program there
 again and it is registered as a new agent.
 
@@ -762,18 +768,18 @@ Hand closes: closing an agent's pane or workspace by hand while herdr runs (`her
 close`, the close key in herdr's UI) retires that agent and it is not relaunched. The client calls it a hand close
 when a pane it saw bound to the agent during this run is gone from two looks 3 s apart while herdr answers,
 and herdr announced no exit for it; the agent stays out of reconcile from the first look and its pending retire
-lives in `closed-panes.json` in the state directory until the server confirms it.
+lives in `ended.json` in the state directory until the server confirms it.
 
 Program exits: an agent with `relaunch_on_exit` false (every agent the node registered) that this run of the
 client saw running in its pane is retired when its program ends: the pane shows no agent any more (you quit it)
 or is gone with `pane.exited` announced (its shell died), still so at a second look 3 s later while herdr answers.
-It gets no 20 s hold and is never relaunched; its pending retire lives in `exited-agents.json` until the server
+It gets no 20 s hold and is never relaunched; its pending retire lives in `ended.json` until the server
 confirms it (dropped if someone turns `relaunch_on_exit` back on first). Everything else brings the agent back:
 the exit of an agent with `relaunch_on_exit` true (the pane stays, or herdr announces `pane.exited`), a herdr stop,
 kill or restart (herdr refuses requests while stopping, and its event socket closing ends the client), and any pane
 that ended or disappeared while the client was not running. When herdr reports a worktree removed (`herdr worktree
 remove`), the node has its agents retired and never relaunches them (the removed paths live in
-`removed-worktrees.json` until no agent is in them, at most 7 days).
+`removed-paths.json` until no agent is in them, at most 7 days).
 
 ## Development
 

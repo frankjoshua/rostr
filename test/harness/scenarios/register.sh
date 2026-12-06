@@ -11,12 +11,11 @@ set -euo pipefail
 
 say "setup: a manager CTO, an agent ops, a git repo with an agent lead in its main checkout, [register] in node.toml"
 setup personal
+host_keys "label = '^([A-Za-z][A-Za-z_]*)-[0-9]+\$'" 'repo = true'   # how this herdr tells whose worker a worktree's agent is
 cat >>"$HOME/.config/rostr/node.toml" <<'EOF'
 
 [register]
 space = "personal"
-label = '^([A-Za-z][A-Za-z_]*)-[0-9]+$'
-repo = true
 profiles = { omp = "omp", claude = "cl" }
 EOF
 MGR=$(agent CTO omp omp "$TMP/agents/CTO")
@@ -44,7 +43,7 @@ W7=$(agent_field CTO-7 id)
 [ "$(reports_to "$W7")" = "$MGR" ] || fail "CTO-7 reports to $(agent_field "$W7" reports_to)"
 api GET "/v1/agents/$W7" | jq -e '.agent | .kind=="omp" and .profile=="omp" and .space_slug=="personal" and .workspace_label=="CTO-7"' >/dev/null \
   || fail "CTO-7 row: $(api GET "/v1/agents/$W7" | jq -c .agent)"
-events "$W7" | jq -e --arg p "$P7" 'any(.events[]; .type=="adopted" and .data.reason=="worktree" and .data.by=="node" and .data.pane_id==$p)' >/dev/null \
+events "$W7" | jq -e --arg p "$P7" 'any(.events[]; .type=="adopted" and .data.reason=="worktree" and .data.by=="node" and .data.instance_id==$p)' >/dev/null \
   || fail "no adopted event with reason worktree"
 [ "$(node_links "$W7")" = 1 ] || fail "CTO-7: expected one reports_to_changed by the node"
 wait_eq "CTO-7 bound to its pane" 30 "$P7" contact_pane "$W7"
@@ -88,14 +87,14 @@ say "4. herdr worktree remove: the worker is retired and not relaunched; its sib
 WS=$(herdr agent get cto-7 | jq -r .result.agent.workspace_id)
 herdr worktree remove --workspace "$WS" --force >/dev/null
 wait_eq "CTO-7 retired" 30 retired agent_field "$W7" status
-events "$W7" | jq -e --arg d "$D7" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.reason=="worktree_removed" and .data.checkout_path==$d)' >/dev/null \
+events "$W7" | jq -e --arg d "$D7" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.cause=="owner" and .data.reason=="worktree_removed" and .data.path==$d)' >/dev/null \
   || fail "no agent_retired event with reason worktree_removed"
 N=$(wc -l <"$FAKE/launches.log")
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
 settle
 herdr agent get cto-7 >/dev/null 2>&1 && fail "the retired worker was relaunched"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the removal: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
-wait_eq "the removed path is forgotten once no agent is in it" 30 0 jq length "$STATE/removed-worktrees.json"
+wait_eq "the removed path is forgotten once no agent is in it" 30 0 jq length "$STATE/removed-paths.json"
 herdr agent get side >/dev/null || fail "side went away with CTO-7's worktree"
 [ "$(agent_field "$SIDE" status)" != retired ] || fail "side retired"
 
@@ -124,7 +123,7 @@ wait_eq "notes registered" 30 "$TMP/plain/notes" agent_field notes cwd
 NOTES=$(agent_field notes id)
 api GET "/v1/agents/$NOTES" | jq -e '.agent | .space_slug=="personal" and .reports_to==null and .kind=="omp" and .profile=="omp" and .workspace_label=="notes"' >/dev/null \
   || fail "notes row: $(api GET "/v1/agents/$NOTES" | jq -c .agent)"
-events "$NOTES" | jq -e --arg p "$PN" 'any(.events[]; .type=="adopted" and .data.reason=="seen" and .data.by=="node" and .data.pane_id==$p)' >/dev/null \
+events "$NOTES" | jq -e --arg p "$PN" 'any(.events[]; .type=="adopted" and .data.reason=="seen" and .data.by=="node" and .data.instance_id==$p)' >/dev/null \
   || fail "no adopted event with reason seen"
 [ "$(count_events "$NOTES" reports_to_changed)" = 0 ] || fail "notes got a reports_to"
 wait_eq "notes bound to its pane" 30 "$PN" contact_pane "$NOTES"

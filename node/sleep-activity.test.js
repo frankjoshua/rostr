@@ -32,12 +32,12 @@ test('only the bound omp journal is reported and a future file mtime cannot over
   fs.writeFileSync(session, 'journal\n');
   fs.utimesSync(session, 2, 3);
   const panes = [
-    { pane_id: 'w1:p1', kind: 'omp', session_id: session },
-    { pane_id: 'w2:p1', kind: 'omp', session_id: session },
-    { pane_id: 'w3:p1', kind: 'omp', session_id: `${session}-another` },
+    { id: 'w1:p1', kind: 'omp', session_id: session },
+    { id: 'w2:p1', kind: 'omp', session_id: session },
+    { id: 'w3:p1', kind: 'omp', session_id: `${session}-another` },
   ];
   const desired = ['a', 'b'].map((id) => ({ id, kind: 'omp', session_id: session }));
-  observeSessionActivity(panes, { a: { pane_id: 'w1:p1' }, b: { pane_id: 'w3:p1' } }, desired, now);
+  observeSessionActivity(panes, { a: { instance_id: 'w1:p1' }, b: { instance_id: 'w3:p1' } }, desired, now);
   assert.deepEqual(panes.map((p) => p.session_mtime), [new Date(3000).toISOString(), undefined, undefined]);
   fs.utimesSync(session, 2, 20);
   assert.equal(sessionMtime(session, now), new Date(now).toISOString());

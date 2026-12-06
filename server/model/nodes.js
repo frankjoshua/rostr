@@ -28,6 +28,20 @@ const MAX_VERSIONS = 16;
 const MAX_VERSION_CHARS = 64;
 const parse = (s) => (s == null ? null : JSON.parse(s));
 const list = (v) => (Array.isArray(v) ? v : []);
+const HOST_TYPE_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const RETIRE_REASON_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const MAX_HOST_ID = 128;
+const MAX_CAN = 16;
+const MAX_CAN_CHARS = 32;
+// A node's host as stored (JSON text, null without a usable type): what the hello says of the system the node serves.
+function storedHost(h) {
+  if (!isObject(h) || typeof h.type !== 'string' || !HOST_TYPE_RE.test(h.type)) return null;
+  return JSON.stringify({
+    type: h.type, id: typeof h.id === 'string' && h.id.length <= MAX_HOST_ID ? h.id : null,
+    can: list(h.can).filter((c) => typeof c === 'string' && c.length <= MAX_CAN_CHARS).slice(0, MAX_CAN),
+    describes: h.describes === 'host' ? 'host' : 'rostr', durable: h.durable === true,
+  });
+}
 const str = (v) => (typeof v === 'string' && v ? v : null);
 
 function sessionMtime(value, at) {
@@ -138,19 +152,21 @@ function nodesModel(ctx) {
     const spaceIds = list(hello.accepted_spaces).map((slug) => m.spaceRow(String(slug))?.id).filter(Boolean);
     const versions = storedVersions(hello.versions);
     m.tx(() => {
-      db.prepare(`UPDATE nodes SET connected = 1, last_seen_at = ?, versions = ?, plugins = ?, profiles = ?, accepted_spaces = ?, may_sleep = ?,
-        ssh_target = COALESCE(?, ssh_target) WHERE id = ?`).run(now(), JSON.stringify(versions), JSON.stringify(list(hello.plugins).map(String)),
+      db.prepare(`UPDATE nodes SET connected = 1, last_seen_at = ?, versions = ?, host = ?, channel_types = ?, profiles = ?, accepted_spaces = ?, may_sleep = ?,
+        ssh_target = COALESCE(?, ssh_target) WHERE id = ?`).run(now(), JSON.stringify(versions), storedHost(hello.host), JSON.stringify(list(hello.channel_types).map(String)),
         JSON.stringify(list(hello.profiles).map(String)), JSON.stringify(spaceIds), hello.may_sleep === true ? 1 : 0, str(hello.ssh_target), nodeId);
-      // A hello alone cannot confirm that a pane kept its foreground program across a reconnect.
-      db.prepare("UPDATE channels SET verified_at = NULL WHERE node_id = ? AND source = 'observed' AND type = 'herdr-pane'").run(nodeId);
+      // A hello alone cannot confirm that an instance kept its foreground program across a reconnect.
+      db.prepare("UPDATE channels SET verified_at = NULL WHERE node_id = ? AND source = 'observed'").run(nodeId);
       m.append({ type: 'node_connected', actor_id: nodeId, node_id: nodeId,
         data: { versions, last_revision: Number.isSafeInteger(hello.last_revision) ? hello.last_revision : null } });
     });
   }
 
+  // A node that was connected (it said a hello this server took). A socket that closes without one, refused for its
+  // protocol and redialling every second, was never connected and is not logged as leaving.
   function nodeDisconnected(nodeId) {
     m.tx(() => {
-      db.prepare('UPDATE nodes SET connected = 0 WHERE id = ?').run(nodeId);
+      if (!db.prepare('UPDATE nodes SET connected = 0 WHERE id = ? AND connected = 1').run(nodeId).changes) return;
       m.append({ type: 'node_disconnected', actor_id: nodeId, node_id: nodeId, data: {} });
     });
   }
@@ -166,15 +182,14 @@ function nodesModel(ctx) {
     const rows = liveAgentsOn(nodeId);
     const ids = new Set(rows.map((r) => r.id));
     const bindings = {};
-    for (const i of db.prepare(`SELECT agent_id, pane_id, json_extract(address, '$.terminal_id') terminal_id FROM instances
-      WHERE node_id = ? AND agent_id IS NOT NULL ORDER BY pane_id`).all(nodeId)) {
+    for (const i of db.prepare('SELECT agent_id, id, uid FROM instances WHERE node_id = ? AND agent_id IS NOT NULL ORDER BY id').all(nodeId)) {
       if (ids.has(i.agent_id) && !bindings[i.agent_id]) {
-        bindings[i.agent_id] = { pane_id: i.pane_id, ...(str(i.terminal_id) && { terminal_id: i.terminal_id }) };
+        bindings[i.agent_id] = { instance_id: i.id, ...(str(i.uid) && { uid: i.uid }) };
       }
     }
     const revision = desiredRevision(nodeId);
     return { revision, ...m.getSleepSettings(), bindings, agents: rows.map((r) => ({
-      ...m.desiredRow(r), sleep_terminal_id: r.sleep_terminal_id, last_active_at: r.sleep_activity_at,
+      ...m.desiredRow(r), sleep_uid: r.sleep_uid, last_active_at: r.sleep_activity_at,
       created_at: r.created_at, channels: m.desiredChannels(r.id),
     })) };
   }
@@ -182,19 +197,19 @@ function nodesModel(ctx) {
   function applyReport(nodeId, report = {}) {
     const agents = new Map(liveAgentsOn(nodeId).map((a) => [a.id, a]));
     const own = (id) => (agents.has(id) ? id : null); // a node writes only its own agents
-    const instances = list(report.instances).filter((i) => str(i?.pane_id)).map((i) => ({
-      pane_id: i.pane_id, address: isConfig(i.address) ? i.address : {}, workspace_label: str(i.workspace_label),
-      cwd: str(i.cwd), kind: str(i.kind), herdr_name: str(i.herdr_name), status: STATUSES.has(i.status) ? i.status : 'unknown',
+    const instances = list(report.instances).filter((i) => str(i?.id)).map((i) => ({
+      id: i.id, uid: str(i.uid), workspace_label: str(i.workspace_label),
+      cwd: str(i.cwd), kind: str(i.kind), name: str(i.name), status: STATUSES.has(i.status) ? i.status : 'unknown',
       session_id: cleanSession(i.session_id), agent_id: own(i.agent_id), links: storedLinks(i.links), tokens: storedTokens(i.tokens),
       focused: i.focused, session_mtime: i.session_mtime,
       inference: own(i.agent_id) && cleanSession(i.session_id) && i.kind === agents.get(i.agent_id).kind
         ? storedInference(i.inference) : null,
     }));
-    const conflicts = list(report.conflicts).filter((c) => own(c?.agent_id) && Array.isArray(c.pane_ids))
-      .map((c) => ({ agent_id: c.agent_id, pane_ids: c.pane_ids.map(String) }));
+    const conflicts = list(report.conflicts).filter((c) => own(c?.agent_id) && Array.isArray(c.instance_ids))
+      .map((c) => ({ agent_id: c.agent_id, instance_ids: c.instance_ids.map(String) }));
     const { usage, activityChanged } = m.tx(() => {
       // Registers only from a report built on the node's current desired state (before this report's own writes):
-      // one built before the node received an agent registered from an earlier report still shows its pane unbound.
+      // one built before the node received an agent registered from an earlier report still shows its instance unbound.
       const revision = desiredRevision(nodeId);
       const current = Number.isInteger(report.revision) && report.revision >= revision;
       const at = now();
@@ -231,24 +246,24 @@ function nodesModel(ctx) {
     if (!requests.length || !node.connected) return;
     const global = m.getSleepSettings().sleep_after;
     if (global === null) return;
-    const panes = new Map();
-    const agentClaims = new Map(), terminalClaims = new Map(), sessionClaims = new Map();
+    const byId = new Map();
+    const agentClaims = new Map(), uidClaims = new Map(), sessionClaims = new Map();
     const count = (counts, key) => { if (key) counts.set(key, (counts.get(key) || 0) + 1); };
-    for (const pane of instances) {
-      panes.set(pane.pane_id, panes.has(pane.pane_id) ? null : pane);
-      count(agentClaims, pane.agent_id);
-      count(terminalClaims, str(pane.address.terminal_id));
-      count(sessionClaims, pane.session_id);
+    for (const inst of instances) {
+      byId.set(inst.id, byId.has(inst.id) ? null : inst);
+      count(agentClaims, inst.agent_id);
+      count(uidClaims, inst.uid);
+      count(sessionClaims, inst.session_id);
     }
     const desiredSessions = new Map();
     for (const row of agents.values()) count(desiredSessions, row.session_id);
     const conflicted = new Set(conflicts.map((c) => c.agent_id));
-    const conflictPanes = new Set(conflicts.flatMap((c) => c.pane_ids));
+    const conflictInstances = new Set(conflicts.flatMap((c) => c.instance_ids));
     const accepted = new Set(parse(node.accepted_spaces));
     const nowMs = Date.parse(at);
     for (const request of requests) {
       const known = agents.get(request?.agent_id);
-      if (!known || request.revision !== known.revision || !str(request.pane_id) || !str(request.terminal_id)) continue;
+      if (!known || request.revision !== known.revision || !str(request.instance_id) || !str(request.uid)) continue;
       // Reload after this report's writes: the validation must see the latest activity, session and retirement.
       const row = m.agentRow(request.agent_id);
       if (row.retired_at || row.asleep_at || row.kind !== 'omp' || !row.enabled || !row.resume || !row.session_id || !accepted.has(row.space_id)
@@ -258,27 +273,27 @@ function nodesModel(ctx) {
       const since = idleSince({ last_active_at: row.sleep_activity_at, last_wake_at: row.last_wake_at, created_at: row.created_at });
       if (!(nowMs - Date.parse(since) >= parseSleepAfter(delay))) continue;
 
-      // A report confirms an existing binding, not a claim on an arbitrary idle pane.
-      const pane = panes.get(request.pane_id);
+      // A report confirms an existing binding, not a claim on an arbitrary idle instance.
+      const inst = byId.get(request.instance_id);
       const before = previous.get(row.id);
-      if (!pane || pane.agent_id !== row.id || pane.kind !== row.kind || cleanCwd(pane.cwd) !== row.cwd || pane.session_id !== row.session_id
-        || (pane.status !== 'idle' && pane.status !== 'done') || pane.focused !== false
-        || pane.address.terminal_id !== request.terminal_id || before?.pane_id !== pane.pane_id
-        || parse(before.address).terminal_id !== request.terminal_id
-        || conflicted.has(row.id) || conflictPanes.has(pane.pane_id)
-        || agentClaims.get(row.id) !== 1 || terminalClaims.get(request.terminal_id) !== 1) continue;
+      if (!inst || inst.agent_id !== row.id || inst.kind !== row.kind || cleanCwd(inst.cwd) !== row.cwd || inst.session_id !== row.session_id
+        || (inst.status !== 'idle' && inst.status !== 'done') || inst.focused !== false
+        || inst.uid !== request.uid || before?.id !== inst.id
+        || before.uid !== request.uid
+        || conflicted.has(row.id) || conflictInstances.has(inst.id)
+        || agentClaims.get(row.id) !== 1 || uidClaims.get(request.uid) !== 1) continue;
       if (sessionClaims.get(row.session_id) !== 1 || desiredSessions.get(row.session_id) !== 1 || configuredBuzz.get(row.id)) continue;
 
       const reason = `idle ${delay}`;
-      db.prepare(`UPDATE agents SET asleep_at = ?, idle_since = ?, sleep_reason = ?, sleep_terminal_id = ?, revision = ? WHERE id = ?`)
-        .run(at, since, reason, request.terminal_id, m.nextRevision(), row.id);
+      db.prepare(`UPDATE agents SET asleep_at = ?, idle_since = ?, sleep_reason = ?, sleep_uid = ?, revision = ? WHERE id = ?`)
+        .run(at, since, reason, request.uid, m.nextRevision(), row.id);
       event('slept', row.id, { reason });
     }
   }
 
-  // What a node registers and retires by itself (its [register] setting, worktree removals, panes closed by hand,
+  // What a node registers and retires by itself (its [register] setting, worktree removals, instances its owner ended,
   // programs that ended): register an untracked agent the node saw, link an agent in a worktree to its manager,
-  // retire agents whose worktree the node saw removed, whose pane it saw closed by hand, or whose program it saw end
+  // retire agents its owner ended (cause `owner`: a place closed by hand, a worktree removed) or whose program it saw end
   // (only an agent not relaunched on exit). Runs after replaceInstances, so this report's instances exist.
   // Idempotent: the node repeats an item until its desired state shows the result. Items that do not hold are
   // dropped silently. Each change's event names this node, so the hub pushes it the new desired state.
@@ -297,30 +312,27 @@ function nodesModel(ctx) {
         const target = liveOwn(c.reports_to);
         if (!agent || !target || agent.reports_to != null || target.id === agent.id || m.reportsLoop(agent.principal_id, target.principal_id)) continue;
         m.setReportsTo(agent, target.principal_id, nodeId, { by: 'node', reason: 'worktree' });
-      } else if (c.op === 'retire' && (c.reason === 'pane_closed' || c.reason === 'exited')) {
+      } else if (c.op === 'retire') {
         const agent = liveOwn(c.agent_id);
-        if (agent && str(c.pane_id) && (c.reason === 'pane_closed' || (!agent.relaunch_on_exit && !agent.asleep_at))) {
-          m.retireRow(agent, nodeId, { by: 'node', reason: c.reason, pane_id: c.pane_id });
-        }
-      } else if (c.op === 'retire' && c.reason !== 'expired') {
-        const agent = liveOwn(c.agent_id);
-        const root = cleanCwd(c.checkout_path);
-        if (!agent || !root || (agent.cwd !== root && !agent.cwd.startsWith(`${root}/`))) continue;
-        m.retireRow(agent, nodeId, { by: 'node', reason: 'worktree_removed', checkout_path: c.checkout_path });
+        if (!agent || typeof c.reason !== 'string' || !RETIRE_REASON_RE.test(c.reason) || c.reason === 'expired') continue;
+        if (c.cause !== 'owner' && !(c.cause === 'program' && !agent.relaunch_on_exit && !agent.asleep_at)) continue;
+        const path = cleanCwd(c.path);
+        m.retireRow(agent, nodeId, { by: 'node', cause: c.cause, reason: c.reason,
+          ...(str(c.instance_id) && { instance_id: c.instance_id }), ...(path && { path }) });
       }
     }
   }
 
-  // An untracked agent becomes an agent like adoption, bound to its pane, and not relaunched when its program ends
+  // An untracked agent becomes an agent like adoption, bound to its instance, and not relaunched when its program ends
   // (relaunch_on_exit false: the node retires it instead). With reports_to (a worktree's manager, a live agent of
   // this node) it goes to the manager's space (reason "worktree"); without, to `space` (reason "seen"). Either way
   // only into a space this node accepted where it already runs a live agent, which an operator placed there first.
-  // Skipped when the pane is bound or a live agent on this node has the item's session (an agent that moved, not a
-  // new one); several agents in one folder without sessions are each registered. The name and label are what herdr
+  // Skipped when the instance is bound or a live agent on this node has the item's session (an agent that moved, not a
+  // new one); several agents in one folder without sessions are each registered. The name and label are what the host
   // showed (a folder name, a workspace label), so ones longer than rostr's are cut: refused, the node would resend
   // the item on every pass.
   function registerAgent(nodeId, c, { actor, accepted, profiles, liveOwn }) {
-    const inst = typeof c.pane_id === 'string' ? db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(nodeId, c.pane_id) : null;
+    const inst = typeof c.instance_id === 'string' ? db.prepare('SELECT * FROM instances WHERE node_id = ? AND id = ?').get(nodeId, c.instance_id) : null;
     if (!inst || !inst.kind || inst.agent_id || c.kind !== inst.kind || !profiles.has(c.profile)) return;
     const cols = m.normalize({ space: c.space, node: nodeId, name: typeof c.name === 'string' ? c.name.trim().slice(0, MAX_NAME) : c.name,
       kind: c.kind, profile: c.profile, cwd: c.cwd, workspace_label: m.observedLabel(c.workspace_label), relaunch_on_exit: false });
@@ -334,15 +346,15 @@ function nodesModel(ctx) {
     m.adoptInstance(actor, inst, { ...cols, name: freeName(cols.name, taken), session_id: session ?? inst.session_id, reports_to: manager?.principal_id ?? null }, why, why);
   }
 
-  // spec §6.3: the node changes what should be only from a deliberate action it saw in herdr (a Buzz bridge
+  // spec §6.3: the node changes what should be only from a deliberate action it saw in its host (a Buzz bridge
   // attached or detached by hand). Only its own agents, only channel types it has a plug-in for. Idempotent:
   // the node repeats a change until its desired state shows it.
   function applyChannelChanges(nodeId, agents, changes, at, event) {
-    const plugins = new Set(parse(m.nodeRow(nodeId).plugins) || []);
+    const channelTypes = new Set(parse(m.nodeRow(nodeId).channel_types) || []);
     for (const c of changes) {
       const agent = agents.get(c?.agent_id);
       if (!agent || agent.asleep_at) continue;
-      if (c.op === 'add' && isChannelType(c.type) && plugins.has(c.type) && isConfig(c.config)) {
+      if (c.op === 'add' && isChannelType(c.type) && channelTypes.has(c.type) && isConfig(c.config)) {
         if (db.prepare("SELECT 1 FROM channels WHERE agent_id = ? AND type = ? AND source = 'configured'").get(agent.id, c.type)) continue;
         const id = uuidv7();
         db.prepare(`INSERT INTO channels (id, agent_id, type, config, source, state, ord, changed_at, created_by, created_at)
@@ -369,9 +381,8 @@ function nodesModel(ctx) {
         // Cleanup enforces the operator's exact scheduled intent, never a node-selected retirement.
         if (!agent || agent.node_id !== nodeId || agent.retired_at || agent.expires_at === null || !isConfig(detail)
           || detail.expires_at !== agent.expires_at || !(Date.parse(agent.expires_at) <= clock())
-          || !(detail.pane_id === null || str(detail.pane_id))) continue;
-        const data = { expires_at: agent.expires_at, pane_id: detail.pane_id };
-        m.retireRow(agent, nodeId, { by: 'node', reason: 'expired', ...data });
+          || !(detail.instance_id === null || str(detail.instance_id))) continue;
+        m.retireRow(agent, nodeId, { by: 'node', cause: 'deadline', reason: 'expired', expires_at: agent.expires_at, instance_id: detail.instance_id });
         continue;
       }
       // The detail goes into the log as the node sent it, so it is a small JSON object like a channel's config, or nothing.
@@ -383,33 +394,33 @@ function nodesModel(ctx) {
     }
   }
 
-  // A conflict is logged when it first appears or its panes change, not on every pass.
+  // A conflict is logged when it first appears or its instances change, not on every pass.
   function recordConflicts(previous, current, event) {
-    const before = new Map(previous.map((c) => [c.agent_id, JSON.stringify(c.pane_ids)]));
-    for (const c of current) if (before.get(c.agent_id) !== JSON.stringify(c.pane_ids)) event('conflict', c.agent_id, c);
+    const before = new Map(previous.map((c) => [c.agent_id, JSON.stringify(c.instance_ids)]));
+    for (const c of current) if (before.get(c.agent_id) !== JSON.stringify(c.instance_ids)) event('conflict', c.agent_id, c);
   }
 
   function replaceInstances(nodeId, agents, instances, conflicts, at, event) {
     const old = db.prepare('SELECT * FROM instances WHERE node_id = ?').all(nodeId);
-    const untrackedBefore = new Set(old.filter((i) => i.kind && !i.agent_id).map((i) => i.pane_id));
+    const untrackedBefore = new Set(old.filter((i) => i.kind && !i.agent_id).map((i) => i.id));
     const byAgent = (rows) => new Map(rows.filter((i) => i.agent_id).map((i) => [i.agent_id, i]));
     const oldByAgent = byAgent(old);
     const newByAgent = new Map();
     const ambiguous = new Set(conflicts.map((c) => c.agent_id));
     db.prepare('DELETE FROM instances WHERE node_id = ?').run(nodeId);
-    const insert = db.prepare(`INSERT INTO instances (node_id, pane_id, address, workspace_label, cwd, kind, herdr_name, status, session_id, agent_id, observed_at, links, tokens, inference)
+    const insert = db.prepare(`INSERT INTO instances (node_id, id, uid, workspace_label, cwd, kind, name, status, session_id, agent_id, observed_at, links, tokens, inference)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const seen = new Set();
     for (const i of instances) {
-      if (seen.has(i.pane_id)) continue;
-      seen.add(i.pane_id);
+      if (seen.has(i.id)) continue;
+      seen.add(i.id);
       if (i.agent_id) {
         if (newByAgent.has(i.agent_id)) ambiguous.add(i.agent_id);
         else newByAgent.set(i.agent_id, i);
       }
-      insert.run(nodeId, i.pane_id, JSON.stringify(i.address), i.workspace_label, i.cwd, i.kind, i.herdr_name, i.status, i.session_id, i.agent_id, at, i.links, i.tokens, i.inference);
-      if (i.kind && !i.agent_id && !untrackedBefore.has(i.pane_id)) {
-        event('untracked_seen', null, { pane_id: i.pane_id, kind: i.kind, herdr_name: i.herdr_name, cwd: i.cwd });
+      insert.run(nodeId, i.id, i.uid, i.workspace_label, i.cwd, i.kind, i.name, i.status, i.session_id, i.agent_id, at, i.links, i.tokens, i.inference);
+      if (i.kind && !i.agent_id && !untrackedBefore.has(i.id)) {
+        event('untracked_seen', null, { instance_id: i.id, kind: i.kind, name: i.name, cwd: i.cwd });
       }
     }
     let activityChanged = false;
@@ -420,7 +431,7 @@ function nodesModel(ctx) {
       const n = after ? after.status : 'missing';
       let latest = agent.sleep_activity_at;
       if (o !== n) {
-        event('status_changed', id, { old: o, new: n, pane_id: (after || before).pane_id });
+        event('status_changed', id, { old: o, new: n, instance_id: (after || before).id });
         if (((LIVE.has(o) && LIVE.has(n)) || o === 'working' || n === 'working') && (!latest || at > latest)) {
           latest = at;
           activityChanged = true;
@@ -433,12 +444,12 @@ function nodesModel(ctx) {
       }
       // Journal writes can arrive on every pass. Persist them for sleep validation without requesting another pass.
       if (latest !== agent.sleep_activity_at) markActivity.run(latest, id);
-      // Links or tokens that change while the agent stays bound (a pane move, or the node restarted with other [links]
-      // templates); gaining or losing a pane already shows as status_changed.
-      if (before && after && before.links !== after.links) event('links_changed', id, { old: parse(before.links) ?? {}, new: parse(after.links) ?? {}, pane_id: after.pane_id });
-      if (before && after && before.tokens !== after.tokens) event('tokens_changed', id, { old: parse(before.tokens) ?? [], new: parse(after.tokens) ?? [], pane_id: after.pane_id });
+      // Links or tokens that change while the agent stays bound (an instance that moved, or the node restarted with
+      // other [links] templates); gaining or losing an instance already shows as status_changed.
+      if (before && after && before.links !== after.links) event('links_changed', id, { old: parse(before.links) ?? {}, new: parse(after.links) ?? {}, instance_id: after.id });
+      if (before && after && before.tokens !== after.tokens) event('tokens_changed', id, { old: parse(before.tokens) ?? [], new: parse(after.tokens) ?? [], instance_id: after.id });
       if (before && after && inferenceIdentity(parse(before.inference)) !== inferenceIdentity(parse(after.inference))) {
-        event('inference_changed', id, { old: parse(before.inference), new: parse(after.inference), pane_id: after.pane_id });
+        event('inference_changed', id, { old: parse(before.inference), new: parse(after.inference), instance_id: after.id });
       }
     }
     return { previous: oldByAgent, activityChanged };
@@ -523,14 +534,14 @@ function nodesModel(ctx) {
     const detail = nodeDetail(caller, node);
     const out = {
       id: node.id, name: node.name, owner_id: node.owner_id, ssh_target: node.ssh_target, versions: parse(node.versions),
-      plugins: parse(node.plugins), profiles: parse(node.profiles),
+      host: parse(node.host), channel_types: parse(node.channel_types), profiles: parse(node.profiles),
       accepted_spaces: parse(node.accepted_spaces).filter((id) => detail || seenSpaces().has(id)).map((id) => m.spaceRow(id)?.slug).filter(Boolean),
       may_sleep: !!node.may_sleep, connected: !!node.connected, last_seen_at: node.last_seen_at, state: nodeState(node, clock()),
       agent_count: liveAgentsOn(node.id).filter((a) => m.canDo(caller, 'see', m.agentTarget(a))).length,
     };
     if (detail) {
       out.conflicts = parse(node.conflicts);
-      out.untracked = db.prepare('SELECT pane_id, kind, herdr_name, cwd, workspace_label, status FROM instances WHERE node_id = ? AND agent_id IS NULL AND kind IS NOT NULL ORDER BY pane_id').all(node.id);
+      out.untracked = db.prepare('SELECT id instance_id, kind, name, cwd, workspace_label, status FROM instances WHERE node_id = ? AND agent_id IS NULL AND kind IS NOT NULL ORDER BY id').all(node.id);
     }
     return out;
   }
@@ -574,7 +585,7 @@ function nodesModel(ctx) {
 
   // The event as this caller may see it, or null. An event about an agent, a space or a node goes to those who may
   // see it; one about nothing of the kind to its actor and the principal it names. Narrower: grants (above),
-  // untracked panes (the node's owner and holders of a grant on it, like the node's `untracked`), and channel
+  // untracked instances (the node's owner and holders of a grant on it, like the node's `untracked`), and channel
   // events, which everyone who sees the agent gets but only with their full data when they may contact it.
   function eventFor(caller, e) {
     if (e.type === 'sleep_after_changed') return e;

@@ -42,12 +42,13 @@ function price(prices, model, v) {
 
 const keyOf = (u) => JSON.stringify([u.agent_id, u.session, u.role, u.name, u.model, u.hour]);
 
-// Bound agents with a reader. desired: buildInput's desired (profile env included); bindings: {id: {pane_id}};
-// observed: herdr panes. The pane's live session ref wins over the one the server has recorded.
+// Bound agents with a reader. desired: buildInput's desired (profile env included); bindings: {id: {instance_id}};
+// observed: the host's instances. The instance's live session ref wins over the one the server has recorded.
+// Only on a host whose session ids are the agent programs' own (traits.sessions 'native'): the caller's rule.
 function usageAgents(desired, bindings, observed) {
-  const paneOf = new Map(observed.map((p) => [p.pane_id, p]));
+  const byId = new Map(observed.map((p) => [p.id, p]));
   return desired.filter((d) => bindings[d.id] && READERS[d.kind]).map((d) => {
-    const p = paneOf.get(bindings[d.id].pane_id);
+    const p = byId.get(bindings[d.id].instance_id);
     return {
       agent_id: d.id, kind: d.kind, cwd: d.cwd || p?.cwd || null, env: d.env || {},
       session: (p?.kind === d.kind && p.session_id) || d.session_id || null,

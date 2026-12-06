@@ -77,7 +77,9 @@ function createWakeInput() {
   return { push, take };
 }
 
-function main(desiredPath, id, asleepAt, configPath, session) {
+// argv: desired.json, the agent's id, its asleep_at, the node's config file (a screen started before hosts also
+// carries its herdr session, which nothing reads any more).
+function main(desiredPath, id, asleepAt, configPath) {
   const agent = () => JSON.parse(fs.readFileSync(desiredPath, 'utf8')).agents.find((a) => a.id === id);
   const out = (value) => fs.writeSync(process.stdout.fd, value);
   const safeText = (value) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
@@ -117,7 +119,7 @@ function main(desiredPath, id, asleepAt, configPath, session) {
     if (message === null) { out('\r\nMessage too long; send a shorter message, or press Enter to wake.\r\n'); return; }
     const { loadConfig } = require('./config');
     const { resumeArgs } = require('../shared/reconcile');
-    const config = loadConfig(configPath, session);
+    const config = loadConfig(configPath);
     const profile = Object.hasOwn(config.profiles, current.profile) && config.profiles[current.profile];
     if (!profile || !config.accepted_spaces.includes(current.space_slug)) {
       explain('there is no accepted launch profile for this agent');

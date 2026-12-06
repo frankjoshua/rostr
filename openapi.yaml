@@ -3,7 +3,7 @@ info:
   title: rostr
   version: 0.1.0
   license: { name: MIT, identifier: MIT }
-  summary: Registry, reconciler and address book for coding agents in herdr panes.
+  summary: Registry, reconciler and address book for coding agents in the hosts they run in (herdr panes).
   description: |
     The REST API of the rostr server. JSON in and out (`content-type: application/json`); ids are
     UUIDv7 strings; times are ISO 8601 UTC strings. Errors are `{error, detail, …}` (see `Error`).
@@ -261,12 +261,12 @@ paths:
     post:
       tags: [agents]
       operationId: adoptAgent
-      summary: Create an agent from an untracked pane a node reported, and bind the pane to it
+      summary: Create an agent from an untracked instance a node reported, and bind the instance to it
       description: |
-        Kind, cwd, workspace label and session come from the observed pane: the cwd in canonical form, a label
+        Kind, cwd, workspace label and session come from the observed instance: the cwd in canonical form, a label
         longer than 64 characters cut to 64, a session that is not safe as one command-line argument left out.
-        The caller must be allowed to place an agent in the space on the node (403) before the pane is looked
-        at, so 404 and 409 say nothing about a node's panes to anyone else.
+        The caller must be allowed to place an agent in the space on the node (403) before the instance is looked
+        at, so 404 and 409 say nothing about a node's instances to anyone else.
       requestBody:
         required: true
         content:
@@ -392,7 +392,7 @@ paths:
         Every channel in every state; the caller decides what `gone` or `failed` means to it.
         409 `no_channel` (with the agent's `status`) when it has no channel (of `type`).
         Pane wake commands (`send_text` then `submit`, or `submit` alone) are available only after the online node
-        verifies the sleep screen and its address. An accepted sleep decision alone does not make the pane safe
+        verifies the sleep screen and its address. An accepted sleep decision alone does not make the instance safe
         for raw input. Safe commands such as `herdr agent prompt` may still be shown at the last reported address.
       parameters:
         - { name: type, in: query, schema: { $ref: '#/components/schemas/ChannelType' }, description: Only channels of this type. }
@@ -531,7 +531,8 @@ paths:
         A WebSocket upgrade with a node token as `Authorization: Bearer`. Any other credential is refused
         with HTTP 401 and no body. JSON text frames, one object each, keyed by `type`:
 
-        - node → server: `NodeHello` first (anything else first gets `hello_required`), then
+        - node → server: `NodeHello` first (anything else first gets `hello_required`), carrying `protocol: 2`
+          (a hello in another protocol gets `NodeError` `protocol` and a close: update rostr on that computer), then
           `NodeReport` after every pass and `NodeAck` once a `NodeDesired` is applied.
         - server → node: `NodeDesired` (the full desired state, never a diff) after hello and after
           every change that affects the node; `NodeError` before the server closes with 1008.
@@ -906,7 +907,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Invalid:
-      description: '`invalid`: well-formed but not acceptable (unknown kind, join rules, pane without absolute cwd, a Tailscale login for a non-person).'
+      description: '`invalid`: well-formed but not acceptable (unknown kind, join rules, instance without absolute cwd, a Tailscale login for a non-person).'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -1359,30 +1360,29 @@ components:
         Explicit scheduled cleanup intent, not a lease or renewable TTL. A valid ISO date-time with an explicit
         zone, stored and returned as canonical ISO UTC; null means no expiration. Omission preserves on PATCH
         and resets to null on PUT. The node checks its clock on subsequent passes, including offline cached state,
-        never launches an expired agent, and closes only safely identified agent panes, even while working.
-        Conflicts are reported, never resolved automatically; unrelated/shared panes and workspaces are preserved.
-        Close failures are retried and reported; an absent agent needs no pane closed. Successful cleanup retires
+        never launches an expired agent, and closes only safely identified agent instances, even while working.
+        Conflicts are reported, never resolved automatically; unrelated/shared instances and workspaces are preserved.
+        Close failures are retried and reported; an absent agent needs no instance closed. Successful cleanup retires
         the agent only when its exact stored deadline is due on the server's clock. Editing or clearing the date
         before cleanup changes that intent; retirement is permanent and history is kept. Ordinary retirement,
-        removal or moving an agent still leaves its running pane alone.
+        removal or moving an agent still leaves its running instance alone.
     ExpiredDetail:
       type: object
       additionalProperties: false
-      required: [expires_at, pane_id]
+      required: [expires_at, instance_id]
       properties:
         expires_at: { type: string, format: date-time, description: Exact canonical timestamp configured on the agent. }
-        pane_id: { type: [string, 'null'], minLength: 1, description: 'Pane successfully closed, or null when no agent pane was present.' }
+        instance_id: { type: [string, 'null'], minLength: 1, description: 'Instance successfully closed, or null when no agent instance was present.' }
     AgentRecord:
       description: The fields a node receives for an agent (`desired.agents[]`); also part of every agent view.
       type: object
-      required: [id, space_id, space_slug, name, kind, launcher, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, expires_at, enabled, tags, revision, sleep_after, asleep_at, idle_since, sleep_reason, last_wake_at]
+      required: [id, space_id, space_slug, name, kind, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, expires_at, enabled, tags, revision, sleep_after, asleep_at, idle_since, sleep_reason, last_wake_at]
       properties:
         id: { type: string }
         space_id: { type: string }
         space_slug: { type: string }
         name: { type: string }
         kind: { $ref: '#/components/schemas/AgentKind' }
-        launcher: { type: string, enum: [herdr] }
         profile: { type: string, description: 'Launch profile name, resolved on the node.' }
         cwd: { type: string }
         workspace_label: { type: [string, 'null'] }
@@ -1450,26 +1450,26 @@ components:
             links:
               $ref: '#/components/schemas/Links'
               description: |
-                The links of the agent's bound pane, filled by its node from the `[links]` templates in its `node.toml`
-                (e.g. `web` → a web terminal on the pane); `{}` when it has no bound pane or its node has no
-                `[links]`. They change with the pane (`links_changed`). Shown to everyone who may see the agent: a
+                The links of the agent's bound instance, filled by its node from the `[links]` templates in its `node.toml`
+                (e.g. `web` → a web terminal on a herdr pane); `{}` when it has no bound instance or its node has no
+                `[links]`. They change with the instance (`links_changed`). Shown to everyone who may see the agent: a
                 link grants nothing; whatever it opens decides access.
             tokens:
               $ref: '#/components/schemas/Tokens'
               description: |
-                herdr's display-only metadata tokens of the bound pane's workspace and of the pane itself (plugins write
+                herdr's display-only metadata tokens of the bound pane's workspace and of the pane itself (herdr plug-ins write
                 them with `herdr workspace|pane report-metadata`), relayed uninterpreted for clients to show; `[]` when
-                there are none or no bound pane. They change with the workspace or pane (`tokens_changed`). Shown to everyone who may see
+                there are none or no bound instance. They change with the workspace or pane (`tokens_changed`). Shown to everyone who may see
                 the agent; a token grants nothing.
             inference:
               $ref: '#/components/schemas/Inference'
               readOnly: true
               description: |
-                Last-reported main-agent observations for the bound pane's matching kind and session; null without
+                Last-reported main-agent observations for the bound instance's matching kind and session; null without
                 matching metadata. Visible to viewers. Stored only on the instance, never desired agent state.
                 Raw model/provider ids are not model classes. Missing effort is unknown, not off; a reported level
                 does not guarantee internal compute or equivalence across models. Selection and response provenance
-                are distinct. Session or pane changes never carry over an earlier observation.
+                are distinct. Session or instance changes never carry over an earlier observation.
             last_active_at:
               type: [string, 'null']
               format: date-time
@@ -1520,7 +1520,7 @@ components:
     Tokens:
       description: |
         Display-only tokens, sorted by (source, name); at most 16 per source (the first 16 by name), 32 in all.
-        `source` is where rostr read them: herdr does not say which plugin wrote a token, so the node sets
+        `source` is where rostr read them: herdr does not say which of its plug-ins wrote a token, so the node sets
         `herdr-workspace` or `herdr-pane`; the same name may appear under both. `text` is kept byte-exact
         (icon-font glyphs included); lengths count Unicode code points.
       type: array
@@ -1541,7 +1541,7 @@ components:
       additionalProperties: { type: string, pattern: '^https?://', maxLength: 2048 }
     Artifacts:
       description: |
-        Stored artifact pointers, in caller-supplied order. The agent retains them independently of its pane
+        Stored artifact pointers, in caller-supplied order. The agent retains them independently of its instance
         or node connection, including after retirement. Everyone who may see the agent sees these records;
         a pointer grants no access to its target. rostr never fetches or hosts the artifact content.
         Each URL is absolute http(s), at most 2048 characters. Metadata is an opaque JSON object with any
@@ -1604,9 +1604,9 @@ components:
           type: boolean
           default: true
           description: |
-            true: when the agent's program ends, its node relaunches it (after a 20 s hold when its pane stays open, so a
-            person restarting it there wins). false: when its program ends while herdr runs and its node watches, the
-            node retires it (`agent_retired` reason `exited`). A herdr stop, kill or restart, or an end the node did
+            true: when the agent's program ends, its node relaunches it (after a 20 s hold when its instance stays open, so a
+            person restarting it there wins). false: when its program ends while its host runs and its node watches, the
+            node retires it (`agent_retired` cause `program`, reason `exited`). A host stop, kill or restart, or an end the node did
             not watch, brings every agent back either way. Agents a node registers by itself are created with false.
         expires_at: { $ref: '#/components/schemas/AgentExpiration' }
         sleep_after: { $ref: '#/components/schemas/AgentSleepAfter' }
@@ -1636,10 +1636,10 @@ components:
       $ref: '#/components/schemas/AgentFields'
     AdoptRequest:
       type: object
-      required: [node, pane_id, space, name, profile]
+      required: [node, instance_id, space, name, profile]
       properties:
         node: { type: string, description: Node id. }
-        pane_id: { type: string, description: The herdr pane the node reported as untracked. }
+        instance_id: { type: string, description: 'The instance the node reported as untracked (`Node.untracked[].instance_id`).' }
         space: { type: string, description: Space id or slug. }
         name: { type: string, minLength: 1, maxLength: 64 }
         profile: { type: string, minLength: 1, maxLength: 64 }
@@ -1679,7 +1679,7 @@ components:
         display:
           description: |
             What the node's plug-in reported, e.g. `{text, commands: {prompt: [argv…], remote_prefix: [argv…]}}`;
-            null until reported. Only raw pane wake commands (`send_text` and `submit`) require fresh verification
+            null until reported. Only raw wake commands (`send_text` and `submit`) require fresh verification
             from the online node; other commands remain last-known.
           type: [object, 'null']
         state: { $ref: '#/components/schemas/ChannelState' }
@@ -1692,7 +1692,7 @@ components:
           properties:
             id: { type: string }
             name: { type: string }
-        verified_at: { type: [string, 'null'], description: 'Last report that confirmed it; an observed pane must be verified again after reconnect.' }
+        verified_at: { type: [string, 'null'], description: 'Last report that confirmed it; an observed channel must be verified again after reconnect.' }
         changed_at: { type: [string, 'null'], description: Last state or address change. }
       if: { properties: { source: { const: observed } } }
       then: { required: [node] }
@@ -1743,14 +1743,15 @@ components:
       description: A computer. `conflicts` and `untracked` only for its owner and holders of a grant on it.
       type: object
       additionalProperties: false
-      required: [id, name, owner_id, ssh_target, versions, plugins, profiles, accepted_spaces, may_sleep, connected, last_seen_at, state, agent_count]
+      required: [id, name, owner_id, ssh_target, versions, host, channel_types, profiles, accepted_spaces, may_sleep, connected, last_seen_at, state, agent_count]
       properties:
         id: { type: string }
         name: { type: string }
         owner_id: { type: string }
         ssh_target: { type: [string, 'null'], description: 'e.g. alice@workstation; contact commands for other computers start with ssh.' }
         versions: { type: object, maxProperties: 16, additionalProperties: { type: string, maxLength: 64 }, description: 'From the node''s hello, e.g. `{node, herdr, plugin}`.' }
-        plugins: { type: array, items: { type: string } }
+        host: { $ref: '#/components/schemas/NodeHost' }
+        channel_types: { type: array, items: { type: string }, description: 'Channel types the node has plug-ins for, from its hello.' }
         profiles: { type: array, items: { type: string } }
         accepted_spaces: { type: array, items: { type: string }, description: 'Space slugs: all of them for the node''s owner and holders of a grant on it, for anyone else only the spaces the caller can see.' }
         may_sleep: { type: boolean, description: 'From the node''s hello (node.toml `may_sleep`): while it is not online, /health does not count it stale or offline, nor its agents missing or node_offline.' }
@@ -1759,31 +1760,44 @@ components:
         state: { $ref: '#/components/schemas/NodeState' }
         agent_count: { type: integer, description: Live agents on it the caller can see. }
         conflicts:
-          description: Agents running in more than one pane (reported, never resolved).
+          description: Agents running in more than one instance (reported, never resolved).
           type: array
           items: { $ref: '#/components/schemas/Conflict' }
         untracked:
-          description: Agents running in herdr that no rostr agent is bound to (adoptable).
+          description: Agents running in the node's host that no rostr agent is bound to (adoptable).
           type: array
-          items: { $ref: '#/components/schemas/UntrackedPane' }
+          items: { $ref: '#/components/schemas/UntrackedInstance' }
     Conflict:
       type: object
       additionalProperties: false
-      required: [agent_id, pane_ids]
+      required: [agent_id, instance_ids]
       properties:
         agent_id: { type: string }
-        pane_ids: { type: array, items: { type: string } }
+        instance_ids: { type: array, items: { type: string } }
     InstanceStatus:
       type: string
       enum: [idle, working, blocked, done, exited, unknown, asleep]
-    UntrackedPane:
+    NodeHost:
+      description: |
+        The system the node serves, as its last hello said; null until a hello names one. An instance is one
+        place that system shows where an agent runs or ran (a herdr pane).
+      type: [object, 'null']
+      additionalProperties: false
+      required: [type, id, can, describes, durable]
+      properties:
+        type: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$', description: 'The kind of host, e.g. `herdr`.' }
+        id: { type: [string, 'null'], maxLength: 128, description: 'Which one of that type on the computer, e.g. a herdr session name.' }
+        can: { type: array, maxItems: 16, items: { type: string, maxLength: 32 }, description: What the node can do in the host. }
+        describes: { type: string, enum: [rostr, host], description: 'Whose word an agent''s name, kind and folder are.' }
+        durable: { type: boolean, description: Whether the host keeps its instances across its own restarts. }
+    UntrackedInstance:
       type: object
       additionalProperties: false
-      required: [pane_id, kind, herdr_name, cwd, workspace_label, status]
+      required: [instance_id, kind, name, cwd, workspace_label, status]
       properties:
-        pane_id: { type: string }
-        kind: { type: string, description: herdr's agent kind. }
-        herdr_name: { type: [string, 'null'] }
+        instance_id: { type: string, description: 'The host''s handle for the instance, unique on the node (a herdr pane id).' }
+        kind: { type: string, description: The host's agent kind. }
+        name: { type: [string, 'null'], description: What the host calls the instance. }
         cwd: { type: [string, 'null'] }
         workspace_label: { type: [string, 'null'] }
         status: { $ref: '#/components/schemas/InstanceStatus' }
@@ -1820,8 +1834,10 @@ components:
           type: object
           description: |
             Type-specific. Reduced for channel events when the caller may not contact the agent: see `GET /v1/events`.
-            Expiration cleanup writes `agent_retired` with `by: node`, `reason: expired`, the exact `expires_at`
-            and closed `pane_id` (null when absent). No separate successful cleanup event is emitted.
+            A node's retirement writes `agent_retired` with `by: node`, `cause` (`owner`, `program`) and `reason`
+            (e.g. `closed`, `exited`, `worktree_removed`), plus `instance_id` and `path` when the node gave them; a
+            person's has empty data. Expiration cleanup writes it with `by: node`, `cause: deadline`,
+            `reason: expired`, the exact `expires_at` and closed `instance_id` (null when absent). No separate successful cleanup event is emitted.
             `expire_failed` records cleanup failure detail without retiring; the node retries on later passes.
       allOf:
         - if: { properties: { type: { const: slept } }, required: [type] }
@@ -1867,12 +1883,13 @@ components:
               space_id: { type: string }
               data:
                 type: object
-                required: [by, reason, expires_at, pane_id]
+                required: [by, cause, reason, expires_at, instance_id]
                 properties:
                   by: { const: node }
+                  cause: { const: deadline }
                   reason: { const: expired }
                   expires_at: { type: string, format: date-time }
-                  pane_id: { type: [string, 'null'], minLength: 1 }
+                  instance_id: { type: [string, 'null'], minLength: 1 }
         - if: { properties: { type: { const: inference_changed } }, required: [type] }
           then:
             properties:
@@ -1882,12 +1899,12 @@ components:
               data:
                 type: object
                 additionalProperties: false
-                required: [old, new, pane_id]
+                required: [old, new, instance_id]
                 description: Semantic observation changes while bound, including clearing; reported_at-only updates emit nothing.
                 properties:
                   old: { $ref: '#/components/schemas/Inference' }
                   new: { $ref: '#/components/schemas/Inference' }
-                  pane_id: { type: string }
+                  instance_id: { type: string }
         - if: { properties: { type: { enum: [schedule_created, schedule_changed, schedule_removed] } }, required: [type] }
           then:
             properties:
@@ -2055,11 +2072,22 @@ components:
     NodeHello:
       description: node → server, first frame. Unknown fields are ignored.
       type: object
-      required: [type]
+      required: [type, protocol]
       properties:
         type: { const: hello }
+        protocol: { const: 2, description: 'The node connection''s protocol. A hello with any other value gets `NodeError` `protocol` and a close.' }
+        host:
+          type: object
+          description: 'The system the node serves; stored as `Node.host`. Without a valid `type` nothing is stored (null).'
+          required: [type]
+          properties:
+            type: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
+            id: { type: [string, 'null'], description: 'Stored when a string of at most 128 characters, else null.' }
+            can: { type: array, items: { type: string }, description: 'Stored: its strings of at most 32 characters, at most 16.' }
+            describes: { type: string, enum: [rostr, host], description: 'Anything but `host` counts as `rostr`.' }
+            durable: { type: boolean, description: Anything but true counts as false. }
         versions: { type: object, additionalProperties: { type: string }, description: 'Stored: at most 16 entries whose name and value are strings of at most 64 characters; the rest is dropped.' }
-        plugins: { type: array, items: { type: string }, description: Channel types the node has plug-ins for. }
+        channel_types: { type: array, items: { type: string }, description: Channel types the node has plug-ins for. }
         profiles: { type: array, items: { type: string } }
         accepted_spaces: { type: array, items: { type: string }, description: Space slugs. }
         may_sleep: { type: boolean, description: 'node.toml `may_sleep`; anything but true counts as false. Stored again on every hello.' }
@@ -2080,18 +2108,18 @@ components:
           type: integer
           description: The `revision` of the desired state this report was built from. `register` items apply only when it is the node's current one.
         instances:
-          description: Every pane with an agent, plus bound panes whose agent exited or is asleep.
+          description: Every instance with an agent, plus bound instances whose agent exited or is asleep.
           type: array
           items:
             type: object
-            required: [pane_id]
+            required: [id]
             properties:
-              pane_id: { type: string }
-              address: { type: object, description: 'At most 16384 bytes as JSON; a larger one is stored as `{}`.' }
+              id: { type: string, description: 'The host''s handle for the instance, unique on the node (a herdr pane id).' }
+              uid: { type: [string, 'null'], description: 'Optional identity that outlives a change of `id` (a herdr terminal id). A sleep request needs one.' }
               workspace_label: { type: [string, 'null'] }
               cwd: { type: [string, 'null'] }
               kind: { type: [string, 'null'] }
-              herdr_name: { type: [string, 'null'] }
+              name: { type: [string, 'null'], description: What the host calls the instance. }
               status: { $ref: '#/components/schemas/InstanceStatus' }
               focused: { type: boolean, description: Must be explicitly false in the report for the server to accept a sleep request. }
               session_id: { $ref: '#/components/schemas/ReportedSession' }
@@ -2103,10 +2131,10 @@ components:
                   Optional UTC modification time of the observed omp session file, not its path. Only a live
                   instance of this node's own agent with the matching stored session contributes to sleep
                   activity. Invalid, future, or older observations do not advance activity.
-              agent_id: { type: [string, 'null'], description: The agent bound to this pane. }
+              agent_id: { type: [string, 'null'], description: The agent bound to this instance. }
               links:
                 $ref: '#/components/schemas/Links'
-                description: The node's `[links]` templates filled for this pane; left out without `[links]`. An entry that breaks the rules is dropped (more than 8 drops all); the report still applies.
+                description: The node's `[links]` templates filled for this instance; left out without `[links]`. An entry that breaks the rules is dropped (more than 8 drops all); the report still applies.
               tokens:
                 $ref: '#/components/schemas/Tokens'
                 description: The herdr tokens of this pane's workspace and of the pane. An entry that breaks the rules is dropped and more than 16 of a source keep its first 16 by name; the report still applies.
@@ -2151,7 +2179,7 @@ components:
               agent_id: { type: string }
               session_id: { $ref: '#/components/schemas/ReportedSession' }
         channel_changes:
-          description: Channels attached or detached by hand in herdr.
+          description: Channels attached or detached by hand in the node's host.
           type: array
           items:
             oneOf:
@@ -2170,31 +2198,33 @@ components:
                   channel_id: { type: string }
         agent_changes:
           description: |
-            What the node registers and retires by itself (node.toml `[register]`, worktrees removed, panes closed by
-            hand and programs ended in herdr), applied after `instances`. `register` creates an agent from an untracked
-            pane (as adoption does; name `name`, else the first free `name-2`, `name-3`, … in the space, with
+            What the node registers and retires by itself (node.toml `[register]`, worktrees removed, instances its owner
+            ended and programs that ended in its host), applied after `instances`. `register` creates an agent from an untracked
+            instance (as adoption does; name `name`, else the first free `name-2`, `name-3`, … in the space, with
             `relaunch_on_exit` false; a `name` or `workspace_label` longer than 64 characters is cut so the result
-            fits, and `cwd` is stored in canonical form), bound to that pane, reporting to
+            fits, and `cwd` is stored in canonical form), bound to that instance, reporting to
             `reports_to` (an agent id, a live agent on this node in that space, for a worktree's agent) or to no one
-            (null). It needs a report whose `revision` is the node's current desired revision, the pane unbound with
+            (null). It needs a report whose `revision` is the node's current desired revision, the instance unbound with
             that kind, the space accepted by this node with a live agent of this node in it, the profile one this node
             reported, and no live agent on the node with the item's `session_id`; several agents in one folder, with
             or without sessions, are each registered. Its `adopted` event has `by: node` and `reason: worktree` (with a
             manager) or `seen`. `link` sets `reports_to` (an agent id, live on this node) of the node's own agent when
-            it has none, never overwriting, never a loop. `retire` retires the node's own agent: whose cwd is
-            `checkout_path` or under it (`agent_retired` reason `worktree_removed`), whose pane `pane_id` the node
-            saw closed by hand (reason `pane_closed`), or, when its `relaunch_on_exit` is false, whose program the node
-            saw end in pane `pane_id` (reason `exited`). The node repeats an item until its desired state shows the
+            it has none, never overwriting, never a loop. `retire` retires the node's own agent, with a
+            `cause` and a `reason` (an id; both go into `agent_retired`, with `instance_id` and the canonical `path`
+            when given): `cause: owner` when the node saw its owner end it (reason `closed`: its instance closed by
+            hand; `worktree_removed`: its worktree at `path` removed, the node naming the agents in it), or
+            `cause: program`, only for an agent whose `relaunch_on_exit` is false and that is not asleep, when the
+            node saw its program end (reason `exited`). Any other cause is dropped. The node repeats an item until its desired state shows the
             result; items that do not hold are dropped. `reason: expired` is never accepted here: expiration
             cleanup must use a numbered `expired` result, subject to exact-deadline and server-clock validation.
           type: array
           items:
             oneOf:
               - type: object
-                required: [op, pane_id, name, space, kind, cwd, profile, reports_to]
+                required: [op, instance_id, name, space, kind, cwd, profile, reports_to]
                 properties:
                   op: { const: register }
-                  pane_id: { type: string }
+                  instance_id: { type: string }
                   name: { type: string }
                   space: { type: string, description: Space slug or id. }
                   kind: { $ref: '#/components/schemas/AgentKind' }
@@ -2210,24 +2240,20 @@ components:
                   agent_id: { type: string }
                   reports_to: { type: string, description: Agent id. }
               - type: object
-                required: [op, agent_id, checkout_path]
+                required: [op, agent_id, cause, reason]
                 properties:
                   op: { const: retire }
                   agent_id: { type: string }
-                  checkout_path: { type: string, pattern: '^/' }
-              - type: object
-                required: [op, agent_id, reason, pane_id]
-                properties:
-                  op: { const: retire }
-                  agent_id: { type: string }
-                  reason: { enum: [pane_closed, exited] }
-                  pane_id: { type: string }
+                  cause: { enum: [owner, program] }
+                  reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$', not: { const: expired }, description: 'e.g. `closed`, `exited`, `worktree_removed`.' }
+                  instance_id: { type: string, minLength: 1, description: The instance that ended. }
+                  path: { type: string, pattern: '^/', description: The removed worktree. }
         results:
           description: |
             Numbered outcomes; only those above the last recorded seq are processed. `expired` accepts only this
             node's live agent with a non-null stored expiry exactly equal to `detail.expires_at` and due on the
             server clock. Successful cleanup retires it with `agent_retired` (`by: node`,
-            `reason: expired`, `expires_at`, `pane_id`) and pushes normal desired state. Resends are idempotent;
+            `cause: deadline`, `reason: expired`, `expires_at`, `instance_id`) and pushes normal desired state. Resends are idempotent;
             invalid/stale/future/foreign cleanup is dropped. `expire_failed` is logged without retirement.
             These results use the existing durable report/ACK flow, not a separate queue. A node-initiated expiry
             close must not also be reported as a hand-close retirement.
@@ -2253,19 +2279,19 @@ components:
           items: { $ref: '#/components/schemas/UsageItem' }
         sleep_requests:
           description: |
-            Requests for a bound, enabled, unexpired omp agent in an unfocused `idle` or `done` pane.
-            Requires resume enabled, the exact stored session reported by the pane, and no configured Buzz
+            Requests for a bound, enabled, unexpired omp agent in an unfocused `idle` or `done` instance.
+            Requires resume enabled, the exact stored session reported by the instance, and no configured Buzz
             channel. The server rechecks eligibility, activity, revision and policy before persisting a sleep
             decision and sending desired state. The node does not stop the program before that confirmation.
           type: array
           items:
             type: object
             additionalProperties: false
-            required: [agent_id, pane_id, terminal_id, sleep_after, revision]
+            required: [agent_id, instance_id, uid, sleep_after, revision]
             properties:
               agent_id: { type: string }
-              pane_id: { type: string, minLength: 1 }
-              terminal_id: { type: string, minLength: 1 }
+              instance_id: { type: string, minLength: 1 }
+              uid: { type: string, minLength: 1 }
               sleep_after: { $ref: '#/components/schemas/SleepDuration' }
               revision: { type: integer, description: Per-agent revision from desired state. }
         wake_requests:
@@ -2311,23 +2337,23 @@ components:
         sleep_after: { $ref: '#/components/schemas/GlobalSleepAfter' }
         agents: { type: array, items: { $ref: '#/components/schemas/DesiredAgent' } }
         bindings:
-          description: Agent id → the pane it is bound to.
+          description: Agent id → the instance it is bound to.
           type: object
           additionalProperties:
             type: object
             additionalProperties: false
-            required: [pane_id]
+            required: [instance_id]
             properties:
-              pane_id: { type: string }
-              terminal_id: { type: string, description: 'Current terminal identity, when the bound instance reported one.' }
+              instance_id: { type: string }
+              uid: { type: string, description: 'The bound instance''s `uid`, when it reported one.' }
     DesiredAgent:
       type: object
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
-        - required: [reports_to, channels, sleep_terminal_id, last_active_at, created_at]
+        - required: [reports_to, channels, sleep_uid, last_active_at, created_at]
           properties:
             reports_to: { type: [string, 'null'], description: 'The principal id it reports to (an agent''s id is its principal id), or null.' }
-            sleep_terminal_id: { type: [string, 'null'], description: Terminal identity for the persisted sleep decision; node-only. }
+            sleep_uid: { type: [string, 'null'], description: 'The `uid` of the instance the persisted sleep decision was made for; node-only.' }
             last_active_at:
               type: [string, 'null']
               format: date-time
@@ -2355,5 +2381,5 @@ components:
       required: [type, error, detail]
       properties:
         type: { const: error }
-        error: { type: string, enum: [hello_required, bad_frame, revoked] }
+        error: { type: string, enum: [hello_required, protocol, bad_frame, revoked] }
         detail: { type: string }

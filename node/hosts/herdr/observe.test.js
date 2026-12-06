@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { observe, toObserved } = require('./observe');
+const { observe, toObserved, ownerHints, workspaceTokens, paneTokens } = require('./observe');
 
 // herdr 0.8.2 CLI stdout of `herdr workspace list`, `herdr pane list`, `herdr agent list`. w1 is a repo's main
 // checkout, w3 a linked worktree from `herdr worktree create --label CIO-7`.
@@ -27,27 +27,54 @@ const FIXTURE = {
     { agent: 'gemini', terminal_id: 't9', agent_status: 'idle', workspace_id: 'w2', tab_id: 'w2:t1', pane_id: 'w2:p1', focused: false, state_change_seq: 1, revision: 1, cwd: '/tmp' },
   ] } },
 };
-const cli = (args) => FIXTURE[args.join(' ')].result; // what node/herdr.js cli() returns
+const cli = (args) => FIXTURE[args.join(' ')].result; // what cli.js cli() returns
 
-test('observe maps herdr lists to the reconcile observed shape; panes carry their workspace tokens and their own', () => {
+test('observe maps herdr lists to instances; panes carry their workspace tokens and their own; workspaces and titles stay the adapter\'s', () => {
   const W1_TOKENS = [{ source: 'herdr-workspace', name: 'ci', text: 'ok' }, { source: 'herdr-workspace', name: 'mr_opened', text: '\u{F04C2} 3' }];
   const P2_TOKENS = [{ source: 'herdr-pane', name: 'ci', text: 'pane' }, { source: 'herdr-pane', name: 'prompt', text: 'hello' }, ...W1_TOKENS];
-  const { observed, workspaces } = observe(cli);
+  const { instances, workspaces, titles } = observe(cli);
   assert.deepEqual(workspaces, [
     { workspace_id: 'w1', label: 'cio', checkout_path: null, repo_root: null, tokens: W1_TOKENS },
     { workspace_id: 'w2', label: 'scratch', checkout_path: null, repo_root: null, tokens: [] },
     { workspace_id: 'w3', label: 'CIO-7', checkout_path: '/home/alice/.herdr/worktrees/app/w7', repo_root: '/home/alice/src/app', tokens: [] },
   ]);
-  assert.deepEqual(observed, [
-    { pane_id: 'w1:p1', workspace_id: 'w1', workspace_label: 'cio', checkout_path: null, repo_root: null, tokens: W1_TOKENS, tab_id: 'w1:t1', terminal_id: 't7',
-      focused: false, cwd: '/home/alice/agents/CIO', kind: null, agent_name: null, agent_status: null, session_id: null },
-    { pane_id: 'w1:p2', workspace_id: 'w1', workspace_label: 'cio', checkout_path: null, repo_root: null, tokens: P2_TOKENS, tab_id: 'w1:t1', terminal_id: 't8',
-      focused: true, cwd: '/home/alice/agents/CIO', kind: 'omp', agent_name: 'cio', agent_status: 'working', session_id: 'S-omp-1' },
-    { pane_id: 'w2:p1', workspace_id: 'w2', workspace_label: 'scratch', checkout_path: null, repo_root: null, tokens: [], tab_id: 'w2:t1', terminal_id: 't9',
-      focused: false, cwd: '/tmp', kind: 'gemini', agent_name: null, agent_status: 'idle', session_id: null },
-    { pane_id: 'w3:p1', workspace_id: 'w3', workspace_label: 'CIO-7', checkout_path: '/home/alice/.herdr/worktrees/app/w7', repo_root: '/home/alice/src/app', tokens: [],
-      tab_id: 'w3:t1', terminal_id: 't10', focused: false, cwd: '/home/alice/.herdr/worktrees/app/w7', kind: null, agent_name: null, agent_status: null, session_id: null },
+  assert.deepEqual(instances, [
+    { id: 'w1:p1', uid: 't7', workspace_id: 'w1', workspace_label: 'cio', tokens: W1_TOKENS,
+      focused: false, cwd: '/home/alice/agents/CIO', kind: null, name: null, status: null, session_id: null },
+    { id: 'w1:p2', uid: 't8', workspace_id: 'w1', workspace_label: 'cio', tokens: P2_TOKENS,
+      focused: true, cwd: '/home/alice/agents/CIO', kind: 'omp', name: 'cio', status: 'working', session_id: 'S-omp-1' },
+    { id: 'w2:p1', uid: 't9', workspace_id: 'w2', workspace_label: 'scratch', tokens: [],
+      focused: false, cwd: '/tmp', kind: 'gemini', name: null, status: 'idle', session_id: null },
+    { id: 'w3:p1', uid: 't10', workspace_id: 'w3', workspace_label: 'CIO-7', tokens: [],
+      focused: false, cwd: '/home/alice/.herdr/worktrees/app/w7', kind: null, name: null, status: null, session_id: null },
   ]);
+  assert.deepEqual([...titles], []);
+  const titled = observe((args) => (args[0] === 'pane' ? { panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_title: 'rostr-sleep:42' }] } : cli(args)));
+  assert.deepEqual([...titled.titles], [['w1:p1', 'rostr-sleep:42']]);
+  assert.ok(!('terminal_title' in titled.instances[0]));
+});
+
+test('owner hints: only in a linked worktree; the agent its label names (settings.label), the repo\'s main checkout (settings.repo)', () => {
+  const label = /^([A-Za-z][A-Za-z_]*)-[0-9]+$/;
+  const owners = (settings) => observe(cli, settings).instances.map((i) => i.owner);
+  assert.deepEqual(owners({}), [undefined, undefined, undefined, undefined]);
+  assert.deepEqual(owners({ label }), [undefined, undefined, undefined, { name: 'CIO' }]);
+  assert.deepEqual(owners({ repo: true }), [undefined, undefined, undefined, { cwd: '/home/alice/src/app' }]);
+  assert.deepEqual(owners({ label, repo: true }), [undefined, undefined, undefined, { name: 'CIO', cwd: '/home/alice/src/app' }]);
+  // a label the pattern does not match, or a workspace without one: the repo rule alone
+  assert.deepEqual(ownerHints({ checkout_path: '/w', repo_root: '/r/', label: 'scratch' }, { label, repo: true }), { cwd: '/r' });
+  assert.deepEqual(ownerHints({ checkout_path: '/w', repo_root: '/r', label: null }, { label }), null);
+  assert.equal(ownerHints({ checkout_path: null, repo_root: '/r', label: 'CIO-7' }, { label, repo: true }), null);
+  assert.equal(ownerHints(undefined, { label, repo: true }), null);
+});
+
+test('workspaceTokens, paneTokens: herdr {name: text} → tokens of that source, glyphs byte-exact', () => {
+  const GLYPH = '\u{F04C2}';
+  const t = (name, text, source = 'herdr-workspace') => ({ source, name, text });
+  assert.deepEqual(workspaceTokens({ mr_opened: `${GLYPH} 3`, ci: 'ok', Bad: 'x', n: null }), [t('ci', 'ok'), t('mr_opened', `${GLYPH} 3`)]);
+  assert.deepEqual(workspaceTokens(undefined), []);
+  assert.deepEqual(workspaceTokens(['x']), []);
+  assert.deepEqual(paneTokens({ prompt: 'hello', Bad: 'x' }), [t('prompt', 'hello', 'herdr-pane')]);
 });
 
 test('unknown herdr kinds are kept (they become untracked, never dropped)', () => {
@@ -64,7 +91,7 @@ test('pane tokens come from agent list when pane list lacks them', () => {
 
 test('a pane missing from agent list keeps its pane-list agent fields', () => {
   const o = toObserved([{ pane_id: 'w1:p1', workspace_id: 'w1', agent: 'claude', agent_status: 'blocked', agent_session: { value: 'S2' } }], [], []);
-  assert.deepEqual([o[0].kind, o[0].agent_status, o[0].session_id, o[0].agent_name], ['claude', 'blocked', 'S2', null]);
+  assert.deepEqual([o[0].kind, o[0].status, o[0].session_id, o[0].name], ['claude', 'blocked', 'S2', null]);
 });
 
 test("a session ref left by another agent in the pane is not this agent's session", () => {
@@ -76,13 +103,13 @@ test("a session ref left by another agent in the pane is not this agent's sessio
 
 test('a reply herdr did not answer with its list is no observation: observe throws instead of seeing no panes', () => {
   const good = (args) => FIXTURE[args.join(' ')].result;
-  // what node/herdr.js cli() returns for a notice printed before the JSON, an empty reply, a renamed field
+  // what cli.js cli() returns for a notice printed before the JSON, an empty reply, a renamed field
   for (const bad of ['notice: update available\n{"result":{}}', {}, { items: [] }, { panes: null, workspaces: {}, agents: 'none' }]) {
     for (const what of ['workspace', 'pane', 'agent']) {
       assert.throws(() => observe((args) => (args[0] === what ? bad : good(args))), { message: `herdr ${what} list: unexpected reply` }, JSON.stringify(bad));
     }
   }
-  assert.deepEqual(observe((args) => ({ [`${args[0]}s`]: [] })), { observed: [], workspaces: [] }); // an empty herdr is an answer
+  assert.deepEqual(observe((args) => ({ [`${args[0]}s`]: [] })), { instances: [], workspaces: [], titles: new Map() }); // an empty herdr is an answer
 });
 
 test('folders and session references are cleaned as the desired ones are, so both sides compare one spelling', () => {

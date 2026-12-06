@@ -13,6 +13,8 @@ function retryDelay(attempt, { minMs, maxMs } = RETRY, rand = Math.random) {
 
 // The node's one connection to the server (spec §8.2), reconnecting until close() or a fatal answer.
 // hello() builds the first frame on every (re)connect. send(frame, onSent) queues the latest frame of each type.
+// The retry delay starts over once the server has answered a hello with the desired state: one that takes the
+// connection and then refuses the hello (another node protocol) is redialled ever more slowly, up to a minute.
 // For reports, onSent fires only after the server confirms its commit; an unconfirmed report is resent on reconnect.
 // Fatal (no reconnect, onFatal(err)): HTTP 401/403 at upgrade, an `error` frame `revoked`, close 4000.
 function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () => {}, retry = RETRY, silenceMs = SILENCE_MS }) {
@@ -23,7 +25,6 @@ function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () =>
     ws = new WebSocket(url, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 10_000 });
     const sock = ws;
     sock.on('open', () => {
-      attempt = 0;
       log(`connected to ${url}`);
       write(sock, hello());
       for (const [type, p] of pending) { pending.delete(type); write(sock, p.frame, p.onSent); }
@@ -51,7 +52,7 @@ function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () =>
   function receive(data) {
     let frame;
     try { frame = JSON.parse(data); } catch { return log('ignored a non-JSON frame'); }
-    if (frame.type === 'desired') onDesired(frame);
+    if (frame.type === 'desired') { attempt = 0; onDesired(frame); }
     else if (frame.type === 'report_ack' && unconfirmed?.frame.report_id === frame.report_id) {
       const done = unconfirmed;
       unconfirmed = null;

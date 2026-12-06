@@ -1,5 +1,6 @@
 'use strict';
-// Observed channel: the pane the node bound the agent to. Display only; rostr never runs these commands.
+// Observed channel: the herdr pane the node bound the agent to (node/hosts/herdr). Display only; rostr never runs
+// these commands.
 const FIELDS = ['herdr_session', 'socket_path', 'pane_id', 'herdr_name'];
 
 function validate(config) {
@@ -30,4 +31,4 @@ function display(config, { node }) {
   return { text: `pane ${pane} on ${node.name}${session !== 'default' ? ` (session ${session})` : ''}`, commands };
 }
 
-module.exports = { id: 'herdr-pane', version: 1, source: 'observed', validate, display };
+module.exports = { id: 'herdr-pane', version: 1, source: 'observed', hosts: ['herdr'], validate, display };

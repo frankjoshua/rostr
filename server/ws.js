@@ -1,5 +1,6 @@
 'use strict';
 const { WebSocketServer } = require('ws');
+const { PROTOCOL } = require('../shared/protocol');
 
 const PING_MS = 20_000;
 // A move names the old node in data.changes.node_id.old.
@@ -59,6 +60,9 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
     if (!ws.helloDone && frame?.type !== 'hello') return closeWith(ws, 'hello_required', 'first frame must be hello');
     switch (frame?.type) {
       case 'hello':
+        if (frame.protocol !== PROTOCOL) {
+          return closeWith(ws, 'protocol', `this server speaks node protocol ${PROTOCOL}; update rostr on this computer`);
+        }
         model.nodeConnected(nodeId, frame);
         ws.helloDone = true;
         return push(nodeId);

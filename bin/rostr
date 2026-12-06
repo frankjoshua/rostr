@@ -28,7 +28,7 @@ const USAGE = `usage:
                   [--resume|--no-resume] [--relaunch|--no-relaunch] [--expires iso|none] [--sleep-after duration|never|default] [--json]
   rostr agent retire <ref> [--json]
   rostr agent wake <ref> [--json]
-  rostr adopt --node id --pane pane_id --space s --name n --profile p [--expires iso|none] [--json]
+  rostr adopt --node id --instance <instance id> --space s --name n --profile p [--expires iso|none] [--json]
   rostr channel add <ref> --type t --config '<json object>' [--ord n] [--json]
   rostr channel rm <ref> <channel-id> [--json]
   rostr space add <slug> --name n [--json]
@@ -42,7 +42,7 @@ const USAGE = `usage:
   rostr grant rm <grant-id> [--json]
 --reports-to: an agent (id or name) or a person principal id; none clears it.
 --artifacts: replaces the list of {url, metadata} records; '[]' clears it.
-agent --expires: closes the agent's verified pane and retires it at expiry; none clears the date.
+agent --expires: closes the agent's verified instance and retires it at expiry; none clears the date.
 sleep-after: a positive whole number with s, m, h or d (e.g. 90m); off stops future sleeping server-wide.
 agent --sleep-after: never opts out; default inherits the server setting. Server-wide off overrides all agents.
 schedule --config: registers or updates rostr's inventory only; never changes a native scheduler.
@@ -515,10 +515,10 @@ const COMMANDS = {
   },
 
   async adopt(args) {
-    const { values } = parse(args, { node: str, pane: str, space: str, name: str, profile: str, expires: str }, 0);
-    required(values, ['node', 'pane', 'space', 'name', 'profile']);
+    const { values } = parse(args, { node: str, instance: str, space: str, name: str, profile: str, expires: str }, 0);
+    required(values, ['node', 'instance', 'space', 'name', 'profile']);
     const r = await api('POST', '/v1/agents/adopt', {
-      node: values.node, pane_id: values.pane, space: values.space, name: values.name, profile: values.profile,
+      node: values.node, instance_id: values.instance, space: values.space, name: values.name, profile: values.profile,
       ...(values.expires !== undefined && { expires_at: values.expires === 'none' ? null : values.expires }),
     });
     return values.json ? r : esc(`adopted ${r.agent.id} ${r.agent.name}`);

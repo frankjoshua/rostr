@@ -1,250 +1,210 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { agentChanges, watchPanes, keepDesired, releasedPanes, retiring, pruneRemoved, KEEP_REMOVED_MS, CONFIRM_MS } = require('./register');
+const { agentChanges, ownerOf } = require('./register');
+const { retiring, released } = require('./ends');
 
-const register = { space: 'personal', profiles: { omp: 'omp', claude: 'cl' }, label: /^([A-Za-z][A-Za-z_]*)-[0-9]+$/, repo: false };
+// What a host's adapter says about whose worker an instance's agent is (herdr: a linked worktree whose label names
+// CTO, in the repo whose main checkout is /src/app; see node/hosts/herdr/observe.test.js for how it gets there).
+const register = { space: 'personal', profiles: { omp: 'omp', claude: 'cl' }, paths: [] };
 const CTO = { id: 'a-cto', name: 'CTO', space_slug: 'work', kind: 'omp', cwd: '/agents/cto', reports_to: null };
 const row = (over) => ({ ...CTO, ...over });
-const pane = (over) => ({ pane_id: 'w8:p1', workspace_id: 'w8', workspace_label: 'CTO-68', checkout_path: '/w/a', repo_root: '/src/app', cwd: '/w/a',
-  kind: 'omp', agent_name: null, agent_status: 'idle', session_id: 'S1', ...over });
-const plain = (over) => pane({ pane_id: 'w2:p1', workspace_id: 'w2', workspace_label: 'notes', checkout_path: null, repo_root: null, cwd: '/home/alice/notes', ...over });
+const inst = (over) => ({ id: 'w8:p1', workspace_id: 'w8', workspace_label: 'CTO-68', owner: { name: 'CTO' }, cwd: '/w/a',
+  kind: 'omp', name: null, status: 'idle', session_id: 'S1', ...over });
+const plain = (over) => inst({ id: 'w2:p1', workspace_id: 'w2', workspace_label: 'notes', owner: undefined, cwd: '/home/alice/notes', ...over });
 const run = (over) => {
   const all = over.all ?? over.agents ?? [CTO];
-  return agentChanges({ register, agents: all, all, observed: [pane()], matches: {}, ...over });
+  return agentChanges({ register, agents: all, all, observed: [inst()], matches: {}, ...over });
 };
 const fields = (c) => [c.name, c.space, c.reports_to];
+const gone = { at: 1, reason: 'worktree_removed' };
 
-test('an untracked agent in a matching linked worktree is registered, reporting to the named agent in its space', () => {
+test('an untracked agent whose host names the agent it works for is registered, reporting to that agent in its space', () => {
   assert.deepEqual(run({}).changes, [{
-    op: 'register', pane_id: 'w8:p1', name: 'CTO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
+    op: 'register', instance_id: 'w8:p1', name: 'CTO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
     workspace_label: 'CTO-68', session_id: 'S1', reports_to: 'a-cto',
   }]);
-  assert.equal(run({ observed: [pane({ kind: 'claude', session_id: null })] }).changes[0].profile, 'cl');
-  assert.equal(run({ observed: [pane({ kind: 'claude', session_id: null })] }).changes[0].session_id, null);
+  assert.equal(run({ observed: [inst({ kind: 'claude', session_id: null })] }).changes[0].profile, 'cl');
+  assert.equal(run({ observed: [inst({ kind: 'claude', session_id: null })] }).changes[0].session_id, null);
 });
 
-test('an untracked agent outside a worktree goes to register.space with no manager, even when its label would name one', () => {
+test('an untracked agent with no owner hint goes to register.space with no manager, even when its label would name one', () => {
   assert.deepEqual(run({ observed: [plain()] }).changes, [{
-    op: 'register', pane_id: 'w2:p1', name: 'notes', space: 'personal', kind: 'omp', cwd: '/home/alice/notes', profile: 'omp',
+    op: 'register', instance_id: 'w2:p1', name: 'notes', space: 'personal', kind: 'omp', cwd: '/home/alice/notes', profile: 'omp',
     workspace_label: 'notes', session_id: 'S1', reports_to: null,
   }]);
   assert.deepEqual(fields(run({ observed: [plain({ workspace_label: 'CTO-68' })] }).changes[0]), ['CTO-68', 'personal', null]);
 });
 
-test('name: the herdr agent name, else the workspace label, else the folder name', () => {
-  assert.equal(run({ observed: [plain({ agent_name: 'scribe' })] }).changes[0].name, 'scribe');
+test("name: the host's name for the instance, else the workspace label, else the folder name", () => {
+  assert.equal(run({ observed: [plain({ name: 'scribe' })] }).changes[0].name, 'scribe');
   assert.equal(run({ observed: [plain()] }).changes[0].name, 'notes');
   assert.equal(run({ observed: [plain({ workspace_label: null, cwd: '/home/alice/src/app' })] }).changes[0].name, 'app');
-  assert.equal(run({ observed: [pane({ agent_name: 'scribe' })] }).changes[0].name, 'scribe'); // a worktree's agent too
+  assert.equal(run({ observed: [inst({ name: 'scribe' })] }).changes[0].name, 'scribe'); // a worker too
 });
 
-test('manager lookup: case-insensitive name; no match, several matches or a label that does not match → register.space, no manager', () => {
+test('owner by name: case-insensitive; no match or several matches → register.space, no manager', () => {
   assert.equal(run({ agents: [row({ name: 'cto' })] }).changes[0].reports_to, 'a-cto');
   assert.deepEqual(fields(run({ agents: [row({ name: 'CFO' })] }).changes[0]), ['CTO-68', 'personal', null]);
   assert.deepEqual(fields(run({ agents: [row(), row({ id: 'a-cto2', name: 'cto', space_slug: 'other' })] }).changes[0]), ['CTO-68', 'personal', null]);
-  for (const label of ['scratch', 'CTO-x', 'CTO-68b']) assert.deepEqual(fields(run({ observed: [pane({ workspace_label: label })] }).changes[0]), [label, 'personal', null], label);
-  assert.deepEqual(fields(run({ observed: [pane({ workspace_label: null })] }).changes[0]), ['a', 'personal', null]); // named after its folder
+  assert.deepEqual(fields(run({ observed: [inst({ workspace_label: null, owner: undefined })] }).changes[0]), ['a', 'personal', null]); // named after its folder
 });
 
-test('repo rule: with repo on, a worktree no label rule resolves reports to the single runnable agent in its repo root', () => {
+test('owner by folder: when no name resolves, the single runnable agent in that folder', () => {
   const APP = row({ id: 'a-app', name: 'app', space_slug: 'work', cwd: '/src/app/' }); // cwd compared path-normalised
-  const repo = { ...register, repo: true };
-  const go = (over) => agentChanges({ register: repo, agents: [CTO, APP], all: [CTO, APP], observed: [pane()], matches: {}, ...over }).changes;
-  const feature = pane({ workspace_label: 'feature' });
+  const go = (over) => agentChanges({ register, agents: [CTO, APP], all: [CTO, APP], observed: [inst()], matches: {}, ...over }).changes;
+  const feature = inst({ workspace_label: 'feature', owner: { cwd: '/src/app' } });
   assert.deepEqual(go({ observed: [feature] }), [{
-    op: 'register', pane_id: 'w8:p1', name: 'feature', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
+    op: 'register', instance_id: 'w8:p1', name: 'feature', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
     workspace_label: 'feature', session_id: 'S1', reports_to: 'a-app',
   }]);
-  assert.equal(go({})[0].reports_to, 'a-cto');                                   // the label rule comes first
-  assert.equal(go({ observed: [pane({ workspace_label: 'CFO-1' })] })[0].reports_to, 'a-app'); // label names no agent: repo rule
-  assert.equal(go({ register, observed: [feature] })[0].reports_to, null);       // repo off
-  assert.equal(go({ register: { ...repo, label: null } })[0].reports_to, 'a-app'); // repo only
-  assert.equal(go({ observed: [pane({ workspace_label: 'feature', repo_root: '/src/other' })] })[0].reports_to, null); // no agent in that repo
+  assert.equal(go({ observed: [inst({ owner: { name: 'CTO', cwd: '/src/app' } })] })[0].reports_to, 'a-cto'); // the name comes first
+  assert.equal(go({ observed: [inst({ owner: { name: 'CFO', cwd: '/src/app' } })] })[0].reports_to, 'a-app'); // names no agent: the folder
+  assert.equal(go({ observed: [inst({ workspace_label: 'feature', owner: undefined })] })[0].reports_to, null); // no hint
+  assert.equal(go({ observed: [inst({ owner: { cwd: '/src/other' } })] })[0].reports_to, null);              // no agent in that folder
   const twin = row({ id: 'a-app2', name: 'app2', cwd: '/src/app' });
   assert.equal(go({ agents: [CTO, APP, twin], all: [CTO, APP, twin], observed: [feature] })[0].reports_to, null); // two candidates
-  assert.equal(go({ agents: [CTO], all: [CTO, APP], observed: [feature] })[0].reports_to, null); // the repo agent is not runnable here
+  assert.equal(go({ agents: [CTO], all: [CTO, APP], observed: [feature] })[0].reports_to, null); // that agent is not runnable here
+});
+
+test('owner by instance: the agent bound to the instance the host names, before any name or folder', () => {
+  const boundTo = new Map([['T1', 'a-cto']]);
+  const APP = row({ id: 'a-app', name: 'app', cwd: '/src/app' });
+  assert.equal(ownerOf({ instance: 'T1', name: 'app', cwd: '/src/app' }, [CTO, APP], boundTo), CTO);
+  assert.equal(ownerOf({ instance: 'T9', name: 'app' }, [CTO, APP], boundTo), APP); // bound to no one: the next hint
+  assert.equal(ownerOf({ instance: 'T9' }, [CTO, APP], boundTo), null);
+  assert.equal(ownerOf(undefined, [CTO], boundTo), null);
+  // a subagent thread of a bound thread is registered as its worker
+  const sub = inst({ id: 'T2', owner: { instance: 'T1' }, workspace_label: 'app' });
+  assert.deepEqual(fields(run({ observed: [inst({ id: 'T1', owner: undefined }), sub], matches: { 'a-cto': 'T1' } }).changes[0]), ['app', 'work', 'a-cto']);
+});
+
+test('space: the longest register.paths prefix the folder is under, else register.space; a manager\'s space wins', () => {
+  const paths = [['/home/alice/work/app', 'app'], ['/home/alice/work', 'work']]; // as node/config.js sorts them
+  const space = (cwd, over = {}) => run({ register: { ...register, paths }, observed: [plain({ cwd, ...over })] }).changes[0].space;
+  assert.equal(space('/home/alice/work/app/src'), 'app');
+  assert.equal(space('/home/alice/work/app'), 'app');
+  assert.equal(space('/home/alice/work/api'), 'work');
+  assert.equal(space('/home/alice/workshop'), 'personal'); // shares a prefix, is not under it
+  assert.equal(space('/home/alice/notes'), 'personal');
+  assert.equal(space('/home/alice/work/api', { owner: { name: 'CTO' } }), 'work'); // CTO's own space
 });
 
 test('several agents in one folder, with or without sessions, each produce a register item (the server names them name, name-2)', () => {
-  const observed = [pane(), pane({ pane_id: 'w8:p2', kind: 'claude', session_id: 'S2' })];
-  assert.deepEqual(run({ observed }).changes.map((c) => [c.op, c.pane_id, c.name, c.profile, c.session_id, c.reports_to]),
+  const observed = [inst(), inst({ id: 'w8:p2', kind: 'claude', session_id: 'S2' })];
+  assert.deepEqual(run({ observed }).changes.map((c) => [c.op, c.instance_id, c.name, c.profile, c.session_id, c.reports_to]),
     [['register', 'w8:p1', 'CTO-68', 'omp', 'S1', 'a-cto'], ['register', 'w8:p2', 'CTO-68', 'cl', 'S2', 'a-cto']]);
-  const quiet = [plain({ session_id: null }), plain({ pane_id: 'w2:p2', session_id: null })];
-  assert.deepEqual(run({ observed: quiet }).changes.map((c) => [c.pane_id, c.name, c.session_id]), [['w2:p1', 'notes', null], ['w2:p2', 'notes', null]]);
+  const quiet = [plain({ session_id: null }), plain({ id: 'w2:p2', session_id: null })];
+  assert.deepEqual(run({ observed: quiet }).changes.map((c) => [c.instance_id, c.name, c.session_id]), [['w2:p1', 'notes', null], ['w2:p2', 'notes', null]]);
 });
 
-test('a plain shell, a missing profile, a held pane or register off is skipped', () => {
-  assert.deepEqual(run({ observed: [pane({ kind: null, agent_status: null })] }).changes, []);
+test('a plain shell, a missing profile, a held instance or register off is skipped; a host may say what profile it runs', () => {
+  assert.deepEqual(run({ observed: [inst({ kind: null, status: null })] }).changes, []);
   const r = run({ observed: [plain({ kind: 'codex' })] });
   assert.deepEqual([r.changes, [...r.missingProfiles]], [[], ['codex']]);
+  assert.equal(run({ observed: [plain({ kind: 'codex', profile: 'codex-main' })] }).changes[0].profile, 'codex-main');
+  assert.equal(run({ observed: [plain({ profile: 'omp-main' })] }).changes[0].profile, 'omp'); // the node's own for the kind first
   assert.deepEqual(run({ held: new Set(['w8:p1']) }).changes, []); // bound to a refused or retiring agent, or in a conflict
-  assert.deepEqual(agentChanges({ register: null, agents: [CTO], all: [CTO], observed: [pane(), plain()], matches: {} }).changes, []);
+  assert.deepEqual(agentChanges({ register: null, agents: [CTO], all: [CTO], observed: [inst(), plain()], matches: {} }).changes, []);
 });
 
-test('a bound agent is not registered again; in a worktree it is linked only while its reports_to is null, never to itself', () => {
+test('a bound agent is not registered again; a worker is linked only while its reports_to is null, never to itself', () => {
   const W = row({ id: 'a-w', name: 'CTO-68', cwd: '/w/a' });
   const matches = { 'a-w': 'w8:p1' };
   assert.deepEqual(run({ agents: [CTO, W], matches }).changes, [{ op: 'link', agent_id: 'a-w', reports_to: 'a-cto' }]);
   assert.deepEqual(run({ agents: [CTO, { ...W, reports_to: 'p-someone' }], matches }).changes, []); // a manual link stays
   assert.deepEqual(run({ agents: [CTO, { ...W, reports_to: undefined }], matches }).changes, []);    // a server without reports_to
   assert.deepEqual(run({ agents: [CTO], matches: { 'a-cto': 'w8:p1' } }).changes, []);                // the manager itself
-  assert.deepEqual(run({ agents: [CTO, W], matches: { 'a-w': 'w2:p1' }, observed: [plain({ workspace_label: 'CTO-68' })] }).changes, []); // not a worktree
+  assert.deepEqual(run({ agents: [CTO, W], matches: { 'a-w': 'w2:p1' }, observed: [plain({ workspace_label: 'CTO-68' })] }).changes, []); // no hint
   // an exited bound agent (plain shell) is still bound: no register, a link while reports_to is null
-  assert.deepEqual(run({ agents: [CTO, W], matches, observed: [pane({ kind: null })] }).changes.map((c) => c.op), ['link']);
+  assert.deepEqual(run({ agents: [CTO, W], matches, observed: [inst({ kind: null })] }).changes.map((c) => c.op), ['link']);
+  // links belong to [register]: off, a bound worker is left as it is
+  assert.deepEqual(run({ register: null, agents: [CTO, W], matches }).changes, []);
 });
 
 test('pending items stop once desired shows the result', () => {
   assert.equal(run({}).changes.length, 1);
-  // the server registered and bound the pane: reconcile matches it, reports_to is set
+  // the server registered and bound the instance: reconcile matches it, reports_to is set
   const W = row({ id: 'a-w', name: 'CTO-68', cwd: '/w/a', reports_to: 'p-cto' });
   assert.deepEqual(run({ agents: [CTO, W], matches: { 'a-w': 'w8:p1' } }).changes, []);
   // retire: once the agent is gone from desired, nothing is repeated
-  assert.equal(agentChanges({ register, agents: [], all: [W], observed: [], matches: {}, removed: { '/w/a': 1 } }).changes.length, 1);
-  assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, removed: { '/w/a': 1 } }).changes, []);
-  assert.equal(agentChanges({ register, agents: [], all: [W], observed: [], matches: {}, closed: { 'a-w': { pane_id: 'w8:p1' } } }).changes.length, 1);
-  assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, closed: { 'a-w': { pane_id: 'w8:p1' } } }).changes, []);
-  assert.equal(agentChanges({ register, agents: [], all: [W], observed: [], matches: {}, exits: { 'a-w': { pane_id: 'w8:p1' } } }).changes.length, 1);
-  assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, exits: { 'a-w': { pane_id: 'w8:p1' } } }).changes, []);
+  const ended = { 'a-w': { instance_id: 'w8:p1', cause: 'owner', reason: 'closed' } };
+  assert.equal(agentChanges({ register, agents: [], all: [W], observed: [], matches: {}, removed: { '/w/a': gone } }).changes.length, 1);
+  assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, removed: { '/w/a': gone } }).changes, []);
+  assert.equal(agentChanges({ register, agents: [], all: [W], observed: [], matches: {}, ended }).changes.length, 1);
+  assert.deepEqual(agentChanges({ register, agents: [], all: [], observed: [], matches: {}, ended }).changes, []);
 });
 
-test('retire: agents whose cwd is the removed checkout or under it, not a sibling sharing its prefix', () => {
+test('retire: agents whose cwd is the removed path or under it, not a sibling sharing its prefix', () => {
   const all = [row({ id: 'a', cwd: '/w/a' }), row({ id: 'b', cwd: '/w/a/sub' }), row({ id: 'c', cwd: '/w/ab' }), row({ id: 'd', cwd: '/w' })];
-  assert.deepEqual(retiring(all, { '/w/a': 1 }), { a: '/w/a', b: '/w/a' });
-  const { changes } = agentChanges({ register: null, agents: [], all, observed: [], matches: {}, removed: { '/w/a': 1 } });
-  assert.deepEqual(changes, [{ op: 'retire', agent_id: 'a', checkout_path: '/w/a' }, { op: 'retire', agent_id: 'b', checkout_path: '/w/a' }]);
-  // a pane still showing a removed checkout is never registered
-  assert.deepEqual(run({ removed: { '/w/a': 1 } }).changes, []);
+  assert.deepEqual(retiring(all, { '/w/a': gone }), { a: '/w/a', b: '/w/a' });
+  const { changes } = agentChanges({ register: null, agents: [], all, observed: [], matches: {}, removed: { '/w/a': gone } });
+  assert.deepEqual(changes, [
+    { op: 'retire', agent_id: 'a', cause: 'owner', reason: 'worktree_removed', path: '/w/a' },
+    { op: 'retire', agent_id: 'b', cause: 'owner', reason: 'worktree_removed', path: '/w/a' },
+  ]);
+  // an instance still showing a folder under a removed path is never registered: it would be retired next
+  assert.deepEqual(run({ removed: { '/w/a': gone } }).changes, []);
+  assert.deepEqual(run({ removed: { '/w/a': gone }, observed: [inst({ cwd: '/w/a/sub' })] }).changes, []);
+  assert.equal(run({ removed: { '/w/a': gone }, observed: [inst({ cwd: '/w/ab' })] }).changes.length, 1);
 });
 
-test('retire: an agent whose pane was closed by hand, or whose program ended, with the pane, register on or off', () => {
-  const closed = { 'a-cto': { pane_id: 'w1:p1', at: 5 } };
-  assert.deepEqual(agentChanges({ register: null, agents: [], all: [CTO], observed: [], matches: {}, closed }).changes,
-    [{ op: 'retire', agent_id: 'a-cto', reason: 'pane_closed', pane_id: 'w1:p1' }]);
-  assert.deepEqual(agentChanges({ register: null, agents: [], all: [CTO], observed: [], matches: {}, exits: closed }).changes,
-    [{ op: 'retire', agent_id: 'a-cto', reason: 'exited', pane_id: 'w1:p1' }]);
-  assert.deepEqual(keepDesired({ ...closed, 'a-gone': { pane_id: 'w9:p1', at: 5 } }, [CTO]), closed);
+test('retire: an agent whose instance its owner closed, or whose program ended, with the instance, register on or off', () => {
+  const end = (cause, reason) => ({ 'a-cto': { instance_id: 'w1:p1', cause, reason, at: 5 } });
+  assert.deepEqual(agentChanges({ register: null, agents: [], all: [CTO], observed: [], matches: {}, ended: end('owner', 'closed') }).changes,
+    [{ op: 'retire', agent_id: 'a-cto', cause: 'owner', reason: 'closed', instance_id: 'w1:p1' }]);
+  assert.deepEqual(agentChanges({ register: null, agents: [], all: [CTO], observed: [], matches: {}, ended: end('program', 'exited') }).changes,
+    [{ op: 'retire', agent_id: 'a-cto', cause: 'program', reason: 'exited', instance_id: 'w1:p1' }]);
+  assert.deepEqual(agentChanges({ register, agents: [], all: [CTO], observed: [], matches: {}, ended: end('owner', 'settled') }).changes,
+    [{ op: 'retire', agent_id: 'a-cto', cause: 'owner', reason: 'settled', instance_id: 'w1:p1' }]); // a recorded end, in the host's word
 });
 
-test('after an exit: the pane is not registered while the old program is gone; a program started there again is a new agent', () => {
+test('after an exit: the instance is not registered while the old program is gone; a program started there again is a new agent', () => {
   const S = row({ id: 'a-solo', name: 'notes', cwd: '/home/alice/notes', relaunch_on_exit: false });
-  const exits = { 'a-solo': { pane_id: 'w2:p1', at: 5 } };
-  const shell = plain({ terminal_id: 't1', kind: null, agent_status: null, session_id: null });
-  // pending: the agent is left out of reconcile (unmatched), its pane held while desired still binds it to the pane
-  const pending = agentChanges({ register, agents: [CTO], all: [CTO, S], observed: [plain({ terminal_id: 't1' })], matches: {}, held: new Set(['w2:p1']), exits });
-  assert.deepEqual(pending.changes, [{ op: 'retire', agent_id: 'a-solo', reason: 'exited', pane_id: 'w2:p1' }]);
-  // retired: the bindings dropped it when it left reconcile, so its pane is not released
-  assert.deepEqual(releasedPanes({}, { bindings: {}, agents: [CTO], observed: [shell] }), {});
+  const ended = { 'a-solo': { instance_id: 'w2:p1', cause: 'program', reason: 'exited', at: 5 } };
+  const shell = plain({ uid: 't1', kind: null, status: null, session_id: null });
+  // pending: the agent is left out of reconcile (unmatched), its instance held while desired still binds it there
+  const pending = agentChanges({ register, agents: [CTO], all: [CTO, S], observed: [plain({ uid: 't1' })], matches: {}, held: new Set(['w2:p1']), ended });
+  assert.deepEqual(pending.changes, [{ op: 'retire', agent_id: 'a-solo', cause: 'program', reason: 'exited', instance_id: 'w2:p1' }]);
+  // retired: the bindings dropped it when it left reconcile, so its instance is not let go
+  assert.deepEqual(released({}, { bindings: {}, agents: [CTO], observed: [shell] }), {});
   assert.deepEqual(agentChanges({ register, agents: [CTO], all: [CTO], observed: [shell], matches: {} }).changes, []);
-  const again = plain({ terminal_id: 't1', session_id: 'S2' });
-  assert.deepEqual(releasedPanes({}, { bindings: {}, agents: [CTO], observed: [again] }), {});
-  assert.deepEqual(agentChanges({ register, agents: [CTO], all: [CTO], observed: [again], matches: {} }).changes.map((c) => [c.op, c.pane_id, c.session_id]),
+  const again = plain({ uid: 't1', session_id: 'S2' });
+  assert.deepEqual(released({}, { bindings: {}, agents: [CTO], observed: [again] }), {});
+  assert.deepEqual(agentChanges({ register, agents: [CTO], all: [CTO], observed: [again], matches: {} }).changes.map((c) => [c.op, c.instance_id, c.session_id]),
     [['register', 'w2:p1', 'S2']]);
 });
 
-test('released: a pane whose agent left desired while running there is held until that agent exits', () => {
-  const running = (o) => plain({ pane_id: 'w2:p1', terminal_id: 't1', ...o });
-  const bindings = { 'a-gone': { pane_id: 'w2:p1' }, 'a-cto': { pane_id: 'w1:p1' } };
-  let released = releasedPanes({}, { bindings, agents: [CTO], observed: [running(), pane({ pane_id: 'w1:p1' })] });
-  assert.deepEqual(released, { 'w2:p1': 't1' });                                                 // retired; CTO still desired
-  assert.deepEqual(run({ observed: [running()], held: new Set(Object.keys(released)) }).changes, []);
-  released = releasedPanes(released, { bindings: {}, agents: [CTO], observed: [running()] });    // bindings no longer name it
-  assert.deepEqual(released, { 'w2:p1': 't1' });
-  assert.deepEqual(releasedPanes(released, { bindings: {}, agents: [CTO], observed: [running({ kind: null })] }), {}); // it exited
-  assert.deepEqual(releasedPanes(released, { bindings: {}, agents: [CTO], observed: [running({ terminal_id: 't2' })] }), {}); // another terminal
-  assert.deepEqual(releasedPanes(released, { bindings: {}, agents: [CTO], observed: [] }), {});   // pane gone
-});
-
-test('removed paths: kept while a desired agent is in them, for at most 7 days', () => {
-  const now = 10 * KEEP_REMOVED_MS;
-  const agents = [row({ cwd: '/w/a/sub' })];
-  assert.deepEqual(pruneRemoved({ '/w/a': now - 1000, '/w/b': now - 1000, '/w/a/sub/x': now }, agents, now), { '/w/a': now - 1000 });
-  assert.deepEqual(pruneRemoved({ '/w/a': now - KEEP_REMOVED_MS }, agents, now), {});
-  assert.deepEqual(pruneRemoved({ '/w/a': now }, [row({ cwd: '/w/ab' })], now), {});
-});
-
-const watch = (o) => watchPanes({ gone: new Map(), observed: [], exited: new Set(), ...o });
-const at = (pane_id, terminal_id, kind = 'omp') => ({ pane_id, terminal_id, kind });
-
-test('hand close: a seen pane missing from two observations CONFIRM_MS apart, with no exit announced', () => {
-  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }], ['b', { pane_id: 'w2:p1', terminal_id: 't2', running: true }]]);
-  const step = (s, gone, now, ends = new Set()) => watch({ seen: s, gone, observed: [at('w2:p1', 't2')], ends, now });
-  for (const ends of [new Set(), new Set(['a'])]) {                                     // the same whatever relaunch_on_exit
-    const first = step(seen, new Map(), 1000, ends);
-    assert.deepEqual(first.confirmed, []);
-    assert.deepEqual([...first.gone], [['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'pane_closed', at: 1000 }]]);
-    assert.deepEqual([...first.seen.keys()], ['a', 'b']);                                // still watched until confirmed
-    assert.deepEqual(step(first.seen, first.gone, 1000 + CONFIRM_MS - 1, ends).confirmed, []); // too soon
-    const second = step(first.seen, first.gone, 1000 + CONFIRM_MS, ends);
-    assert.deepEqual(second.confirmed, [{ agent_id: 'a', pane_id: 'w1:p1', reason: 'pane_closed' }]);
-    assert.deepEqual([...second.seen.keys()], ['b']);
-    assert.equal(second.gone.size, 0);
-  }
-});
-
-test('hand close: not when the pane comes back, keeps its terminal under a new pane id, or herdr announced its exit', () => {
-  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
-  const gone = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'pane_closed', at: 0 }]]);
-  const later = CONFIRM_MS * 2;
-  const back = watch({ seen, gone, observed: [at('w1:p1', 't1')], now: later });
-  assert.deepEqual([back.confirmed, back.gone.size, [...back.seen.keys()]], [[], 0, ['a']]);
-  const moved = watch({ seen, gone, observed: [at('w5:p2', 't1')], now: later });
-  assert.deepEqual([moved.confirmed, moved.gone.size], [[], 0]);
-  const exited = watch({ seen, gone, exited: new Set(['w1:p1']), now: later });
-  assert.deepEqual([exited.confirmed, exited.gone.size, exited.seen.size], [[], 0, 0]); // forgotten: relaunched like any exit
-  // nothing seen in this run (a restarted herdr, a client that was not watching): nothing can be a hand close
-  assert.deepEqual(watch({ seen: new Map(), now: later }).confirmed, []);
-});
-
-test('exit: an agent not relaunched on exit, seen running, whose pane runs no agent or died, confirmed CONFIRM_MS later', () => {
-  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
-  const ends = new Set(['a']);
-  // quit, the pane stays (a plain shell)
-  const first = watch({ seen, observed: [at('w1:p1', 't1', null)], ends, now: 1000 });
-  assert.deepEqual([first.confirmed, [...first.gone]], [[], [['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'exited', at: 1000 }]]]);
-  assert.deepEqual(watch({ seen: first.seen, gone: first.gone, observed: [at('w1:p1', 't1', null)], ends, now: 1000 + CONFIRM_MS - 1 }).confirmed, []);
-  const second = watch({ seen: first.seen, gone: first.gone, observed: [at('w1:p1', 't1', null)], ends, now: 1000 + CONFIRM_MS });
-  assert.deepEqual([second.confirmed, second.gone.size, second.seen.size], [[{ agent_id: 'a', pane_id: 'w1:p1', reason: 'exited' }], 0, 0]);
-  // its pane died (pane.exited) and herdr removed it; the exit stays an exit once herdr forgets the pane
-  const died = watch({ seen, exited: new Set(['w1:p1']), ends, now: 1000 });
-  assert.deepEqual([...died.gone.values()].map((g) => g.reason), ['exited']);
-  assert.deepEqual(watch({ seen: died.seen, gone: died.gone, ends, now: 1000 + CONFIRM_MS }).confirmed, [{ agent_id: 'a', pane_id: 'w1:p1', reason: 'exited' }]);
-  // the shell first, then the pane gone with the exit announced: one exit, timed from the first look
-  assert.deepEqual(watch({ seen: first.seen, gone: first.gone, exited: new Set(['w1:p1']), ends, now: 1000 + CONFIRM_MS }).confirmed,
-    [{ agent_id: 'a', pane_id: 'w1:p1', reason: 'exited' }]);
-});
-
-test('exit: not when started again in time, relaunched on exit, never seen running this run, or nothing seen', () => {
-  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
-  const gone = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true, reason: 'exited', at: 0 }]]);
-  const later = CONFIRM_MS * 2;
-  const again = watch({ seen, gone, observed: [at('w1:p1', 't1')], ends: new Set(['a']), now: later });
-  assert.deepEqual([again.confirmed, again.gone.size, [...again.seen.keys()]], [[], 0, ['a']]);
-  const shell = [at('w1:p1', 't1', null)];
-  const relaunched = watch({ seen, observed: shell, now: later });                       // relaunch_on_exit: reconcile holds it
-  assert.deepEqual([relaunched.confirmed, relaunched.gone.size, [...relaunched.seen.keys()]], [[], 0, ['a']]);
-  assert.deepEqual(watch({ seen, exited: new Set(['w1:p1']), now: later }).seen.size, 0); // relaunch_on_exit, pane died: relaunched
-  // a shell already when this run first saw it (a restarted herdr or client): reconcile holds and relaunches it
-  const idle = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: false }]]);
-  assert.deepEqual(watch({ seen: idle, observed: shell, ends: new Set(['a']), now: later }).gone.size, 0);
-  assert.deepEqual(watch({ seen: idle, exited: new Set(['w1:p1']), ends: new Set(['a']), now: later }).gone.size, 0);
-  assert.deepEqual(watch({ seen: new Map(), observed: shell, ends: new Set(['a']), now: later }).confirmed, []);
-});
-
-test('expiry cleanup is never reclassified as a hand close or program exit, including a pending confirmation', () => {
-  const seen = new Map([['a', { pane_id: 'w1:p1', terminal_id: 't1', running: true }]]);
-  const gone = new Map([['a', { ...seen.get('a'), reason: 'pane_closed', at: 0 }]]);
-  for (const exited of [new Set(), new Set(['w1:p1'])]) {
-    const r = watchPanes({ seen, gone, observed: [], exited, ends: new Set(['a']), ignored: new Set(['a']), now: CONFIRM_MS * 2 });
-    assert.deepEqual(r.confirmed, []);
-    assert.equal(r.seen.size, 0);
-    assert.equal(r.gone.size, 0);
-  }
-});
-
-test('expiry intent blocks stale generic retire changes and registration of its held pane', () => {
+test('expiry intent blocks stale generic retire changes and registration of its held instance', () => {
   const result = run({
     ignored: new Set([CTO.id]), held: new Set(['w8:p1']),
-    removed: { '/agents/cto': 1 }, closed: { [CTO.id]: { pane_id: 'w8:p1' } }, exits: { [CTO.id]: { pane_id: 'w8:p1' } },
+    removed: { '/agents/cto': gone }, ended: { [CTO.id]: { instance_id: 'w8:p1', cause: 'owner', reason: 'closed' } },
   });
   assert.deepEqual(result.changes, []);
+});
+
+test('describes host: a bound agent takes its name, kind, folder, profile and label from its instance; nothing when they agree', () => {
+  const T = row({ id: 'a-t', name: 'New thread', kind: 'claude', cwd: '/src/app', profile: 'claudeAgent', workspace_label: 'app' });
+  const thread = (over) => ({ id: 'T1', session_id: 'T1', kind: 'claude', name: 'New thread', cwd: '/src/app', profile: 'claudeAgent', workspace_label: 'app', status: 'idle', ...over });
+  const go = (over, more = {}) => agentChanges({ register: null, describes: 'host', agents: [T], all: [T], observed: [thread(over)], matches: { 'a-t': 'T1' }, ...more }).changes;
+  assert.deepEqual(go({}), []);
+  assert.deepEqual(go({ name: '  Fix the flaky test ' }), [{ op: 'describe', agent_id: 'a-t', name: 'Fix the flaky test' }]);
+  assert.deepEqual(go({ kind: 'codex', profile: 'codex', cwd: '/wt/fix' }), [{ op: 'describe', agent_id: 'a-t', kind: 'codex', cwd: '/wt/fix', profile: 'codex' }]);
+  assert.deepEqual(go({ workspace_label: 'App (renamed)' }), [{ op: 'describe', agent_id: 'a-t', workspace_label: 'App (renamed)' }]);
+  // compared as the server stores it: a title longer than a name is the same name once cut, so nothing repeats
+  const long = 'x'.repeat(80);
+  assert.deepEqual(go({ name: long }), [{ op: 'describe', agent_id: 'a-t', name: 'x'.repeat(64) }]);
+  assert.deepEqual(agentChanges({ register: null, describes: 'host', agents: [{ ...T, name: 'x'.repeat(64) }], all: [{ ...T, name: 'x'.repeat(64) }],
+    observed: [thread({ name: long })], matches: { 'a-t': 'T1' } }).changes, []);
+  // what the instance does not say is left alone; an agent being expired too
+  assert.deepEqual(go({ name: null, workspace_label: null, profile: undefined }), [{ op: 'describe', agent_id: 'a-t', name: 'app' }]); // its folder's name, as when registering
+  assert.deepEqual(go({ name: 'Other' }, { ignored: new Set(['a-t']) }), []);
+  // a host rostr describes is renamed by reconcile instead: nothing here
+  assert.deepEqual(agentChanges({ register: null, agents: [T], all: [T], observed: [thread({ name: 'Other' })], matches: { 'a-t': 'T1' } }).changes, []);
+  // with [register] on such a host: untracked threads register under the profile the host says, bound ones follow
+  const reg = { space: 'personal', profiles: {}, paths: [] };
+  assert.deepEqual(agentChanges({ register: reg, describes: 'host', agents: [T], all: [T], matches: { 'a-t': 'T1' },
+    observed: [thread({ name: 'Renamed' }), thread({ id: 'T2', session_id: 'T2', name: 'Second' })] }).changes, [
+    { op: 'describe', agent_id: 'a-t', name: 'Renamed' },
+    { op: 'register', instance_id: 'T2', name: 'Second', space: 'personal', kind: 'claude', cwd: '/src/app', profile: 'claudeAgent', workspace_label: 'app', session_id: 'T2', reports_to: null },
+  ]);
 });

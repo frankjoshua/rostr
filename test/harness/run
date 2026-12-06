@@ -2,7 +2,8 @@
 # rostr test harness. Each scenario runs in its own throwaway container (test/harness/Dockerfile): its own
 # herdr server, rostr server and rostr-node, fake agents and a fake Buzz bridge. Nothing it does can reach
 # this computer's herdr sessions, agents, Buzz bridges, systemd units or the live rostr server, nor another
-# scenario: ports and paths are the container's own, so scenarios run side by side.
+# scenario: the containers have no network but their own loopback, and ports and paths are their own, so
+# scenarios run side by side.
 #
 #   test/harness/run                  every scenario in test/harness/scenarios/, all at once
 #   test/harness/run restart …        the named scenarios
@@ -20,7 +21,7 @@ JOBS=0 # 0: all at once
 if [ "${1:-}" = -j ]; then JOBS=${2:?-j needs a number}; shift 2; fi
 [[ $JOBS =~ ^[0-9]+$ ]] || { echo "-j needs a number, got '$JOBS'" >&2; exit 2; }
 docker build -q -f "$ROOT/test/harness/Dockerfile" -t rostr-harness "$ROOT" >/dev/null
-RUN=(docker run --rm --init -v "$HERDR:/usr/local/bin/herdr:ro")
+RUN=(docker run --rm --init --network none -v "$HERDR:/usr/local/bin/herdr:ro")
 
 if [ "${1:-}" = --shell ]; then
   exec "${RUN[@]}" -it rostr-harness bash --rcfile /rostr/test/harness/shellrc

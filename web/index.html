@@ -823,8 +823,8 @@ function channelView(c) {
 function describe(e) {
   const d = e.data || {};
   const bits = [];
-  if (d.pane_id) bits.push(d.pane_id);
-  if (d.herdr_name && e.type === 'renamed') bits.push(`→ ${d.herdr_name}`);
+  if (d.instance_id) bits.push(d.instance_id);
+  if (d.name && e.type === 'renamed') bits.push(`→ ${d.name}`);
   if (d.label) bits.push(`label ${d.label}`);
   if (d.type && (e.type.startsWith('channel_') || e.type === 'address_changed')) bits.push(d.new?.identity ? `${d.type} #${d.new.identity}` : d.type);
   if (d.from || d.to) bits.push(`${d.from ?? '–'} → ${d.to ?? '–'}`);
@@ -835,7 +835,7 @@ function describe(e) {
   if (d.continued) bits.push('continued its newest session');
   if (e.type === 'resumed') bits.push(d.session_changed ? 'new session' : 'same session');
   if (d.resume_failed) bits.push('nothing to resume, started fresh');
-  if (d.by === 'hand') bits.push('by hand in herdr');
+  if (d.by === 'hand') bits.push('by hand');
   if (d.reason) bits.push(String(d.reason));
   if (d.error) bits.push(String(d.error));
   return bits.join(' · ');

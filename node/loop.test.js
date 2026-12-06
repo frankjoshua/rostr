@@ -7,6 +7,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { WebSocketServer } = require('ws');
 const { startLoop } = require('./start');
+const { startedAt } = require('./state');
 
 const ROOT = path.join(__dirname, '..');
 const AGENT = {
@@ -82,7 +83,7 @@ async function sandbox(t, { cached = [], replies = {}, server = true, onHello = 
   if (!server) await new Promise((r) => wss.close(r)); // the port now refuses connections
 
   fs.writeFileSync(path.join(dir, 'node.toml'), `server = "http://127.0.0.1:${port}"\nnode_id = "n-1"\ntoken_file = "${dir}/node.token"\n`
-    + `accepted_spaces = ["personal"]\n\n[profiles.cl]\nargv = ["cl"]\n${toml}`);
+    + `accepted_spaces = ["personal"]\n\n[host]\ntype = "herdr"\n\n[profiles.cl]\nargv = ["cl"]\n${toml}`);
   const boxEnv = {
     PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), ROSTR_NODE_CONFIG: path.join(dir, 'node.toml'),
     ROSTR_NODE_STATE: state, HERDR_BIN_PATH: path.join(dir, 'herdr'), ROSTR_DETECT_POLL_MS: '100', ...env,
@@ -119,7 +120,7 @@ async function sandbox(t, { cached = [], replies = {}, server = true, onHello = 
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return {
-    dir, state, sock, frames, run, lock, within,
+    dir, state, sock, frames, run, lock, within, config: path.join(dir, 'node.toml'),
     calls: () => fs.readFileSync(path.join(dir, 'calls.log'), 'utf8').split('\n').filter(Boolean),
     emit: (event) => { for (const s of subscribers) s.write(`${JSON.stringify(event)}\n`); },
   };
@@ -152,18 +153,20 @@ test('server unreachable: after the wait (ROSTR_DESIRED_WAIT_MS) the loop reconc
   assert.match(loop.out(), /no desired state from the server after 1 s: using the cached one \(revision 1\)/);
 });
 
-test('one loop per session: of two started at the same moment one exits; `rostr-node run` refuses while the other runs', async (t) => {
+test('one loop per node: of two started at the same moment one exits; `rostr-node run` refuses while the other runs', async (t) => {
   const box = await sandbox(t);
-  fs.writeFileSync(path.join(box.state, 'loop.pid'), JSON.stringify({ pid: 2147483647, socket: box.sock, since: 'stale' }));
-  const pair = [box.run('node/loop.js', '--socket', box.sock), box.run('node/loop.js', '--socket', box.sock)];
+  fs.writeFileSync(path.join(box.state, 'loop.pid'), JSON.stringify({ pid: 2147483647, config: box.config, started: 'long ago', since: 'stale' }));
+  const pair = [box.run('node/loop.js', '--config', box.config), box.run('node/loop.js', '--config', box.config)];
   await until('one of the two loops to exit', () => pair.some((p) => p.code !== null));
   const [lost, won] = pair[0].code !== null ? pair : [pair[1], pair[0]];
   assert.equal(lost.code, 1);
   await until('the other to be up', () => /rostr-node up/.test(won.out()), 8_000, won);
-  assert.deepEqual([box.lock().pid, box.lock().socket], [won.child.pid, box.sock]);
+  assert.deepEqual([box.lock().pid, box.lock().config], [won.child.pid, box.config]);
+  assert.match(won.out(), new RegExp(`rostr-node up: node=n-1 server=\\S+ host=herdr herdr=${box.sock} session=default state=${box.state}\n`));
   const third = box.run('bin/rostr-node', 'run');
   await until('rostr-node run to exit', () => third.code !== null);
   assert.equal(third.code, 1);
+  assert.match(third.out(), new RegExp(`rostr-node: a loop is already running \\(pid ${won.child.pid}, ${box.config}\\)`));
   assert.equal(won.code, null);
   won.child.kill('SIGTERM');
   await until('the loop to stop', () => won.code !== null);
@@ -173,18 +176,18 @@ test('one loop per session: of two started at the same moment one exits; `rostr-
 test('the startup hook never starts a second loop beside one that does not stop: that one is killed first', async (t) => {
   const box = await sandbox(t);
   // a loop of the previous herdr server, blocked in a call: SIGTERM does not end it
-  const old = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); console.log('up'); setInterval(() => {}, 1000);", 'node/loop.js', '--socket', box.sock],
+  const old = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); console.log('up'); setInterval(() => {}, 1000);"],
     { stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(() => old.kill('SIGKILL'));
   await new Promise((r) => old.stdout.once('data', r));
-  fs.writeFileSync(path.join(box.state, 'loop.pid'), JSON.stringify({ pid: old.pid, socket: box.sock, since: 'x' }));
-  const r = await box.within(() => startLoop({ replace: true, stopWaitMs: 300 }));
+  fs.writeFileSync(path.join(box.state, 'loop.pid'), JSON.stringify({ pid: old.pid, config: box.config, started: startedAt(old.pid), since: 'x' }));
+  const r = await box.within(() => startLoop({ config: box.config, replace: true, stopWaitMs: 300 }));
   await until('the old loop to be gone', () => old.signalCode !== null || old.exitCode !== null, 2_000);
   assert.equal(old.signalCode, 'SIGKILL'); // killed by startLoop, which starts the new loop only after that
   assert.notEqual(r.pid, old.pid);
   await until('the new loop to hold the lock', () => box.lock()?.pid === r.pid);
   // the reconcile action leaves a running loop alone
-  assert.deepEqual(await box.within(() => startLoop({ replace: false })), { ...box.lock(), running: true });
+  assert.deepEqual(await box.within(() => startLoop({ config: box.config, replace: false })), { ...box.lock(), running: true });
 });
 
 test('loop.log over 5 MiB is set aside as loop.log.1 when a loop is started; a smaller one is appended to', async (t) => {
@@ -192,14 +195,14 @@ test('loop.log over 5 MiB is set aside as loop.log.1 when a loop is started; a s
   const log = path.join(box.state, 'loop.log');
   const stopLoop = async (pid) => { process.kill(pid, 'SIGTERM'); await until('the loop to stop', () => box.lock() === null); };
   fs.writeFileSync(log, 'earlier\n');
-  let r = await box.within(() => startLoop({ replace: false }));
+  let r = await box.within(() => startLoop({ config: box.config, replace: false }));
   await until('the loop to be up', () => /rostr-node up/.test(fs.readFileSync(log, 'utf8')));
   assert.match(fs.readFileSync(log, 'utf8'), /^earlier\n/);
   assert.ok(!fs.existsSync(`${log}.1`));
   await stopLoop(r.pid);
   fs.writeFileSync(`${log}.1`, 'an older one\n');
   fs.writeFileSync(log, Buffer.alloc(5 * 1024 * 1024 + 1, 'x'));
-  r = await box.within(() => startLoop({ replace: false }));
+  r = await box.within(() => startLoop({ config: box.config, replace: false }));
   await until('the loop to be up', () => /rostr-node up/.test(fs.readFileSync(log, 'utf8')));
   assert.equal(fs.statSync(`${log}.1`).size, 5 * 1024 * 1024 + 1);
   assert.ok(fs.statSync(log).size < 100_000);
@@ -208,13 +211,13 @@ test('loop.log over 5 MiB is set aside as loop.log.1 when a loop is started; a s
 
 test('a state file that cannot be written when the server or herdr speaks is logged; the loop keeps running', async (t) => {
   const box = await sandbox(t, { onHello: (send) => send([]) });
-  for (const f of ['desired.json.tmp', 'removed-worktrees.json.tmp']) fs.mkdirSync(path.join(box.state, f)); // writes of these now fail
+  for (const f of ['desired.json.tmp', 'removed-paths.json.tmp']) fs.mkdirSync(path.join(box.state, f)); // writes of these now fail
   const loop = box.run('node/loop.js');
   await until('a report', () => box.frames.some((f) => f.type === 'report'), 8_000, loop);
   assert.match(loop.out(), /could not write desired\.json: /);
   box.emit({ event: 'worktree_removed', data: { workspace_id: 'w9', worktree: { path: '/home/alice/wt' } } });
   await until('the event to be handled', () => /worktree removed in herdr: \/home\/alice\/wt/.test(loop.out()), 8_000, loop);
-  assert.match(loop.out(), /could not write removed-worktrees\.json: /);
+  assert.match(loop.out(), /could not write removed-paths\.json: /);
   assert.equal(loop.code, null);
 });
 
@@ -249,7 +252,7 @@ test('offline startup never launches an expired cached agent, including one whos
     catch { return false; }
   }, 8000, loop);
   const result = JSON.parse(fs.readFileSync(path.join(box.state, 'report.json'), 'utf8')).results.find((r) => r.type === 'expired');
-  assert.deepEqual(result.detail, { expires_at, pane_id: null });
+  assert.deepEqual(result.detail, { expires_at, instance_id: null });
   assert.equal(typeof result.seq, 'number');
   assert.deepEqual(launches(box), []);
 });
@@ -276,14 +279,13 @@ test('offline cleanup closes only the expired worker, persists its intent, and s
   await until('persisted report', () => fs.existsSync(path.join(box.state, 'report.json')), 8000, first);
   assert.deepEqual(box.calls().filter((c) => c.startsWith('pane close')), ['pane close w1:p1']);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(box.state, 'backoff.json'), 'utf8'))[AGENT.id].expiring,
-    { expires_at, pane_id: 'w1:p1' });
+    { expires_at, instance_id: 'w1:p1' });
   first.child.kill('SIGTERM');
   await until('first loop exit', () => first.code !== null, 8000, first);
   const second = box.run('node/loop.js');
   await until('restart expiry pass', () => /expired .*expires_at/.test(second.out()), 8000, second);
   assert.deepEqual(launches(box), []);
   assert.deepEqual(box.calls().filter((c) => c.startsWith('pane close')), ['pane close w1:p1']);
-  assert.doesNotMatch(first.out() + second.out(), /closed by hand|agent changes:|launch_failed/);
-  assert.ok(!fs.existsSync(path.join(box.state, 'closed-panes.json')));
-  assert.ok(!fs.existsSync(path.join(box.state, 'exited-agents.json')));
+  assert.doesNotMatch(first.out() + second.out(), /closed by hand|retiring|agent changes:|launch_failed/);
+  assert.ok(!fs.existsSync(path.join(box.state, 'ended.json')));
 });

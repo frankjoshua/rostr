@@ -21,7 +21,7 @@ test('create: defaults, JSON booleans, revision, agent principal, agent_created 
   const a = w.create({ tags: ['ops'] });
   assert.match(a.id, /^[0-9a-f-]{36}$/);
   assert.equal(a.space_slug, 'work');
-  assert.equal(a.launcher, 'herdr');
+  assert.equal(Object.hasOwn(a, 'launcher'), false);
   assert.equal(a.workspace_label, null);
   assert.equal(a.session_id, null);
   assert.equal(a.expires_at, null);
@@ -248,6 +248,8 @@ test('retire: status retired, hidden from list and name refs, still by id; twice
   assert.equal(codeOf(() => w.model.retireAgent(w.alice(), a.id)), 'conflict');
   assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { notes: 'x' })), 'conflict');
   assert.equal(w.events('agent_retired').length, 1);
+  assert.deepEqual(JSON.parse(w.events('agent_retired')[0].data), {});
+  assert.equal(w.db.prepare('SELECT retired_cause FROM agents WHERE id = ?').get(a.id).retired_cause, null);   // a person's retire has no cause
 });
 
 test('status: node_offline, missing, disabled, the bound instance status', () => {
@@ -259,7 +261,7 @@ test('status: node_offline, missing, disabled, the bound instance status', () =>
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.node_state, 'online');
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.status, 'missing');
   assert.equal(w.model.getAgent(w.alice(), off.id).agent.status, 'disabled');
-  w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, kind, status, agent_id, observed_at) VALUES (?, 'w1:p1', '{}', 'omp', 'working', ?, ?)`)
+  w.db.prepare(`INSERT INTO instances (node_id, id, kind, status, agent_id, observed_at) VALUES (?, 'w1:p1', 'omp', 'working', ?, ?)`)
     .run(w.office, a.id, iso(T0));
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.status, 'working');
 });
@@ -270,7 +272,7 @@ test('last_active_at: now while working, else the latest status_changed to or fr
   const b = w.create({ name: 'b', space: 'personal' });
   const c = w.create({ name: 'c' });
   const status = (agent, old, nu) => w.model.tx(() => w.model.append({ type: 'status_changed', actor_id: w.office, node_id: w.office, agent_id: agent.id,
-    data: { old, new: nu, pane_id: 'w1:p1' } }));
+    data: { old, new: nu, instance_id: 'w1:p1' } }));
   const at = (ms, fn) => { w.clock.ms = ms; fn(); };
   const active = () => Object.fromEntries(w.model.listAgents(w.alice()).agents.map((x) => [x.name, x.last_active_at]));
   assert.deepEqual(active(), { CIO: null, b: null, c: null });
@@ -287,7 +289,7 @@ test('last_active_at: now while working, else the latest status_changed to or fr
   // working (node online, bound instance working): the server's now at response time
   w.clock.ms = T0 + 60_000;
   w.db.prepare('UPDATE nodes SET connected = 1, last_seen_at = ? WHERE id = ?').run(iso(w.clock.ms), w.office);
-  w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, kind, status, agent_id, observed_at) VALUES (?, 'w1:p1', '{}', 'omp', 'working', ?, ?)`)
+  w.db.prepare(`INSERT INTO instances (node_id, id, kind, status, agent_id, observed_at) VALUES (?, 'w1:p1', 'omp', 'working', ?, ?)`)
     .run(w.office, c.id, iso(w.clock.ms));
   assert.equal(w.model.getAgent(w.alice(), c.id).agent.last_active_at, iso(T0 + 60_000));
   assert.equal(active().c, iso(T0 + 60_000));
@@ -303,9 +305,9 @@ test('nodeState thresholds', () => {
 
 test('adopt: record built from an untracked instance, which becomes bound', () => {
   const w = world();
-  w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, workspace_label, cwd, kind, herdr_name, status, session_id, observed_at)
-    VALUES (?, 'w3:p1', '{}', 'ops', '/home/alice/ops', 'claude', NULL, 'idle', 'S7', ?)`).run(w.office, iso(T0));
-  const body = { node: w.office, pane_id: 'w3:p1', space: 'personal', name: 'ops', profile: 'cl' };
+  w.db.prepare(`INSERT INTO instances (node_id, id, workspace_label, cwd, kind, name, status, session_id, observed_at)
+    VALUES (?, 'w3:p1', 'ops', '/home/alice/ops', 'claude', NULL, 'idle', 'S7', ?)`).run(w.office, iso(T0));
+  const body = { node: w.office, instance_id: 'w3:p1', space: 'personal', name: 'ops', profile: 'cl' };
   const a = w.model.adoptAgent(w.alice(), body).agent;
   assert.equal(a.kind, 'claude');
   assert.equal(a.cwd, '/home/alice/ops');
@@ -313,26 +315,26 @@ test('adopt: record built from an untracked instance, which becomes bound', () =
   assert.equal(a.session_id, 'S7');
   assert.equal(a.profile, 'cl');
   assert.equal(a.relaunch_on_exit, true);                                  // adopted by a person: relaunched like any agent
-  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE pane_id = 'w3:p1'").get().agent_id, a.id);
-  assert.equal(JSON.parse(w.events('adopted')[0].data).pane_id, 'w3:p1');
+  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE id = 'w3:p1'").get().agent_id, a.id);
+  assert.equal(JSON.parse(w.events('adopted')[0].data).instance_id, 'w3:p1');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), body)), 'conflict');
-  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, pane_id: 'w9:p9' })), 'not_found');
+  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w9:p9' })), 'not_found');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, profile: undefined })), 'bad_request');
 });
 
 test('adopt: optional expiration uses the same validation, canonicalization and default', () => {
   const w = world();
-  const body = { node: w.office, pane_id: 'w3:p1', space: 'work', name: 'ops', profile: 'omp' };
-  const insert = (pane) => w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, cwd, kind, status, observed_at)
-    VALUES (?, ?, '{}', '/ops', 'omp', 'idle', ?)`).run(w.office, pane, iso(T0));
+  const body = { node: w.office, instance_id: 'w3:p1', space: 'work', name: 'ops', profile: 'omp' };
+  const insert = (pane) => w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, status, observed_at)
+    VALUES (?, ?, '/ops', 'omp', 'idle', ?)`).run(w.office, pane, iso(T0));
   insert('w3:p1');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, expires_at: '2026-02-30T00:00:00Z' })), 'bad_request');
-  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE pane_id = 'w3:p1'").get().agent_id, null);
+  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE id = 'w3:p1'").get().agent_id, null);
   const a = w.model.adoptAgent(w.alice(), { ...body, expires_at: '2026-11-15T14:00:00+02:00' }).agent;
   assert.equal(a.expires_at, '2026-11-15T12:00:00.000Z');
   assert.equal(w.model.desiredFor(w.office).agents.find((agent) => agent.id === a.id).expires_at, a.expires_at);
   insert('w4:p1');
-  assert.equal(w.model.adoptAgent(w.alice(), { ...body, pane_id: 'w4:p1', name: 'forever' }).agent.expires_at, null);
+  assert.equal(w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w4:p1', name: 'forever' }).agent.expires_at, null);
 });
 
 test('configured channels: config is opaque; only type, JSON object, 16 KB and ord are checked', () => {
@@ -507,13 +509,13 @@ test('list: retired agents are left out unless status=retired, which lists only 
   assert.deepEqual(w.model.listAgents(w.person('nobody').caller(), { status: 'retired' }).agents, []);
 });
 
-test('adopt: placement is checked before the pane is looked at, so panes and their agents cannot be probed', () => {
+test('adopt: placement is checked before the instance is looked at, so instances and their agents cannot be probed', () => {
   const w = world();
   const bound = w.create();
-  const insert = w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, cwd, kind, status, agent_id, observed_at) VALUES (?, ?, '{}', '/x', 'claude', 'idle', ?, ?)`);
+  const insert = w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, status, agent_id, observed_at) VALUES (?, ?, '/x', 'claude', 'idle', ?, ?)`);
   insert.run(w.office, 'w1:p1', bound.id, iso(T0));
   insert.run(w.office, 'w1:p2', null, iso(T0));
-  const probe = (caller, pane) => { try { w.model.adoptAgent(caller, { node: w.office, pane_id: pane, space: 'work', name: 'n', profile: 'cl' }); } catch (e) { return e; } return null; };
+  const probe = (caller, pane) => { try { w.model.adoptAgent(caller, { node: w.office, instance_id: pane, space: 'work', name: 'n', profile: 'cl' }); } catch (e) { return e; } return null; };
   const stranger = w.person('stranger');
   const spaceOp = w.person('op', [{ role: 'operator', object_type: 'space', object: { space: 'work' } }]);
   for (const who of [stranger, spaceOp]) {
@@ -535,8 +537,8 @@ test('wrong-typed fields are bad requests, never an internal error', () => {
     assert.equal(c({ node: bad }), 'bad_request');
     assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { space: bad })), 'bad_request');
     assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { node_id: bad })), 'bad_request');
-    const adopt = { node: w.office, pane_id: 'w1:p1', space: 'work', name: 'n', profile: 'cl' };
-    for (const k of ['node', 'pane_id', 'space']) assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...adopt, [k]: bad })), 'bad_request');
+    const adopt = { node: w.office, instance_id: 'w1:p1', space: 'work', name: 'n', profile: 'cl' };
+    for (const k of ['node', 'instance_id', 'space']) assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...adopt, [k]: bad })), 'bad_request');
   }
   assert.equal(codeOf(() => w.model.addChannel(w.alice(), a.id, { type: ['buzz'], config: {} })), 'bad_request');
   const ch = w.model.addChannel(w.alice(), a.id, { type: 'buzz', config: {} }).channel;
@@ -574,12 +576,12 @@ test('cwd is stored as one canonical absolute folder on create, update and adopt
     assert.equal(codeOf(() => w.model.updateAgent(w.alice(), a.id, { cwd })), 'bad_request');
     assert.equal(codeOf(() => w.model.createAgent(w.alice(), w.body({ name: 'n', cwd }))), 'bad_request');
   }
-  const pane = w.db.prepare(`INSERT INTO instances (node_id, pane_id, address, workspace_label, cwd, kind, status, session_id, observed_at) VALUES (?, ?, '{}', ?, ?, 'claude', 'idle', ?, ?)`);
+  const pane = w.db.prepare(`INSERT INTO instances (node_id, id, workspace_label, cwd, kind, status, session_id, observed_at) VALUES (?, ?, ?, ?, 'claude', 'idle', ?, ?)`);
   pane.run(w.office, 'w3:p1', 'L'.repeat(80), '/home/alice/ops/', '--resume-all', iso(T0));
   pane.run(w.office, 'w3:p2', null, 'ops', null, iso(T0));
-  const adopted = w.model.adoptAgent(w.alice(), { node: w.office, pane_id: 'w3:p1', space: 'work', name: 'ops', profile: 'cl' }).agent;
+  const adopted = w.model.adoptAgent(w.alice(), { node: w.office, instance_id: 'w3:p1', space: 'work', name: 'ops', profile: 'cl' }).agent;
   assert.equal(adopted.cwd, '/home/alice/ops');
   assert.equal(adopted.workspace_label, 'L'.repeat(64));                      // an observed label longer than a label may be is cut
   assert.equal(adopted.session_id, null);                                     // a session that would read as an option is not recorded
-  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { node: w.office, pane_id: 'w3:p2', space: 'work', name: 'rel', profile: 'cl' })), 'invalid');
+  assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { node: w.office, instance_id: 'w3:p2', space: 'work', name: 'rel', profile: 'cl' })), 'invalid');
 });

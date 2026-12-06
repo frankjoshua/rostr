@@ -122,11 +122,11 @@ test('usageAgents: bound agents of a kind with a reader; the pane session wins o
     { id: 'd', kind: 'codex', cwd: '/w/d', session_id: 'S-d', env: {} },
   ];
   const observed = [
-    { pane_id: 'p1', kind: 'claude', cwd: '/w/a', session_id: 'S-new' },
-    { pane_id: 'p2', kind: null, cwd: '/w/b', session_id: null },
-    { pane_id: 'p3', kind: 'pi', cwd: '/w/c', session_id: null },
+    { id: 'p1', kind: 'claude', cwd: '/w/a', session_id: 'S-new' },
+    { id: 'p2', kind: null, cwd: '/w/b', session_id: null },
+    { id: 'p3', kind: 'pi', cwd: '/w/c', session_id: null },
   ];
-  assert.deepEqual(usageAgents(desired, { [A]: { pane_id: 'p1' }, [B]: { pane_id: 'p2' }, c: { pane_id: 'p3' } }, observed), [
+  assert.deepEqual(usageAgents(desired, { [A]: { instance_id: 'p1' }, [B]: { instance_id: 'p2' }, c: { instance_id: 'p3' } }, observed), [
     { agent_id: A, kind: 'claude', cwd: '/w/a', env: { CLAUDE_CONFIG_DIR: '/c' }, session: 'S-new' },
     { agent_id: B, kind: 'omp', cwd: '/w/b', env: {}, session: null },
   ]);

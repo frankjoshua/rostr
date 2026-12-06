@@ -726,3 +726,14 @@ test('a reader that stops early (rostr … | head) ends the CLI quietly', async 
   assert.equal(stderr, '');
   assert.equal(code, 0);
 });
+
+test('adopt sends the instance id; the old --pane flag and a missing --instance are usage errors and send nothing', async () => {
+  routes['POST /v1/agents/adopt'] = [201, { agent: { id: CIO, name: 'ops' } }];
+  const args = ['adopt', '--node', 'n1', '--space', 'work', '--name', 'ops', '--profile', 'omp'];
+  const r = await run([...args, '--instance', 'w3:p1', '--expires', 'none']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `adopted ${CIO} ops\n`);
+  assert.deepEqual(requests[0].body, { node: 'n1', instance_id: 'w3:p1', space: 'work', name: 'ops', profile: 'omp', expires_at: null });
+  for (const bad of [args, [...args, '--pane', 'w3:p1']]) assert.equal((await run(bad)).code, 64, bad.join(' '));
+  assert.equal(requests.length, 1);
+});

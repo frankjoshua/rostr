@@ -48,7 +48,7 @@ function fakeSys({ files: given = {}, bridge = 'detached', status = null, attach
   return { sys, log, files };
 }
 const ctx = (sys, o = {}) => ({
-  agent: { id: 'id-cto' }, instance: { pane_id: PANE, workspace_id: 'w6J' }, herdrName: 'cto',
+  agent: { id: 'id-cto' }, instance: { id: PANE, workspace_id: 'w6J', name: 'cto' },
   config: { identity: 'CTO' }, settings: { bridge: '~/herdr-buzz/bin/bridge' }, node: { name: 'workstation', ssh_target: null }, sys, ...o,
 });
 const runs = (log) => log.filter((e) => e[0] === 'run').map((e) => e[1]);
@@ -212,12 +212,12 @@ test('attach: the bridge died right after starting → failed with its log, no m
 
 test('detach: runs bridge detach on the recorded pane with the state dir pinned; needs no agent or config', () => {
   const f = fakeSys();
-  assert.equal(buzz.detach({ agent: null, instance: { pane_id: PANE }, herdrName: null, config: null, settings: { bridge: BRIDGE }, node: null, sys: f.sys }), undefined);
+  assert.equal(buzz.detach({ agent: null, instance: { id: PANE }, config: null, settings: { bridge: BRIDGE }, node: null, sys: f.sys }), undefined);
   assert.deepEqual(runs(f.log), [['env', `HERDR_PLUGIN_STATE_DIR=${STATE}`, BRIDGE, 'detach', PANE]]);
 });
 
 test('detach: a bridge detach that fails throws with its status and first stderr line, so it is not taken as detached', () => {
-  const failing = (r) => buzz.detach({ agent: null, instance: { pane_id: PANE }, herdrName: null, config: null, settings: { bridge: BRIDGE }, node: null, sys: fakeSys({ detach: () => r }).sys });
+  const failing = (r) => buzz.detach({ agent: null, instance: { id: PANE }, config: null, settings: { bridge: BRIDGE }, node: null, sys: fakeSys({ detach: () => r }).sys });
   assert.throws(() => failing({ status: 1, stdout: '', stderr: 'herdr: no such pane\nmore\n' }), { message: 'bridge detach exited 1: herdr: no such pane' });
   assert.throws(() => failing({ status: null, stdout: '', stderr: `${BRIDGE}: ENOENT` }), { message: `bridge detach exited null: ${BRIDGE}: ENOENT` });
 });

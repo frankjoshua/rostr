@@ -29,12 +29,17 @@ function sessionOfSocket(socketPath) {
   throw new Error(`HERDR_SOCKET_PATH ${socketPath} is not a herdr session socket (${path.join(base, 'herdr.sock')} or ${path.join(base, 'sessions/<name>/herdr.sock')}); set ROSTR_NODE_SESSION`);
 }
 
-// The herdr session this process's node serves: ROSTR_NODE_SESSION (`rostr-node run --session`), else the session
-// of HERDR_SOCKET_PATH (herdr sets it for plugin hooks, actions and panes), else default. One node per session.
+// The herdr session a plugin hook or action runs in: ROSTR_NODE_SESSION, else the session of HERDR_SOCKET_PATH
+// (herdr sets it for plugin hooks, actions and panes), else default. One node per session.
 function nodeSession(env = process.env) {
   if (env.ROSTR_NODE_SESSION) return checkSession(env.ROSTR_NODE_SESSION);
   return env.HERDR_SOCKET_PATH ? sessionOfSocket(env.HERDR_SOCKET_PATH) : 'default';
 }
+
+// Where the node of a herdr session keeps its config: node.toml for the default session, node.<session>.toml for
+// any other. ROSTR_NODE_CONFIG names the file outright.
+const configFor = (session) => process.env.ROSTR_NODE_CONFIG
+  || path.join(os.homedir(), '.config/rostr', session === 'default' ? 'node.toml' : `node.${session}.toml`);
 
 class HerdrError extends Error {
   constructor(message, code) { super(message); this.name = 'HerdrError'; this.code = code; }
@@ -98,4 +103,4 @@ function makeHerdr({ socketPath, bin = process.env.HERDR_BIN_PATH || 'herdr', sp
   return { cli, version, subscribe, socketPath };
 }
 
-module.exports = { makeHerdr, socketPathFor, sessionOfSocket, nodeSession, checkSession, HerdrError };
+module.exports = { makeHerdr, socketPathFor, sessionOfSocket, nodeSession, checkSession, configFor, HerdrError };

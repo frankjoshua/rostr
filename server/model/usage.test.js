@@ -46,9 +46,9 @@ test('report.usage: only the node\'s own live agents; malformed items dropped, t
     w.u({ input: -1 }), w.u({ output: 1.5 }), w.u({ cache_read: '3' }), w.u({ reasoning: undefined }), w.u({ cost: -0.1 }),
     w.u({ cost: '0.1' }), w.u({ name: 5 }), w.u({ model: {} }), null, 'x',
   ];
-  w.model.applyReport(w.office.id, { instances: [{ pane_id: 'w1:p1', kind: 'omp', status: 'idle', agent_id: w.cio.id }], usage: [...bad, w.u()] });
+  w.model.applyReport(w.office.id, { instances: [{ id: 'w1:p1', kind: 'omp', status: 'idle', agent_id: w.cio.id }], usage: [...bad, w.u()] });
   assert.deepEqual(w.rows().map((r) => r.input), [100]);
-  assert.equal(w.model.boundInstance(w.cio).pane_id, 'w1:p1');
+  assert.equal(w.model.boundInstance(w.cio).id, 'w1:p1');
   w.report([w.u({ input: 999 })], w.laptop.id); // another node may not write CIO's usage
   assert.deepEqual(w.rows().map((r) => r.input), [100]);
 });

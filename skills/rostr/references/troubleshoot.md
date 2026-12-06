@@ -20,8 +20,8 @@ One client loop runs per herdr session that has a node config. Its state directo
 - `desired.json` (what the server wants here), `bindings.json` (agent → pane), `backoff.json` (launch
   retries, 20 s holds and the pane of a launch herdr never detected), `report.json` (results not yet sent),
   `usage.json` (read positions in session files).
-- `closed-panes.json` and `exited-agents.json`: hand closes and ended programs waiting for the server to
-  confirm the retire; `released-panes.json`, `removed-worktrees.json`, `attachments.json`, `turned-off.json`.
+- `ended.json`: hand closes and ended programs waiting for the server to confirm the retire;
+  `released.json`, `removed-paths.json`, `attachments.json`, `turned-off.json`.
 
 Do not edit these files while the loop runs.
 

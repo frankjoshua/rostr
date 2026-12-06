@@ -43,7 +43,7 @@ function agentStatus(row, state, instance) {
 // Fields the API accepts on create/PUT/PATCH; keys a client may echo back from GET are ignored.
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
 const DEFAULTS = { workspace_label: null, expires_at: null, sleep_after: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
-const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'launcher', 'session_id', 'revision', 'principal_id',
+const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'session_id', 'revision', 'principal_id',
   'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at',
   'asleep_at', 'idle_since', 'sleep_reason', 'last_wake_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
@@ -61,7 +61,7 @@ function agentsModel(ctx) {
   function desiredRow(row) {
     return {
       id: row.id, space_id: row.space_id, space_slug: db.prepare('SELECT slug FROM spaces WHERE id = ?').get(row.space_id).slug,
-      name: row.name, kind: row.kind, launcher: row.launcher, profile: row.profile, cwd: row.cwd,
+      name: row.name, kind: row.kind, profile: row.profile, cwd: row.cwd,
       workspace_label: row.workspace_label, session_id: row.session_id, resume: !!row.resume,
       expires_at: row.expires_at,
       relaunch_on_exit: !!row.relaunch_on_exit, enabled: !!row.enabled, tags: parse(row.tags), revision: row.revision,
@@ -77,14 +77,14 @@ function agentsModel(ctx) {
 
   // Address-book entries for one agent, ordered: ord, configured before observed, oldest first.
   // Observed channels count only from the agent's current node. Every state is listed:
-  // the caller decides what a `gone` pane or a `failed` attachment means to it.
+  // the caller decides what a `gone` address or a `failed` attachment means to it.
   function channelEntries(row, { state, instance, nowMs } = {}) {
     const rows = db.prepare(`SELECT * FROM channels WHERE agent_id = ? AND (source = 'configured' OR node_id = ?)
       ORDER BY ord, CASE source WHEN 'configured' THEN 0 ELSE 1 END, created_at, id`).all(row.id, row.node_id);
     return rows.map((c) => {
       const detail = parse(c.detail);
       const entry = { id: c.id, type: c.type, source: c.source, config: parse(c.config), display: detail.display ?? null, state: c.state };
-      if (state && c.source === 'observed' && c.type === 'herdr-pane' && entry.display?.commands) {
+      if (state && c.source === 'observed' && entry.display?.commands) {
         const commands = entry.display.commands;
         if ((Object.hasOwn(commands, 'send_text') || Object.hasOwn(commands, 'submit'))
           && (!row.asleep_at || instance?.status !== 'asleep' || row.retired_at || !row.enabled || !row.resume || !row.session_id
@@ -92,7 +92,7 @@ function agentsModel(ctx) {
             || c.verified_at !== instance.observed_at || nowMs - Date.parse(c.verified_at) >= ONLINE_MS)) {
           const { send_text, submit, ...safe } = commands;
           const { commands: _commands, ...description } = entry.display;
-          // Keep normal agent commands and pane reads usable even when the address is only last known.
+          // Keep normal agent commands and reads usable even when the address is only last known.
           entry.display = Object.keys(safe).some((key) => key !== 'remote_prefix') ? { ...description, commands: safe } : description;
         }
       }
@@ -235,7 +235,7 @@ function agentsModel(ctx) {
         case 'sleep_after':
           if (v !== null && v !== 'never' && parseSleepAfter(v) === null) fail('bad_request', 'sleep_after must be a positive duration, never or null');
           out.sleep_after = v; break;
-        case 'cwd': // stored in the one spelling the node compares with what herdr reports
+        case 'cwd': // stored in the one spelling the node compares with what its host reports
           out.cwd = cleanCwd(v);
           if (!out.cwd || out.cwd.length > MAX_CWD) fail('bad_request', `cwd must be an absolute path of at most ${MAX_CWD} characters`);
           break;
@@ -305,10 +305,10 @@ function agentsModel(ctx) {
 
   function insertAgent(caller, cols, eventType, eventData = {}, reportsToData = {}) {
     const p = m.insertPrincipal('agent', cols.name, callerId(caller));
-    const row = { ...DEFAULTS, session_id: null, reports_to: null, ...cols, id: p.id, launcher: 'herdr', revision: nextRevision(), principal_id: p.id, created_at: now() };
-    db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, launcher, profile, cwd, workspace_label, session_id, resume,
+    const row = { ...DEFAULTS, session_id: null, reports_to: null, ...cols, id: p.id, revision: nextRevision(), principal_id: p.id, created_at: now() };
+    db.prepare(`INSERT INTO agents (id, space_id, name, kind, node_id, profile, cwd, workspace_label, session_id, resume,
       relaunch_on_exit, enabled, tags, artifacts, notes, revision, principal_id, created_at, reports_to, expires_at, sleep_after)
-      VALUES (@id, @space_id, @name, @kind, @node_id, @launcher, @profile, @cwd, @workspace_label, @session_id, @resume,
+      VALUES (@id, @space_id, @name, @kind, @node_id, @profile, @cwd, @workspace_label, @session_id, @resume,
         @relaunch_on_exit, @enabled, @tags, @artifacts, @notes, @revision, @principal_id, @created_at, @reports_to, @expires_at, @sleep_after)`).run(row);
     const stored = agentRow(row.id);
     m.append({ type: eventType, actor_id: callerId(caller), space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { ...eventData, agent: desiredRow(stored) } });
@@ -367,7 +367,7 @@ function agentsModel(ctx) {
   }
 
   function wakeRow(row, actorId, reason) {
-    db.prepare(`UPDATE agents SET asleep_at = NULL, idle_since = NULL, sleep_reason = NULL, sleep_terminal_id = NULL,
+    db.prepare(`UPDATE agents SET asleep_at = NULL, idle_since = NULL, sleep_reason = NULL, sleep_uid = NULL,
       last_wake_at = ?, revision = ? WHERE id = ?`).run(now(), nextRevision(), row.id);
     m.append({ type: 'woke', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { reason } });
     return agentRow(row.id);
@@ -382,26 +382,26 @@ function agentsModel(ctx) {
 
   // Inside tx(): retire a live agent (API or node report).
   function retireRow(row, actorId, data = {}) {
-    db.prepare(`UPDATE agents SET retired_at = ?, revision = ?, asleep_at = NULL, idle_since = NULL, sleep_reason = NULL,
-      sleep_terminal_id = NULL WHERE id = ?`).run(now(), nextRevision(), row.id);
+    db.prepare(`UPDATE agents SET retired_at = ?, retired_cause = ?, revision = ?, asleep_at = NULL, idle_since = NULL, sleep_reason = NULL,
+      sleep_uid = NULL WHERE id = ?`).run(now(), data.cause ?? null, nextRevision(), row.id);
     m.append({ type: 'agent_retired', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data });
     return agentRow(row.id);
   }
 
-  // A workspace label as herdr reported it, as an agent's: herdr sets no length limit, so a longer one is cut.
+  // A workspace label as the host reported it, as an agent's: a host may set no length limit, so a longer one is cut.
   const observedLabel = (label) => (typeof label === 'string' && label ? label.slice(0, MAX_LABEL) : null);
 
   // Build a record from an untracked instance the node reported, and bind that instance to it.
   function adoptAgent(caller, body = {}) {
-    for (const k of ['node', 'pane_id', 'space', 'name', 'profile']) if (body[k] == null) fail('bad_request', `missing ${k}`);
-    if (typeof body.pane_id !== 'string') fail('bad_request', 'pane_id must be a string');
-    // Placement first: a caller who may not place agents on this node learns nothing about its panes or their agents.
+    for (const k of ['node', 'instance_id', 'space', 'name', 'profile']) if (body[k] == null) fail('bad_request', `missing ${k}`);
+    if (typeof body.instance_id !== 'string') fail('bad_request', 'instance_id must be a string');
+    // Placement first: a caller who may not place agents on this node learns nothing about its instances or their agents.
     const place = normalize({ space: body.space, node: body.node });
     requirePlacement(caller, place.space_id, place.node_id);
-    const inst = db.prepare('SELECT * FROM instances WHERE node_id = ? AND pane_id = ?').get(place.node_id, body.pane_id);
-    if (!inst || !inst.kind) fail('not_found', `no observed agent in pane ${body.pane_id}`);
-    if (inst.agent_id) fail('conflict', `pane ${body.pane_id} is already bound to ${inst.agent_id}`);
-    if (!cleanCwd(inst.cwd)) fail('invalid', 'observed pane has no absolute cwd');
+    const inst = db.prepare('SELECT * FROM instances WHERE node_id = ? AND id = ?').get(place.node_id, body.instance_id);
+    if (!inst || !inst.kind) fail('not_found', `no observed agent in instance ${body.instance_id}`);
+    if (inst.agent_id) fail('conflict', `instance ${body.instance_id} is already bound to ${inst.agent_id}`);
+    if (!cleanCwd(inst.cwd)) fail('invalid', 'observed instance has no absolute cwd');
     const cols = normalize({ name: body.name, profile: body.profile, kind: inst.kind, cwd: inst.cwd, workspace_label: observedLabel(inst.workspace_label),
       ...(Object.hasOwn(body, 'expires_at') ? { expires_at: body.expires_at } : {}) });
     const row = m.tx(() => adoptInstance(caller, inst, { ...place, ...cols, session_id: cleanSession(inst.session_id) }));
@@ -411,8 +411,8 @@ function agentsModel(ctx) {
   // Inside tx(): an agent from an observed, unbound instance (cols as normalize returns them, plus session_id),
   // bound to that instance. API adoption and a node's worktree registration both create agents this way.
   function adoptInstance(caller, inst, cols, eventData = {}, reportsToData = {}) {
-    const agent = insertAgent(caller, cols, 'adopted', { pane_id: inst.pane_id, ...eventData }, reportsToData);
-    db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND pane_id = ?').run(agent.id, inst.node_id, inst.pane_id);
+    const agent = insertAgent(caller, cols, 'adopted', { instance_id: inst.id, ...eventData }, reportsToData);
+    db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(agent.id, inst.node_id, inst.id);
     return agent;
   }
 

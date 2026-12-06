@@ -1,74 +1,36 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 
+// The sleep screen (node/sleep-screen.js): the program a terminal host runs in a sleeping agent's place. Running
+// screens are recognised by this path and their first arguments (desired.json, agent id, asleep_at): moving the
+// file, or a node's state directory, orphans every agent asleep at that moment.
 const SCREEN = require.resolve('./sleep-screen');
 const SCREEN_TITLE = 'rostr-sleep:';
 const WAKE_REASONS = new Set(['input', 'activity', 'policy_changed']);
 const wakePath = (desiredPath, id) => path.join(path.dirname(desiredPath), `wake-${id}.json`);
-const infoFor = (cli, pane) => cli(['pane', 'process-info', '--pane', pane], { timeout: 2_000 }).process_info;
-
-function foreground(info, identifies) {
-  if (!info?.shell_pid || !info.foreground_process_group_id || info.foreground_process_group_id === info.shell_pid) return null;
-  const matches = (info.foreground_processes ?? []).filter((p) => Number.isInteger(p.pid) && p.pid > 1 && p.pid !== info.shell_pid && identifies(p));
-  return matches.length === 1 ? matches[0] : null;
-}
-
-const ompProcess = (info) => foreground(info, (p) => {
-  const { argv } = p;
-  if ((argv?.length === 2 || argv?.length === 3) && argv.at(-1) === '__omp_worker_js_eval_process') return false;
-  return p.name === 'omp' || path.basename(argv?.[0] ?? p.argv0 ?? '') === 'omp'
-    || (/^(?:node|bun)$/.test(p.name) && path.basename(argv?.[1] ?? '') === 'omp');
-});
-
-function screenProcess(info, desiredPath, id) {
-  return foreground(info, ({ argv }) => argv?.[1] === SCREEN && argv[2] === desiredPath && argv[3] === id);
-}
-
-function observeScreens(observed, bindings, desired, desiredPath, run = execFileSync) {
-  const titled = new Map();
-  for (const pane of observed) {
-    if (!pane.terminal_title?.startsWith(SCREEN_TITLE)) continue;
-    const pid = pane.terminal_title.slice(SCREEN_TITLE.length);
-    if (!/^[1-9]\d{0,9}$/.test(pid) || Number(pid) <= 1 || Number(pid) > 0x7fffffff) continue;
-    titled.set(pid, titled.has(pid) ? null : pane);
-  }
-  if (!titled.size) return;
-
+// Which instances show rostr's sleep screen, from what the host found (host.screens(): {[instance id]: {agent_id,
+// asleep_at} | 'unverified'}): a screen counts for an agent of this node that is asleep since that very moment (or
+// was woken and has not left its screen yet), in the instance it is bound to (by uid when there is one; a sleeping
+// agent's own sleep_uid when the binding is lost). Such an instance is no agent the host detects: kind, name and
+// session are cleared and its status is `asleep`. `unverified`: what runs there could not be proven this pass.
+function markAsleep(instances, marks, bindings, desired) {
   const agents = new Map(desired.agents.filter((a) => a.asleep_at || a.last_wake_at).map((a) => [a.id, a]));
-  if (!agents.size) return;
-  let processes;
-  try {
-    processes = run('ps', ['-ww', '-p', [...titled.keys()].join(','), '-o', 'pid=', '-o', 'stat=', '-o', 'command='], {
-      encoding: 'utf8', timeout: 2_000,
-    });
-  } catch (e) {
-    // ps exits 1 with no output when every marked process has already gone away.
-    if (!(e.status === 1 && !e.stderr?.trim() && !e.stdout?.trim())) {
-      for (const pane of observed) {
-        if (pane.terminal_title?.startsWith(SCREEN_TITLE) && titled.has(pane.terminal_title.slice(SCREEN_TITLE.length))) {
-          pane.sleep_probe_failed = true;
-        }
-      }
-    }
-    return; // A terminal title can outlive the process that set it.
-  }
-  const prefix = `${process.execPath} ${SCREEN} ${desiredPath} `;
-  for (const line of processes.split('\n')) {
-    const row = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-    const pane = row && titled.get(row[1]);
-    if (!pane || !row[2].includes('+') || /^[TXZ]/.test(row[2]) || !row[3].startsWith(prefix)) continue;
-    const [id, asleepAt] = row[3].slice(prefix.length).split(' ', 2);
-    const agent = agents.get(id);
-    if (!agent || !Number.isFinite(Date.parse(asleepAt)) || (agent.asleep_at && asleepAt !== agent.asleep_at)) continue;
-    const binding = bindings[id] || desired.bindings?.[id];
-    const terminal = binding?.terminal_id || agent.sleep_terminal_id;
-    if (terminal ? pane.terminal_id !== terminal : pane.pane_id !== binding?.pane_id) continue;
-    Object.assign(pane, { kind: null, agent_name: null, agent_status: 'asleep', session_id: null,
-      sleep_screen: { agent_id: id, asleep_at: asleepAt } });
+  for (const inst of instances) {
+    const mark = marks[inst.id];
+    if (!mark) continue;
+    if (mark === 'unverified') { inst.unverified = true; continue; }
+    const agent = agents.get(mark.agent_id);
+    if (!agent || (agent.asleep_at && mark.asleep_at !== agent.asleep_at)) continue;
+    const binding = bindings[agent.id] || desired.bindings?.[agent.id];
+    const uid = binding?.uid || agent.sleep_uid;
+    if (uid ? inst.uid !== uid : inst.id !== binding?.instance_id) continue;
+    Object.assign(inst, { kind: null, name: null, status: 'asleep', session_id: null,
+      asleep: { agent_id: agent.id, asleep_at: mark.asleep_at } });
   }
 }
+// Whether any agent's screen could be there at all: without one asleep or just woken, hosts are not asked.
+const anyAsleep = (desired) => desired.agents.some((a) => a.asleep_at || a.last_wake_at);
 
 // The PTY process and the loop have independent lifetimes. Keep a wake until desired echoes it;
 // no server request or loop process is needed before the screen can exec omp.
@@ -110,4 +72,4 @@ function readWakes(desiredPath, agents) {
   return wakes;
 }
 
-module.exports = { SCREEN, SCREEN_TITLE, infoFor, ompProcess, screenProcess, observeScreens, wakePath, writeWake, readWakes };
+module.exports = { SCREEN, SCREEN_TITLE, markAsleep, anyAsleep, wakePath, writeWake, readWakes };

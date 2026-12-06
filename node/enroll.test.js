@@ -61,20 +61,60 @@ test('rostr-node enroll reads the token from standard input when it is "-" or le
   assert.equal(arg.status, 0, arg.stderr); // the token as an argument still works
 });
 
-test("--session: node.<session>.toml with herdr_session and its own token; the default node's files are left alone", () => {
-  const dir = path.join(home, '.config/rostr');
-  const before = ['node.toml', 'node.token'].map((f) => fs.readFileSync(path.join(dir, f), 'utf8')); // from the test above
-  const r = enroll({ server: 'https://rostr.example.net', nodeId: 'n-w2', token: 'rostr_w2', session: 'work2' });
-  assert.deepEqual([r.file, r.tokenFile], [path.join(dir, 'node.work2.toml'), path.join(dir, 'node.work2.token')]);
-  assert.equal(fs.readFileSync(r.tokenFile, 'utf8'), 'rostr_w2\n');
-  const c = loadConfig(r.file, 'work2');
-  assert.deepEqual([c.node_id, c.herdr_session, c.token_file], ['n-w2', 'work2', r.tokenFile]);
+test("rostr-node enroll --session: node.<session>.toml serving that herdr session, with its own token; the default node's files are left alone", () => {
+  const bin = path.join(__dirname, '../bin/rostr-node');
+  const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
+  const dir = path.join(cliHome, '.config/rostr');
+  const run = (...args) => spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', ...args], { input: 'rostr_w2\n', encoding: 'utf8', env: { PATH: process.env.PATH, HOME: cliHome } });
+  assert.equal(run('n-default').status, 0);
+  const before = ['node.toml', 'node.token'].map((f) => fs.readFileSync(path.join(dir, f), 'utf8'));
+  assert.equal(run('n-w2', '--session', 'work2').status, 0);
+  const file = path.join(dir, 'node.work2.toml'), tokenFile = path.join(dir, 'node.work2.token');
+  assert.equal(fs.readFileSync(tokenFile, 'utf8'), 'rostr_w2\n');
+  const c = loadConfig(file);
+  assert.deepEqual([c.node_id, c.host.type, c.host.session, c.token_file], ['n-w2', 'herdr', 'work2', tokenFile]);
+  assert.equal(loadConfig(path.join(dir, 'node.toml')).host.session, 'default');
   assert.deepEqual(['node.toml', 'node.token'].map((f) => fs.readFileSync(path.join(dir, f), 'utf8')), before);
   // enrolling again (a new node id) into an existing session file keeps its edits and its session
-  fs.appendFileSync(r.file, '\n[profiles.cl]\nargv = ["cl"]\n');
-  enroll({ server: 'https://rostr.example.net', nodeId: 'n-w2b', token: 'rostr_w2b', session: 'work2' });
-  assert.deepEqual(Object.keys(loadConfig(r.file, 'work2').profiles), ['cl']);
-  assert.equal(loadConfig(r.file, 'work2').node_id, 'n-w2b');
+  fs.appendFileSync(file, '\n[profiles.cl]\nargv = ["cl"]\n');
+  assert.equal(run('n-w2b', '--session', 'work2').status, 0);
+  assert.deepEqual(Object.keys(loadConfig(file).profiles), ['cl']);
+  assert.deepEqual([loadConfig(file).node_id, loadConfig(file).host.session], ['n-w2b', 'work2']);
+  // a name herdr would not take is refused before anything is written, and so is naming a file as well
+  const bad = run('n-x', '--session', 'a/b');
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /--session: /);
+  assert.equal(run('n-x', '--session', 'work3', '--config', path.join(dir, 'x.toml')).status, 2);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['node.token', 'node.toml', 'node.work2.token', 'node.work2.toml']);
+});
+
+test('--config and --host: the node of another file and system; the token goes beside the file under its name', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-enroll-'));
+  const file = path.join(dir, 'second.toml');
+  const r = enroll({ server: 'https://rostr.example.net', nodeId: 'n-2', token: 'rostr_two', file, host: 'herdr', set: { session: 'work2' } });
+  assert.deepEqual(r, { file, tokenFile: path.join(dir, 'second.token') });
+  assert.match(fs.readFileSync(file, 'utf8'), /^\[host\].*\ntype = "herdr"\nsession = "work2"$/m);
+  assert.throws(() => enroll({ server: 'https://rostr.example.net', nodeId: 'n-3', token: 'rostr_x', file: path.join(dir, 'third.toml'), host: 'screen' }),
+    /"screen" is not a host this client knows \(herdr/);
+  assert.ok(!fs.existsSync(path.join(dir, 'third.toml')));
+  const bin = path.join(__dirname, '../bin/rostr-node');
+  const cli = spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', 'n-4', '--config', path.join(dir, 'fourth.toml'), '--host', 'herdr'],
+    { input: 'rostr_four\n', encoding: 'utf8', env: { PATH: process.env.PATH, HOME: dir } });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(loadConfig(path.join(dir, 'fourth.toml')).token_file, path.join(dir, 'fourth.token'));
+  assert.equal(fs.readFileSync(path.join(dir, 'fourth.token'), 'utf8'), 'rostr_four\n');
+});
+
+test('an existing config without a [host] table gets one; a [host] table already there is the owner\'s', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-enroll-'));
+  const file = path.join(dir, 'node.toml');
+  fs.writeFileSync(file, '# mine\nserver = "http://old"\naccepted_spaces = ["personal"]\n\n[profiles.cl]\nargv = ["cl"]');
+  enroll({ server: 'http://127.0.0.1:8791', nodeId: 'n-2', token: 'rostr_x', file });
+  const c = loadConfig(file);
+  assert.deepEqual([c.host.type, c.host.session, c.profiles.cl.argv], ['herdr', 'default', ['cl']]);
+  const once = fs.readFileSync(file, 'utf8');
+  enroll({ server: 'http://127.0.0.1:8791', nodeId: 'n-2', token: 'rostr_x', file, set: { session: 'work2' } });
+  assert.equal(fs.readFileSync(file, 'utf8'), once); // not a second table, and not this call's session
 });
 
 test('existing config: only server and node_id change; comments, profiles and token_file stay', () => {

@@ -79,8 +79,10 @@ setup() { # [accepted space…] (default: personal)
   mkdir -p "$HOME/.config/rostr" "$HOME/.config/herdr" "$HOME/.config/buzz-acp/agents" "$MARKS"
   cat >"$HOME/.config/rostr/node.toml" <<EOF
 token_file = "~/.config/rostr/node.token"
-herdr_session = "default"
 accepted_spaces = $spaces
+
+[host]
+type = "herdr"
 
 [profiles.omp]
 argv = ["omp"]
@@ -100,6 +102,11 @@ EOF
   herdr plugin link "$ROOT/herdr-plugin" >/dev/null
 }
 identity() { echo "BUZZ_CHANNEL=chan-$1" >"$HOME/.config/buzz-acp/agents/$1.env"; } # <name>: a pinned Buzz identity
+host_keys() { # <toml line>…: more keys for the [host] table of node.toml
+  local file=$HOME/.config/rostr/node.toml
+  printf '%s\n' "$@" >"$TMP/host-keys"
+  awk -v keys="$TMP/host-keys" '{ print } /^\[host\]$/ { while ((getline line < keys) > 0) print line }' "$file" >"$file.new" && mv "$file.new" "$file"
+}
 
 agent() { # <name> <kind> <profile> <cwd> [space] [extra JSON fields] → prints the new agent id
   mkdir -p "$4"

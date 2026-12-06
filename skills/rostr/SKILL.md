@@ -74,7 +74,7 @@ Change records when the task needs it. Your own temporary agents are yours to re
 agent, which an owner decides. Agent changes need `operator` on the space or agent and reach the computer
 within seconds. Side effects:
 
-- `agent add` launches it in a new herdr workspace; `adopt --pane` registers an agent already running there
+- `agent add` launches it in a new herdr workspace; `adopt --instance <pane id>` registers an agent already running there
   (`untracked` on the node) without restarting it. The profile must exist in that computer's
   `~/.config/rostr/node.toml` and the space be in its `accepted_spaces` (see `rostr get /v1/nodes`).
 - Names and workspace labels belong to rostr: renaming an agent or workspace in herdr is reverted on the next

@@ -29,7 +29,7 @@ N2=$(api POST /v1/nodes '{"name":"harness-work2"}')
 NODE2=$(jq -r .id <<<"$N2")
 node "$ROOT/bin/rostr-node" enroll "$URL" "$NODE2" "$(jq -r .token <<<"$N2")" --session "$S2" >/dev/null
 CFG2=$HOME/.config/rostr/node.$S2.toml
-grep -qx "herdr_session = \"$S2\"" "$CFG2" || fail "enroll --session wrote no herdr_session: $(cat "$CFG2")"
+[ "$(sed -n '/^\[host\]/,/^$/p' "$CFG2" | grep -cx -e 'type = "herdr"' -e "session = \"$S2\"")" = 2 ] || fail "enroll --session wrote no [host] for herdr session $S2: $(cat "$CFG2")"
 [ "$(cat "$HOME/.config/rostr/node.$S2.token")" = "$(jq -r .token <<<"$N2")" ] || fail "node 2 token not in node.$S2.token"
 [ "$(cat "$HOME/.config/rostr/node.token")" = "$TOKEN1" ] && [ "$(cat "$HOME/.config/rostr/node.toml")" = "$CONFIG1" ] \
   || fail "enroll --session changed the default node's files"

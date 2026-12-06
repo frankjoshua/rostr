@@ -39,7 +39,7 @@ function setup({ settings, instance, sys }) {
   // herdr's state dir for the herdr-buzz plugin, by herdr's rule: what its popup's bridge gets, and herdr-buzz's own
   // default without XDG_STATE_HOME. Always passed: rostr-node's HERDR_PLUGIN_STATE_DIR is rostr's.
   const state = `${sys.env.XDG_STATE_HOME || `${home}/.local/state`}/herdr/plugins/herdr-buzz`;
-  return { home, pane: instance.pane_id, bridge: tilde(s.bridge), identities: tilde(s.identities), state, scope: s.scope !== false };
+  return { home, pane: instance.id, bridge: tilde(s.bridge), identities: tilde(s.identities), state, scope: s.scope !== false };
 }
 
 // What `bridge attach` and `bridge status` run with: the identity pinned when rostr knows it, ~/.local/bin for buzz.
@@ -157,4 +157,4 @@ function npub(hex) {
   return `npub1${[...words, ...sum].map((w) => C[w]).join('')}`;
 }
 
-module.exports = { id: 'buzz', version: 1, source: 'configured', validate, validateSettings, display, status, attach, detach, observe, stoppedByHand, blocksSleep };
+module.exports = { id: 'buzz', version: 1, source: 'configured', hosts: ['herdr'], validate, validateSettings, display, status, attach, detach, observe, stoppedByHand, blocksSleep };

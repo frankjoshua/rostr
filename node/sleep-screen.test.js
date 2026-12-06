@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createWakeInput } = require('./sleep-screen');
-const { readWakes, writeWake, wakePath, observeScreens, ompProcess, screenProcess, SCREEN, SCREEN_TITLE } = require('./sleep-state');
+const { readWakes, writeWake, wakePath, markAsleep, anyAsleep, SCREEN } = require('./sleep-state');
 
 const ID = '0192f1c4-5a6b-7c8d-9e0f-00000000a3f9';
 
@@ -87,57 +87,41 @@ test('a durable wake survives another read and is dropped after its sleep genera
   assert.equal(fs.existsSync(file), false);
 });
 
-test('screen observation corroborates pane titles in one process snapshot, without pane probes', () => {
-  const desiredPath = '/state with spaces/desired.json';
-  const at = new Date(0).toISOString();
-  const pane = (pid) => ({ pane_id: `w1:p${pid}`, terminal_id: `t${pid}`, terminal_title: `${SCREEN_TITLE}${pid}`, kind: 'omp' });
-  const panes = [201, 202, 203, 204, 205, 206, 207, 207].map(pane);
-  const desired = { agents: panes.slice(0, -1).map((p, i) => ({
-    id: `agent-${i}`, asleep_at: at, sleep_terminal_id: p.terminal_id,
-  })) };
-  const cmd = (i, generation = at) => `${process.execPath} ${SCREEN} ${desiredPath} agent-${i} ${generation} /state/config default`;
-  let probes = 0;
-  observeScreens(panes, {}, desired, desiredPath, (program, args) => {
-    probes++;
-    assert.equal(program, 'ps');
-    assert.ok(args.includes('201,202,203,204,205,206,207'));
-    return [
-      `201 Sl+ ${cmd(0)}`,
-      // 202 disappeared; 203 was reused by a shell.
-      '203 Ss+ -bash',
-      `204 Sl ${cmd(3)}`,
-      `205 Sl+ ${cmd(4, new Date(1000).toISOString())}`,
-      `206 Sl+ ${cmd(0)}`,
-      `207 Sl+ ${cmd(6)}`,
-    ].join('\n');
-  });
-  assert.equal(probes, 1);
-  assert.equal(panes[0].kind, null);
-  assert.deepEqual(panes[0].sleep_screen, { agent_id: 'agent-0', asleep_at: at });
-  assert.deepEqual(panes.slice(1).map((p) => p.kind), Array(7).fill('omp'));
-
-  const stillUnverified = pane(201);
-  observeScreens([stillUnverified], {}, desired, desiredPath, () => { throw new Error('process snapshot timed out'); });
-  assert.equal(stillUnverified.sleep_screen, undefined);
-  assert.equal(stillUnverified.sleep_probe_failed, true);
-  const gone = pane(201);
-  observeScreens([gone], {}, desired, desiredPath, () => {
-    throw Object.assign(new Error('no matching process'), { status: 1, stdout: '', stderr: '' });
-  });
-  assert.equal(gone.sleep_screen, undefined);
-  assert.equal(gone.sleep_probe_failed, undefined);
+test('markAsleep: a screen the host found counts for an agent asleep since that moment, in the instance it is bound to', () => {
+  const at = new Date(0).toISOString(), later = new Date(1000).toISOString();
+  const inst = (n) => ({ id: `i${n}`, uid: `u${n}`, kind: 'omp', name: 'worker', status: 'idle', session_id: '/s.jsonl' });
+  const asleep = { kind: null, name: null, status: 'asleep', session_id: null };
+  const run = (marks, agents, bindings = {}, serverBindings = {}) => {
+    const instances = [inst(1), inst(2)];
+    markAsleep(instances, marks, bindings, { agents, bindings: serverBindings });
+    return instances;
+  };
+  const mark = { agent_id: ID, asleep_at: at };
+  // bound by uid: the local binding, else the server's, else the sleeping agent's own sleep_uid
+  for (const [bindings, server, agent] of [
+    [{ [ID]: { instance_id: 'i1', uid: 'u1' } }, {}, {}],
+    [{}, { [ID]: { instance_id: 'i1', uid: 'u1' } }, {}],
+    [{}, {}, { sleep_uid: 'u1' }],
+    [{ [ID]: { instance_id: 'i1' } }, {}, {}], // a binding without a uid goes by the instance id
+  ]) {
+    const [one, two] = run({ i1: mark }, [{ id: ID, asleep_at: at, ...agent }], bindings, server);
+    assert.deepEqual(one, { id: 'i1', uid: one.uid, ...asleep, asleep: { agent_id: ID, asleep_at: at } });
+    assert.equal(two.kind, 'omp');
+  }
+  // a screen of another sleep, in another instance than the bound one, of an agent not of this node or awake: no agent's screen
+  assert.equal(run({ i1: { agent_id: ID, asleep_at: later } }, [{ id: ID, asleep_at: at, sleep_uid: 'u1' }])[0].kind, 'omp');
+  assert.equal(run({ i2: mark }, [{ id: ID, asleep_at: at, sleep_uid: 'u1' }])[1].kind, 'omp');
+  assert.equal(run({ i1: mark }, [{ id: 'another', asleep_at: at, sleep_uid: 'u1' }])[0].kind, 'omp');
+  assert.equal(run({ i1: mark }, [{ id: ID, asleep_at: null, sleep_uid: 'u1' }])[0].kind, 'omp');
+  // woken and not yet out of its screen: still the screen, whatever sleep it was started for
+  assert.equal(run({ i1: mark }, [{ id: ID, asleep_at: null, last_wake_at: later }], { [ID]: { instance_id: 'i1', uid: 'u1' } })[0].status, 'asleep');
+  // what runs there could not be proven this pass
+  const [unproven] = run({ i1: 'unverified' }, [{ id: ID, asleep_at: at, sleep_uid: 'u1' }]);
+  assert.deepEqual([unproven.kind, unproven.unverified, unproven.asleep], ['omp', true, undefined]);
 });
 
-test('only the selected foreground process, not a shell, ambiguous omp or another screen, is signalable', () => {
-  const info = (...p) => ({ shell_pid: 100, foreground_process_group_id: 200, foreground_processes: p });
-  const omp = { name: 'omp', pid: 200 };
-  const node = { name: 'node', pid: 250, argv: ['node', SCREEN, '/state/desired.json', ID] };
-  assert.equal(ompProcess(info(omp, { name: 'bash', pid: 201 })), omp);
-  assert.equal(ompProcess(info(omp, { ...omp, pid: 201 })), null);
-  assert.equal(ompProcess(info(omp, { name: 'omp', pid: 201, argv: ['/bin/omp', '__omp_worker_js_eval_process'] })), omp);
-  assert.equal(ompProcess(info(omp, { name: 'bun', pid: 201, argv: ['bun', '/src/omp', '__omp_worker_js_eval_process'] })), omp);
-  assert.equal(ompProcess({ ...info(omp), foreground_process_group_id: 100 }), null);
-  assert.equal(screenProcess(info(node), '/state/desired.json', ID), node);
-  assert.equal(screenProcess(info(node), '/another/state/desired.json', ID), null);
-  assert.equal(screenProcess(info({ ...node, argv: ['omp'] }), '/state/desired.json', ID), null);
+test('anyAsleep: hosts are asked for screens only while an agent is asleep or was just woken', () => {
+  assert.equal(anyAsleep({ agents: [{ id: ID, asleep_at: null }, { id: 'b' }] }), false);
+  assert.equal(anyAsleep({ agents: [{ id: ID, asleep_at: new Date(0).toISOString() }] }), true);
+  assert.equal(anyAsleep({ agents: [{ id: ID, asleep_at: null, last_wake_at: new Date(0).toISOString() }] }), true);
 });

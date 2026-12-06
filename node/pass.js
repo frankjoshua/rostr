@@ -1,15 +1,14 @@
 'use strict';
-// The node's pass policy (spec §6.3, §8.2): pure functions from what herdr shows and the cached desired
+// The node's pass policy (spec §6.3, §8.2): pure functions from what the host shows and the cached desired
 // state to reconcile input, report frames and the unsent buffer. No I/O; node/loop.js composes them with
-// herdr, the server link and the state files.
-const { assignHerdrNames } = require('../shared/names');
+// the host, the server link and the state files.
 const { isKind } = require('../shared/kinds');
 const { cleanCwd, cleanSession } = require('../shared/clean');
-const { CHANNEL_TYPES, getChannelType } = require('./channels');
 const { keyOf } = require('./usage');
 const { fillLink } = require('../shared/links');
 const { cleanInference } = require('../shared/inference');
 const { isExpired } = require('../shared/reconcile');
+const { PROTOCOL } = require('../shared/protocol');
 
 const REFUSAL_REPEAT_MS = 30 * 60_000;             // keeps /health's "launch_refused in the last hour" true while it lasts
 const MAX_PENDING_RESULTS = 500;                   // bound the unsent buffer while the server is unreachable
@@ -18,15 +17,19 @@ const MAX_PENDING_RESULTS = 500;                   // bound the unsent buffer wh
 const MAX_REPORT_USAGE = 2000;
 
 // spec §6.3 step 2. desiredFrame = the cached `desired` frame; cfg = loadConfig(); localBindings = bindings.json.
+// launches: the host can launch (its traits.can). names: how the host wants its instances named (a host adapter's
+// `names(agents, taken)`: herdr's slugs, unique in a session); without one an agent's own name.
 // Returns reconcile's input plus the refusals to report. Refused agents are left out of reconcile entirely:
-// this computer never acts for a space it did not accept, a profile it does not have or a kind it does not know
-// (a newer server's). Folders and session references are cleaned as herdr's are (node/observe.js), so the two
-// compare equal however the server spelled them, and a session never reads as an option of the agent's command.
-function buildInput(desiredFrame, cfg, observed, localBindings, now = Date.now()) {
+// this computer never acts for a space it did not accept, nor, where the host launches, for a profile it does not
+// have or a kind it cannot resume (a newer server's). Folders and session references are cleaned as the host's are,
+// so the two compare equal however the server spelled them, and a session never reads as an option of the agent's
+// command.
+function buildInput(desiredFrame, cfg, observed, localBindings, { now = Date.now(), launches = true, names = null } = {}) {
   const accepted = new Set(cfg.accepted_spaces);
   const runnable = [], refused = [];
   for (const a of desiredFrame.agents) {
     const why = !accepted.has(a.space_slug) ? { reason: 'space_not_accepted', space: a.space_slug }
+      : !launches ? null
       : !isExpired(a, now) && !Object.hasOwn(cfg.profiles, a.profile) ? { reason: 'unknown_profile', profile: a.profile }
       : !isKind(a.kind) ? { reason: 'unknown_kind', kind: a.kind } : null;
     if (!why) runnable.push(a);
@@ -37,19 +40,19 @@ function buildInput(desiredFrame, cfg, observed, localBindings, now = Date.now()
   const bindings = {};
   for (const a of runnable) {
     const b = localBindings[a.id] || serverBindings[a.id];
-    if (b) bindings[a.id] = { pane_id: b.pane_id, ...(b.terminal_id && { terminal_id: b.terminal_id }) };
+    if (b) bindings[a.id] = { instance_id: b.instance_id, ...(b.uid && { uid: b.uid }) };
   }
-  const boundPanes = new Set(Object.values(bindings).map((b) => b.pane_id));
-  const taken = new Set(observed.filter((p) => p.agent_name && !boundPanes.has(p.pane_id)).map((p) => p.agent_name));
-  const names = assignHerdrNames(runnable, taken);
+  const bound = new Set(Object.values(bindings).map((b) => b.instance_id));
+  const taken = new Set(observed.filter((p) => p.name && !bound.has(p.id)).map((p) => p.name));
+  const named = names ? names(runnable, taken) : new Map(runnable.map((a) => [a.id, a.name]));
   const desired = runnable.map((a) => {
-    const name = names.get(a.id);
+    const name = named.get(a.id);
     const profile = cfg.profiles[a.profile];
     return {
       id: a.id, name, kind: a.kind, cwd: cleanCwd(a.cwd) ?? a.cwd, workspace_label: a.workspace_label || name,
       session_id: cleanSession(a.session_id), resume: a.resume, enabled: a.enabled, expires_at: a.expires_at ?? null,
       ...(a.kind === 'omp' && { revision: a.revision, sleep_after: a.sleep_after, asleep_at: a.asleep_at,
-        sleep_terminal_id: a.sleep_terminal_id, last_active_at: a.last_active_at,
+        sleep_uid: a.sleep_uid, last_active_at: a.last_active_at,
         last_wake_at: a.last_wake_at, created_at: a.created_at, channels: a.channels }),
       launch: profile?.argv, env: profile?.env,
     };
@@ -57,26 +60,26 @@ function buildInput(desiredFrame, cfg, observed, localBindings, now = Date.now()
   return { desired, bindings, refused, observed: markExited(observed, bindings, desired.filter((a) => !isExpired(a, now))) };
 }
 
-// herdr 0.8.2 has no `exited` status: when an agent exits, its pane drops back to a plain shell (no
-// `agent`, name cleared). A bound pane that is now a plain shell is presented to reconcile as that agent,
-// exited, so the spec's rule "matched, exited, enabled → hold, then launch" applies, and with the agent's own herdr
-// name so reconcile does not try to rename a pane that hosts no agent. (An exit the node watched of an agent not
-// relaunched on exit is left out of reconcile and retired instead: node/register.js watchPanes.)
+// A host of places (herdr 0.8.2) has no `exited` status: when an agent exits, its instance drops back to a plain
+// shell (no kind, name cleared). A bound instance that shows no agent is presented to reconcile as that agent,
+// exited, so the spec's rule "matched, exited, enabled → hold, then launch" applies, and with the agent's own
+// name so reconcile does not try to rename an instance that hosts no agent. (An exit the node watched of an agent
+// not relaunched on exit is left out of reconcile and retired instead: node/ends.js watch.)
 function markExited(observed, bindings, desired) {
   const byId = new Map(desired.map((d) => [d.id, d]));
-  const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, byId.get(id)]));
+  const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.instance_id, byId.get(id)]));
   return observed.map((p) => {
-    const agent = agentOn.get(p.pane_id);
-    return agent && !agent.asleep_at && !p.kind && !p.sleep_screen
-      ? { ...p, kind: agent.kind, agent_name: agent.name, agent_status: 'exited' } : p;
+    const agent = agentOn.get(p.id);
+    return agent && !agent.asleep_at && !p.kind && !p.asleep
+      ? { ...p, kind: agent.kind, name: agent.name, status: 'exited' } : p;
   });
 }
 
 // `exited` results: once per exit, not every pass. wasExited = Set of agent ids exited at the last pass.
 function exitResults(observed, matches, wasExited) {
-  const byPane = new Map(observed.map((p) => [p.pane_id, p]));
-  const exited = new Set(Object.entries(matches).filter(([, paneId]) => byPane.get(paneId)?.agent_status === 'exited').map(([id]) => id));
-  const results = [...exited].filter((id) => !wasExited.has(id)).map((id) => ({ agent_id: id, type: 'exited', detail: { pane_id: matches[id] } }));
+  const byId = new Map(observed.map((p) => [p.id, p]));
+  const exited = new Set(Object.entries(matches).filter(([, instanceId]) => byId.get(instanceId)?.status === 'exited').map(([id]) => id));
+  const results = [...exited].filter((id) => !wasExited.has(id)).map((id) => ({ agent_id: id, type: 'exited', detail: { instance_id: matches[id] } }));
   return { results, exited };
 }
 
@@ -93,49 +96,52 @@ function dueRefusals(refused, seen, now) {
   return { results, seen: next };
 }
 
-// spec §8.2 `report`. observed: raw herdr observation (not exit-adjusted); herdr: {session, socketPath};
-// node: {name, ssh_target} for display; revision: that of the desired state this pass worked from (the server
-// applies a register only from a report built on its current desired state); channelItems: configured channel
-// states and channelChanges: channels added or removed by hand in herdr, both from attachStep(); agentChanges:
-// register, link and retire items from node/register.js, recomputed every pass, so each repeats until desired
-// shows its result.
-// Instances: every pane with an agent, plus bound panes whose agent exited (kind null, status `exited`); each with
-// `links` filled from links (cfg.links: name → template) when the node has [links], and `tokens`: its workspace's
-// herdr tokens from observe().
-// Channels: one observed herdr-pane per bound pane that has a herdr name (an exited agent has none), built by
-// the herdr-pane plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
-function buildReport({ observed, bindings, conflicts, pending, herdr, node, revision, links = null, channelItems = [], channelChanges = [],
+// spec §8.2 `report`. observed: the host's instances (not exit-adjusted); host: the open host (channel(),
+// linkValues()); getType: this host's channel types by id; node: {name, ssh_target} for display; revision: that of
+// the desired state this pass worked from (the server applies a register only from a report built on its current
+// desired state); channelItems: configured channel states and channelChanges: channels added or removed by hand,
+// both from attachStep(); agentChanges: register, link, describe and retire items from node/register.js, recomputed
+// every pass, so each repeats until desired shows its result.
+// Instances: every instance with an agent, plus bound ones whose agent exited (kind null, status `exited`); each
+// with `links`: the host's own for it and cfg.links (name → template, which wins) filled with the host's values,
+// and `inference`: what the host says, else what the kind's reader found for this very instance, kind and session.
+// Channels: one observed channel per bound instance the host has an address for (host.channel()), built by that
+// type's plug-in (validate throws only on a bug here: the pass fails loudly), then channelItems.
+function buildReport({ observed, bindings, conflicts, pending, host, getType, node, revision, links = null, channelItems = [], channelChanges = [],
   agentChanges = [], inference = {}, sleepRequests = [], wakeRequests = [] }) {
-  const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.pane_id, id]));
+  const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.instance_id, id]));
   const linksFor = (p) => {
-    const values = { pane_id: p.pane_id, herdr_name: p.agent_name, session: herdr.session, workspace_id: p.workspace_id };
-    return Object.fromEntries(Object.entries(links).map(([name, template]) => [name, fillLink(template, values)]));
+    const values = links ? host.linkValues(p) : null;
+    return { ...p.links, ...(links && Object.fromEntries(Object.entries(links).map(([name, template]) => [name, fillLink(template, values)]))) };
   };
   const inferenceFor = (p) => {
-    const value = inference[agentOn.get(p.pane_id)];
-    return value && value.pane_id === p.pane_id && value.kind === p.kind && p.session_id && value.session === p.session_id
+    if (p.inference) return cleanInference(p.inference);
+    const value = inference[agentOn.get(p.id)];
+    return value && value.instance_id === p.id && value.kind === p.kind && p.session_id && value.session === p.session_id
       ? cleanInference(value.inference) : null;
   };
-  const instances = observed.filter((p) => p.kind || agentOn.has(p.pane_id)).map(({ sleep_screen, sleep_probe_failed, terminal_title, ...p }) => ({
-    ...p,
-    address: { herdr_session: herdr.session, socket_path: herdr.socketPath, workspace_id: p.workspace_id, pane_id: p.pane_id, terminal_id: p.terminal_id },
-    herdr_name: p.agent_name,
-    status: sleep_screen ? 'asleep' : p.kind ? p.agent_status || 'unknown' : 'exited',
-    agent_id: agentOn.get(p.pane_id) ?? null,
+  const shown = observed.filter((p) => p.kind || agentOn.has(p.id));
+  const instances = shown.map((p) => ({
+    id: p.id, uid: p.uid ?? null, kind: p.kind, name: p.name, cwd: p.cwd,
+    status: p.asleep ? 'asleep' : p.kind ? p.status || 'unknown' : 'exited',
+    session_id: p.session_id, workspace_label: p.workspace_label, focused: p.focused, session_mtime: p.session_mtime, tokens: p.tokens,
+    agent_id: agentOn.get(p.id) ?? null,
     inference: inferenceFor(p),
-    ...(links && { links: linksFor(p) }),
+    ...((links || p.links) && { links: linksFor(p) }),
   }));
-  const pane = getChannelType('herdr-pane');
-  const observedChannels = instances.filter((i) => i.agent_id && (i.herdr_name || i.status === 'asleep')).map((i) => {
-    const config = { herdr_session: herdr.session, socket_path: herdr.socketPath, pane_id: i.pane_id, herdr_name: i.herdr_name };
-    pane.validate(config);
-    return { agent_id: i.agent_id, type: 'herdr-pane', source: 'observed', config, display: pane.display(config, { node }) };
-  });
+  const observedChannels = [];
+  for (const p of shown) {
+    const channel = agentOn.has(p.id) ? host.channel(p) : null;
+    if (!channel) continue;
+    const type = getType(channel.type);
+    type.validate(channel.config);
+    observedChannels.push({ agent_id: agentOn.get(p.id), type: channel.type, source: 'observed', config: channel.config, display: type.display(channel.config, { node }) });
+  }
   return {
     type: 'report',
     revision,
     instances,
-    conflicts: conflicts.map((c) => ({ agent_id: c.id, pane_ids: c.pane_ids })),
+    conflicts: conflicts.map((c) => ({ agent_id: c.id, instance_ids: c.instance_ids })),
     channels: [...observedChannels, ...channelItems],
     sessions: Object.entries(pending.sessions).map(([agent_id, session_id]) => ({ agent_id, session_id })),
     channel_changes: channelChanges,
@@ -174,11 +180,11 @@ function queueResults(pending, results, now = Date.now()) {
   pending.results = [...pending.results, ...results.map((r) => ({ ...r, seq: ++pending.seq }))].slice(-MAX_PENDING_RESULTS);
 }
 
-// ponytail: herdr is the only launcher, so it is a constant; a launcher registry (spec §10's node/plugins.js)
-// arrives with the second launcher. Channel types come from node/channels.
-function helloFrame(cfg, versions, lastRevision) {
+// hello: what this node is. host: {type, id, can, describes, durable} (the adapter's type and traits, the open
+// host's id); channelTypes: the ids of the channel types that work on this host; versions: {node, …the host's}.
+function helloFrame(cfg, { host, channelTypes, versions }, lastRevision) {
   return {
-    type: 'hello', versions, plugins: ['herdr', ...Object.keys(CHANNEL_TYPES)], profiles: Object.keys(cfg.profiles),
+    type: 'hello', protocol: PROTOCOL, host, channel_types: channelTypes, versions, profiles: Object.keys(cfg.profiles),
     accepted_spaces: cfg.accepted_spaces, may_sleep: cfg.may_sleep, ssh_target: cfg.ssh_target, last_revision: lastRevision,
   };
 }

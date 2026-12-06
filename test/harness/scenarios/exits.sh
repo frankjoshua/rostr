@@ -25,7 +25,7 @@ live_in() { api GET /v1/agents | jq -r --arg d "$1" '[.agents[] | select(.cwd==$
 any_live_in() { [ -n "$(live_in "$1")" ]; }
 exited() { # <agent> <pane>: retired by the node because its program ended in that pane
   wait_eq "$1 retired" 45 retired agent_field "$1" status
-  events "$1" | jq -e --arg p "$2" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.reason=="exited" and .data.pane_id==$p)' >/dev/null \
+  events "$1" | jq -e --arg p "$2" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.cause=="program" and .data.reason=="exited" and .data.instance_id==$p)' >/dev/null \
     || fail "$1: no agent_retired event with reason exited for $2: $(events "$1" | jq -c '[.events[] | select(.type=="agent_retired") | .data]')"
 }
 started_by_hand() { # <label>: sets PANE and ID once the node registered it, bound to its pane
@@ -78,14 +78,14 @@ settle
 herdr agent get solo >/dev/null 2>&1 && fail "solo relaunched"
 herdr pane list | jq -e --arg p "$PS" 'any(.result.panes[]; .pane_id==$p and .agent==null)' >/dev/null || fail "solo's pane is gone or runs an agent"
 [ -z "$(live_in "$TMP/plain/solo")" ] || fail "solo's pane registered again: $(live_in "$TMP/plain/solo")"
-wait_eq "the exit forgotten once retired" 30 0 jq length "$STATE/exited-agents.json"
+wait_eq "the exit forgotten once retired" 30 0 jq length "$STATE/ended.json"
 
 say "4. omp started again in solo's pane: a new agent is registered there"
 herdr pane run "$PS" omp >/dev/null
 wait_for "a new agent in solo's folder" 30 any_live_in "$TMP/plain/solo"
 NEW=$(live_in "$TMP/plain/solo")
 [ "$NEW" != "$SOLO" ] || fail "the retired agent came back"
-events "$NEW" | jq -e --arg p "$PS" 'any(.events[]; .type=="adopted" and .data.by=="node" and .data.reason=="seen" and .data.pane_id==$p)' >/dev/null \
+events "$NEW" | jq -e --arg p "$PS" 'any(.events[]; .type=="adopted" and .data.by=="node" and .data.reason=="seen" and .data.instance_id==$p)' >/dev/null \
   || fail "no adopted event with reason seen for $PS"
 [ "$(agent_field "$NEW" relaunch_on_exit)" = false ] || fail "the new agent is relaunched on exit"
 wait_eq "the new agent bound to solo's pane" 30 "$PS" contact_pane "$NEW"
@@ -95,7 +95,7 @@ PC=$(pane_of crash)
 server_stop
 N=$(wc -l <"$FAKE/launches.log")
 pane_die "$PC"
-wait_for "the exit recorded" 20 jq -e --arg id "$CRASH" 'has($id)' "$STATE/exited-agents.json"
+wait_for "the exit recorded" 20 jq -e --arg id "$CRASH" '.[$id].cause == "program"' "$STATE/ended.json"
 old=$(loop_pid); kill "$old"; wait_for "loop $old stopped" 10 bash -c "! kill -0 $old 2>/dev/null"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
 wait_for "a new loop" 15 loop_running
@@ -104,7 +104,7 @@ herdr agent get crash >/dev/null 2>&1 && fail "crash relaunched"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched while the exit was pending: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 server_start
 exited "$CRASH" "$PC"
-wait_eq "the exit forgotten once retired" 30 0 jq length "$STATE/exited-agents.json"
+wait_eq "the exit forgotten once retired" 30 0 jq length "$STATE/ended.json"
 herdr agent get crash >/dev/null 2>&1 && fail "crash relaunched after its retire"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after crash's retire: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 

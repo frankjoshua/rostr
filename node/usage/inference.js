@@ -12,16 +12,16 @@ const MAX_NODES = 256;
 const PARTS = ['model', 'effort', 'selection'];
 const ROOT = ['', -1, -1, -1];
 const blank = () => ({ model: null, effort: null, selection: null });
-const identity = (a) => JSON.stringify([a.pane_id, a.kind, a.session]);
+const identity = (a) => JSON.stringify([a.instance_id, a.kind, a.session]);
 
-// Bound agents with a reader. session: the pane's live session reference while the pane runs the agent's
+// Bound agents with a reader. session: the instance's live session reference while it runs the agent's
 // kind, else null: nothing is read or reported for it, and its cursor waits for that session to return.
 function inferenceAgents(desired, bindings, observed) {
-  const panes = new Map(observed.map((p) => [p.pane_id, p]));
+  const byId = new Map(observed.map((p) => [p.id, p]));
   return desired.filter((d) => bindings[d.id] && READERS[d.kind]).map((d) => {
-    const p = panes.get(bindings[d.id].pane_id);
+    const p = byId.get(bindings[d.id].instance_id);
     const live = p?.kind === d.kind && typeof p.session_id === 'string' && p.session_id;
-    return { agent_id: d.id, pane_id: bindings[d.id].pane_id, kind: d.kind, session: live || null, cwd: d.cwd || p?.cwd || null, env: d.env || {} };
+    return { agent_id: d.id, instance_id: bindings[d.id].instance_id, kind: d.kind, session: live || null, cwd: d.cwd || p?.cwd || null, env: d.env || {} };
   });
 }
 
@@ -30,7 +30,7 @@ function reportedInference(agents, state) {
   for (const a of agents) {
     const f = state.inference?.[a.agent_id];
     if (f?.identity !== identity(a) || !f.ready) continue;
-    result[a.agent_id] = { pane_id: a.pane_id, kind: a.kind, session: a.session, inference: cleanInference(f.x.snapshot) };
+    result[a.agent_id] = { instance_id: a.instance_id, kind: a.kind, session: a.session, inference: cleanInference(f.x.snapshot) };
   }
   return result;
 }
@@ -251,7 +251,7 @@ function current(f) {
 }
 
 // One pass. agents: inferenceAgents(); state: usage.json (mutated, under `inference`). State goes when
-// its agent left the list or shows another pane, kind or session; a pass in which the agent has no live
+// its agent left the list or shows another instance, kind or session; a pass in which the agent has no live
 // session only waits.
 function collectInference(agents, state, { home = os.homedir(), now = Date.now(), budget = PASS_BYTES, meter = null, log = () => {} } = {}) {
   const ctx = { ...readerContext(home, now), mainOnly: true };

@@ -4,26 +4,25 @@ const os = require('node:os');
 const path = require('node:path');
 const TOML = require('smol-toml');
 const { isKind } = require('../shared/kinds');
-const { LINK_NAME_RE, MAX_LINKS, PLACEHOLDERS, startsHttp, placeholdersIn } = require('../shared/links');
-const { nodeSession } = require('./herdr');
-const { getChannelType } = require('./channels');
+const { cleanCwd } = require('../shared/clean');
+const { LINK_NAME_RE, MAX_LINKS, startsHttp, placeholdersIn } = require('../shared/links');
+const { getHost, hostTypes } = require('./hosts');
+const { CHANNEL_TYPES } = require('./channels');
 
-const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'herdr_session', 'accepted_spaces', 'may_sleep', 'profiles', 'channels', 'usage', 'register', 'links']);
-const DEFAULT_TOKEN_FILE = '~/.config/rostr/node.token';
+const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'accepted_spaces', 'may_sleep', 'host', 'profiles', 'channels', 'usage', 'register', 'links']);
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
-// One node per herdr session: node.toml and node.token for the default session, node.<session>.toml and
-// node.<session>.token for any other. ROSTR_NODE_CONFIG names the file outright.
-const configPath = (session = nodeSession()) => process.env.ROSTR_NODE_CONFIG
-  || path.join(os.homedir(), '.config/rostr', session === 'default' ? 'node.toml' : `node.${session}.toml`);
-const tokenFileFor = (session) => (session === 'default' ? DEFAULT_TOKEN_FILE : `~/.config/rostr/node.${session}.token`);
+// One node, one config file: ~/.config/rostr/node.toml unless ROSTR_NODE_CONFIG (or `rostr-node … --config`) names
+// another. Its token is beside it under the same name: node.toml → node.token.
+const configPath = () => process.env.ROSTR_NODE_CONFIG || path.join(os.homedir(), '.config/rostr/node.toml');
+const tokenFileFor = (file) => `${file.replace(/\.toml$/, '')}.token`;
 const expandHome = (p) => (p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p);
 const isTable = (v) => typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Date);
 
-// Parse and validate node.toml (spec §6.2) for the node of herdr session `session`. Throws one Error naming the
-// file and every bad field.
-function loadConfig(file, session = nodeSession()) {
-  file ??= configPath(session);
+// Parse and validate a node's config (spec §6.2). Throws one Error naming the file and every bad field.
+// [host] names the system this node serves; the rest of that table is the host adapter's own (node/hosts).
+function loadConfig(file = configPath()) {
+  file = path.resolve(file);
   const text = fs.readFileSync(file, 'utf8');
   let raw;
   try { raw = TOML.parse(text); } catch (e) { throw new Error(`${file}: ${e.message}`); }
@@ -40,9 +39,12 @@ function loadConfig(file, session = nodeSession()) {
   if (!str(raw.node_id)) bad('node_id missing (run `rostr-node enroll`)');
   if (raw.token_file !== undefined && !str(raw.token_file)) bad('token_file must be a path');
   if (raw.ssh_target !== undefined && !str(raw.ssh_target)) bad('ssh_target must be a string like "you@this-computer"');
-  if (raw.herdr_session !== undefined && !str(raw.herdr_session)) bad('herdr_session must be a session name');
-  else if (raw.herdr_session !== undefined && raw.herdr_session !== session) {
-    bad(`herdr_session = "${raw.herdr_session}" but this is the config of herdr session "${session}" (each session's node has its own file: node.toml for default, node.<session>.toml otherwise)`);
+  let adapter = null, host = null;
+  if (!isTable(raw.host) || !str(raw.host.type)) bad(`[host] must say which system this node serves: type = ${hostTypes().map((t) => `"${t}"`).join(' or ')}`);
+  else if (!(adapter = getHost(raw.host.type))) bad(`host.type "${raw.host.type}" is not a host this client knows (${hostTypes().join(', ')})`);
+  else {
+    const { type, ...table } = raw.host; // smol-toml tables have a null prototype
+    try { host = { type, ...adapter.settings(table) }; } catch (e) { bad(`host: ${e.message}`); }
   }
   if (!Array.isArray(raw.accepted_spaces) || !raw.accepted_spaces.every(str)) bad('accepted_spaces must be a list of space slugs');
   // may_sleep = true: this computer sleeps (a laptop); /health does not count it, or its agents, while it is away.
@@ -67,7 +69,7 @@ function loadConfig(file, session = nodeSession()) {
     for (const [type, settings] of Object.entries(raw.channels || {})) {
       if (!isTable(settings)) { bad(`channels.${type} must be a table [channels.${type}]`); continue; }
       channels[type] = { ...settings }; // smol-toml tables have a null prototype
-      try { getChannelType(type)?.validateSettings?.(channels[type]); } catch (e) { bad(`channels.${type}: ${e.message}`); }
+      try { if (Object.hasOwn(CHANNEL_TYPES, type)) CHANNEL_TYPES[type].validateSettings?.(channels[type]); } catch (e) { bad(`channels.${type}: ${e.message}`); }
     }
   }
   // [usage.prices."<model>"]: what node/usage prices tokens at when the agent's own files carry no cost.
@@ -87,39 +89,43 @@ function loadConfig(file, session = nodeSession()) {
       }
     }
   }
-  // [register]: every agent this node sees in herdr and does not run yet is registered (node/register.js) and
-  // relaunched with profiles[kind]. In a herdr linked worktree it reports to the agent named by group 1 of `label`
-  // (matched against the workspace label) or, with repo = true, to the agent in the repo's main checkout, in that
-  // agent's space; otherwise it goes to `space`, reporting to no one.
+  // [register]: every agent this node sees in its host and does not run yet is registered (node/register.js),
+  // with profiles[kind] where the host launches. It goes to the space of the agent it works for (the host's owner
+  // hints), else to the space of the longest `paths` prefix its folder is under, else to `space`.
   let register = null;
   if (raw.register !== undefined) {
     const r = raw.register;
     if (!isTable(r)) bad('register must be a table [register]');
     else {
-      for (const key of Object.keys(r)) if (!['space', 'profiles', 'label', 'repo'].includes(key)) bad(`register: unknown key "${key}"`);
+      for (const key of Object.keys(r)) if (!['space', 'profiles', 'paths'].includes(key)) bad(`register: unknown key "${key}"`);
+      const accepted = (space) => !Array.isArray(raw.accepted_spaces) || raw.accepted_spaces.includes(space);
       if (!str(r.space)) bad('register.space must name the space for agents with no manager');
-      else if (Array.isArray(raw.accepted_spaces) && !raw.accepted_spaces.includes(r.space)) bad(`register.space "${r.space}" is not in accepted_spaces`);
-      let label = null;
-      if (r.label !== undefined) {
-        try {
-          label = new RegExp(r.label);
-          if (!str(r.label) || new RegExp(`${r.label}|`).exec('').length < 2) { label = null; bad('register.label must have a capture group naming the agent a worktree reports to'); }
-        } catch (e) { bad(`register.label is not a valid regular expression: ${e.message}`); }
-      }
-      if (r.repo !== undefined && typeof r.repo !== 'boolean') bad('register.repo must be true or false');
+      else if (!accepted(r.space)) bad(`register.space "${r.space}" is not in accepted_spaces`);
       const rp = {};
-      if (!isTable(r.profiles)) bad('register.profiles must be a table of kind = "profile"');
+      if (r.profiles !== undefined && !isTable(r.profiles)) bad('register.profiles must be a table of kind = "profile"');
       else {
-        for (const [kind, name] of Object.entries(r.profiles)) {
+        for (const [kind, name] of Object.entries(r.profiles || {})) {
           if (!isKind(kind)) bad(`register.profiles: unknown kind "${kind}"`);
           else if (!str(name) || !Object.hasOwn(profiles, name)) bad(`register.profiles.${kind} must name a [profiles.<name>] of this file`);
           else rp[kind] = name;
         }
       }
-      register = { space: r.space, profiles: rp, label, repo: r.repo === true };
+      const paths = [];
+      if (r.paths !== undefined && !isTable(r.paths)) bad('register.paths must be a table of "/folder" = "space"');
+      else {
+        for (const [folder, space] of Object.entries(r.paths || {})) {
+          const root = cleanCwd(expandHome(folder));
+          if (!root) bad(`register.paths: "${folder}" must be an absolute folder`);
+          else if (!str(space) || !accepted(space)) bad(`register.paths."${folder}" must name one of accepted_spaces`);
+          else paths.push([root, space]);
+        }
+      }
+      paths.sort((a, b) => b[0].length - a[0].length); // the longest prefix decides
+      register = { space: r.space, profiles: rp, paths };
     }
   }
-  // [links]: name = URL template, filled per pane with an agent and reported with it (node/pass.js buildReport).
+  // [links]: name = URL template, filled per instance with an agent and reported with it (node/pass.js buildReport).
+  // The placeholders are the host's own (its adapter's `placeholders`).
   let links = null;
   if (raw.links !== undefined) {
     if (!isTable(raw.links)) bad('links must be a table [links] of name = "https://…" templates');
@@ -130,8 +136,9 @@ function loadConfig(file, session = nodeSession()) {
         if (!LINK_NAME_RE.test(name)) bad(`links: name "${name}" must match ${LINK_NAME_RE.source}`);
         else if (!startsHttp(template)) bad(`links.${name} must be a string starting https:// or http://`);
         else {
-          const unknown = placeholdersIn(template).filter((p) => !PLACEHOLDERS.includes(p));
-          if (unknown.length) bad(`links.${name}: unknown placeholder {${unknown[0]}} (known: ${PLACEHOLDERS.map((p) => `{${p}}`).join(', ')})`);
+          const known = adapter?.placeholders ?? [];
+          const unknown = adapter ? placeholdersIn(template).filter((p) => !known.includes(p)) : [];
+          if (unknown.length) bad(`links.${name}: unknown placeholder {${unknown[0]}} (known: ${known.map((p) => `{${p}}`).join(', ')})`);
         }
       }
       links = Object.fromEntries(entries);
@@ -144,10 +151,14 @@ function loadConfig(file, session = nodeSession()) {
     file,
     server: base,
     ws_url: `${base.replace(/^http/, 'ws')}/v1/node`,
-    token_file: expandHome(raw.token_file || tokenFileFor(session)),
+    token_file: expandHome(raw.token_file || tokenFileFor(file)),
     node_id: raw.node_id,
     ssh_target: raw.ssh_target || null,
-    herdr_session: session,
+    host,
+    // Where this node keeps its state: ROSTR_NODE_STATE (tests), else where its host keeps a node's state, else
+    // its own directory under the user's state directory.
+    state_dir: process.env.ROSTR_NODE_STATE || adapter.stateDir?.(host)
+      || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'), 'rostr', raw.node_id),
     accepted_spaces: raw.accepted_spaces,
     may_sleep: raw.may_sleep === true,
     profiles,
@@ -183,4 +194,4 @@ function timings(env = process.env) {
   return out;
 }
 
-module.exports = { loadConfig, readToken, configPath, tokenFileFor, expandHome, timings, DEFAULT_TOKEN_FILE };
+module.exports = { loadConfig, readToken, configPath, tokenFileFor, expandHome, timings };

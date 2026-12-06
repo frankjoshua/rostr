@@ -55,7 +55,7 @@ wait_for "bridge on the new pane $P" 60 bridge_on "$P"
 wait_eq "channel kept" 30 "$CH attached" buzz
 
 say "5. detached by hand while the agent is in its pane (bridge status: detached) → removed from rostr and stays off"
-wait_for "a pass saw it attached on $P" 30 jq -e --arg p "$P" --arg ch "$CH" '.[$ch].pane_id == $p' "$STATE/attachments.json"
+wait_for "a pass saw it attached on $P" 30 jq -e --arg p "$P" --arg ch "$CH" '.[$ch].instance_id == $p' "$STATE/attachments.json"
 hand detach "$P"
 [ "$(bridge_state "$P")" = detached ] || fail "bridge status after a hand detach: $(bridge_state "$P")"
 nudge

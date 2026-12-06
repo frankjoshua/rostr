@@ -23,3 +23,11 @@ test('getChannelType: known id → plug-in, unknown → null', () => {
   assert.equal(getChannelType('toString'), null);
   assert.equal(getChannelType(undefined), null);
 });
+
+test('channelTypesFor: the types that work on a host; every type names its hosts', () => {
+  const { channelTypesFor } = require('./index');
+  assert.deepEqual(Object.keys(channelTypesFor('herdr')).sort(), ['buzz', 'herdr-pane']);
+  assert.equal(channelTypesFor('herdr').buzz, CHANNEL_TYPES.buzz);
+  assert.deepEqual(channelTypesFor('somewhere-else'), {});
+  for (const t of Object.values(CHANNEL_TYPES)) assert.ok(Array.isArray(t.hosts) && t.hosts.length > 0, t.id);
+});

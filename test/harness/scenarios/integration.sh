@@ -136,13 +136,13 @@ PD=$(pane_of it-delta)
 N=$(wc -l <"$FAKE/launches.log")
 herdr pane close "$PD" >/dev/null
 wait_eq "it-delta retired" 30 retired agent_field "$D" status
-events "$D" | jq -e --arg p "$PD" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.reason=="pane_closed" and .data.pane_id==$p)' >/dev/null \
-  || fail "no agent_retired event with reason pane_closed for $PD"
+events "$D" | jq -e --arg p "$PD" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.cause=="owner" and .data.reason=="closed" and .data.instance_id==$p)' >/dev/null \
+  || fail "no agent_retired event with cause owner, reason closed for $PD"
 herdr plugin action invoke reconcile --plugin rostr >/dev/null
 settle
 herdr agent get it-delta >/dev/null 2>&1 && fail "the retired it-delta was relaunched"
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the hand close: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
-wait_eq "the closed pane is forgotten once retired" 30 0 jq length "$STATE/closed-panes.json"
+wait_eq "the closed pane is forgotten once retired" 30 0 jq length "$STATE/ended.json"
 
 say "15. one loop per computer: rostr-node run refuses while the loop runs"
 rc=0; timeout 5 rostr-node run 2>/dev/null || rc=$?

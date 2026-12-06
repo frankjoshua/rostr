@@ -7,8 +7,7 @@ test('kinds table has claude, codex, pi, omp with resume args', () => {
   assert.deepEqual(KINDS.codex.resumeArgs('abc'), ['resume', 'abc']);
   assert.deepEqual(KINDS.pi.resumeArgs('abc'), ['--session', 'abc']);
   assert.deepEqual(KINDS.omp.resumeArgs('x'), ['--resume=x']);
-  assert.equal(KINDS.claude.herdrKind, 'claude');
-  assert.equal(KINDS.omp.herdrKind, 'omp');
+  assert.deepEqual(Object.keys(KINDS), ['claude', 'codex', 'pi', 'omp']); // a kind's id is the name a host detects it by
 });
 
 test('isKind accepts table rows only', () => {

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { makeHerdr, socketPathFor, sessionOfSocket, nodeSession } = require('./herdr');
+const { makeHerdr, socketPathFor, sessionOfSocket, nodeSession } = require('./cli');
 
 function fakeSpawn(reply) {
   const calls = [];

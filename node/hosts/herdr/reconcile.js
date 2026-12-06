@@ -1,8 +1,8 @@
 'use strict';
 // herdr workspace action "rostr: reconcile now": a pass right away (SIGUSR1), or start the loop if none runs.
-const { startLoop } = require('./start');
+const { startSessionLoop } = require('./startup');
 
-startLoop({ replace: false }).then((r) => {
+startSessionLoop({ replace: false }).then((r) => {
   if (r.skipped) return console.log(`rostr: ${r.skipped}`);
   if (!r.running) return console.log(`rostr loop was not running; started (pid ${r.pid})`);
   process.kill(r.pid, 'SIGUSR1');

@@ -22,8 +22,8 @@ all_back() { # every agent of NAMES (or the ones named) runs and the server has 
 none_retired() { [ "$(retired_count)" = 0 ] || fail "$1 retired: $(api GET '/v1/events?since=0&limit=1000' | jq -c '[.events[] | select(.type=="agent_retired") | .data]')"; }
 closed_by_hand() { # <name> <pane>: retired by the node for that closed pane
   wait_eq "$1 retired" 30 retired agent_field "${ID[$1]}" status
-  events "${ID[$1]}" | jq -e --arg p "$2" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.reason=="pane_closed" and .data.pane_id==$p)' >/dev/null \
-    || fail "$1: no agent_retired event with reason pane_closed for $2"
+  events "${ID[$1]}" | jq -e --arg p "$2" 'any(.events[]; .type=="agent_retired" and .data.by=="node" and .data.cause=="owner" and .data.reason=="closed" and .data.instance_id==$p)' >/dev/null \
+    || fail "$1: no agent_retired event with cause owner, reason closed for $2"
 }
 restart_loop() {
   local old; old=$(loop_pid)
@@ -87,13 +87,13 @@ for n in apple berry cherry; do herdr agent get "$n" >/dev/null 2>&1 && fail "th
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched after the hand closes: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 for n in damson elder fig; do herdr agent get "$n" >/dev/null || fail "$n went away"; done
 [ "$(retired_count)" = 3 ] || fail "expected 3 retired agents, got $(retired_count)"
-wait_eq "closed panes forgotten once retired" 30 0 jq length "$STATE/closed-panes.json"
+wait_eq "closed panes forgotten once retired" 30 0 jq length "$STATE/ended.json"
 
 say "8. a hand close while the server is down survives a client restart and is retired once the server is back"
 server_stop
 P=$(pane_of damson)
 herdr pane close "$P" >/dev/null
-wait_for "the close recorded" 20 jq -e --arg id "${ID[damson]}" 'has($id)' "$STATE/closed-panes.json"
+wait_for "the close recorded" 20 jq -e --arg id "${ID[damson]}" '.[$id].cause == "owner"' "$STATE/ended.json"
 restart_loop
 N=$(wc -l <"$FAKE/launches.log")
 settle
@@ -101,7 +101,7 @@ herdr agent get damson >/dev/null 2>&1 && fail "damson relaunched after the clie
 [ "$(wc -l <"$FAKE/launches.log")" = "$N" ] || fail "launched while the close was pending: $(tail -n +$((N + 1)) "$FAKE/launches.log")"
 server_start
 closed_by_hand damson "$P"
-wait_eq "the pending close forgotten once retired" 30 0 jq length "$STATE/closed-panes.json"
+wait_eq "the pending close forgotten once retired" 30 0 jq length "$STATE/ended.json"
 [ "$(retired_count)" = 4 ] || fail "expected 4 retired agents, got $(retired_count)"
 herdr agent get elder >/dev/null || fail "elder went away"
 

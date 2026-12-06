@@ -54,7 +54,7 @@ send_message() {
   node - "$ROOT" "$1" "$2" <<'JS'
 const net = require('node:net');
 const [root, pane_id, text] = process.argv.slice(2);
-const { socketPathFor } = require(`${root}/node/herdr`);
+const { socketPathFor } = require(`${root}/node/hosts/herdr/cli`);
 const socket = net.createConnection(socketPathFor('default'));
 const lines = require('node:readline').createInterface({ input: socket });
 socket.setTimeout(5000, () => socket.destroy(new Error('pane input timed out')));

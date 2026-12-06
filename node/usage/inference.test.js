@@ -28,7 +28,7 @@ function fixture(t, kind = 'omp') {
     file = path.join(home, 'main.jsonl'); session = file;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const agent = { agent_id: 'alice', pane_id: 'p1', kind, session, cwd: home, env: {} };
+  const agent = { agent_id: 'alice', instance_id: 'p1', kind, session, cwd: home, env: {} };
   const state = emptyState();
   const scan = (options = {}) => collectInference([agent], state, { home, ...options }).alice?.inference ?? null;
   return { home, file, session, agent, state, scan };
@@ -177,11 +177,11 @@ test('inference requires the live bound kind/session, never desired session or n
   const { file, home, state } = fixture(t);
   fs.writeFileSync(file, jsonl(selection('m', null, 'p/model')));
   const desired = [{ id: 'alice', kind: 'omp', session_id: file, cwd: home, env: {} }];
-  const bindings = { alice: { pane_id: 'p1' } };
-  const pane = { pane_id: 'p1', kind: 'omp', session_id: file, agent_name: 'alice', agent_status: 'idle' };
+  const bindings = { alice: { instance_id: 'p1' } };
+  const pane = { id: 'p1', kind: 'omp', session_id: file, name: 'alice', status: 'idle' };
   const agents = inferenceAgents(desired, bindings, [pane]);
   const inference = collectInference(agents, state, { home });
-  const report = (observed, metadata = inference) => buildReport({ observed, bindings, inference: metadata, conflicts: [], pending: { sessions: {}, results: [] }, herdr: { session: 'default', socketPath: '/tmp/example.sock' }, node: { name: 'workstation' } });
+  const report = (observed, metadata = inference) => buildReport({ observed, bindings, inference: metadata, conflicts: [], pending: { sessions: {}, results: [] }, host: { channel: () => null }, node: { name: 'workstation' } });
   assert.equal(report([pane]).instances[0].inference.model.id, 'model');
   assert.equal(report([{ ...pane, session_id: null }]).instances[0].inference, null);
   assert.equal(report([{ ...pane, kind: 'claude' }]).instances[0].inference, null);
@@ -206,7 +206,7 @@ test('session and pane switches discard metadata, including across persisted nod
   assert.equal(scan().model.id, 'new-session');
   const resumed = JSON.parse(JSON.stringify(state));
   assert.equal(collectInference([agent], resumed, { home }).alice.inference.model.id, 'new-session');
-  agent.pane_id = 'p2';
+  agent.instance_id = 'p2';
   assert.equal(collectInference([agent], resumed, { home, budget: 0 }).alice, undefined);
   assert.equal(collectInference([agent], resumed, { home }).alice.inference.model.id, 'new-session');
 });
@@ -345,7 +345,7 @@ test('a large session does not keep the agents after it waiting for their turn',
   deepSession(file);
   const small = path.join(home, 'small.jsonl');
   fs.writeFileSync(small, jsonl(selection('m', null, 'p/small')));
-  const agents = [agent, { ...agent, agent_id: 'bob', pane_id: 'p2', session: small }];
+  const agents = [agent, { ...agent, agent_id: 'bob', instance_id: 'p2', session: small }];
   let reported = {};
   for (let pass = 0; pass < 3; pass++) reported = collectInference(agents, state, { home, budget: 512 });
   assert.equal(reported.bob?.inference.model.id, 'small');

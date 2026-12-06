@@ -12,9 +12,9 @@ function world() {
   w.office = w.model.createNode(alice, { name: 'workstation', ssh_target: 'alice@workstation' });
   w.laptop = w.model.createNode(alice, { name: 'laptop' });
   w.cio = w.model.createAgent(alice, { space: 'work', name: 'CIO', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/a/cio' }).agent;
-  w.hello = (nodeId = w.office.id, o = {}) => w.model.nodeConnected(nodeId, { versions: { node: '0.2.0' }, plugins: ['herdr'], profiles: ['omp'], accepted_spaces: ['work'], ...o });
-  w.inst = (o = {}) => ({ pane_id: 'w1:p1', address: { herdr_session: 'default', socket_path: '/s', workspace_id: 'w1', pane_id: o.pane_id || 'w1:p1', terminal_id: 't1' },
-    workspace_label: 'cio', cwd: '/a/cio', kind: 'omp', herdr_name: 'cio', status: 'working', session_id: null, agent_id: w.cio.id, ...o });
+  w.hello = (nodeId = w.office.id, o = {}) => w.model.nodeConnected(nodeId, { versions: { node: '0.2.0' }, channel_types: ['herdr-pane'], profiles: ['omp'], accepted_spaces: ['work'], ...o });
+  w.inst = (o = {}) => ({ id: 'w1:p1', uid: 't1',
+    workspace_label: 'cio', cwd: '/a/cio', kind: 'omp', name: 'cio', status: 'working', session_id: null, agent_id: w.cio.id, ...o });
   // An observed herdr-pane channel as the node reports it: config plus the display its plug-in built.
   w.chan = (pane = 'w1:p1', agentId = w.cio.id) => ({ agent_id: agentId, type: 'herdr-pane', source: 'observed',
     config: { herdr_session: 'default', socket_path: '/s', pane_id: pane, herdr_name: 'cio' },
@@ -70,15 +70,15 @@ test('desiredFor: contract row shape, live agents of this node only, bindings, r
   assert.deepEqual(d, {
     revision: w.cio.revision,
     sleep_after: null,
-    agents: [{ id: w.cio.id, space_id: w.space.work, space_slug: 'work', name: 'CIO', kind: 'omp', launcher: 'herdr', profile: 'omp',
+    agents: [{ id: w.cio.id, space_id: w.space.work, space_slug: 'work', name: 'CIO', kind: 'omp', profile: 'omp',
       cwd: '/a/cio', workspace_label: null, session_id: null, resume: true, relaunch_on_exit: true, enabled: true, tags: [], revision: w.cio.revision,
       expires_at: null, reports_to: null, channels: [], sleep_after: null, asleep_at: null, idle_since: null, sleep_reason: null,
-      sleep_terminal_id: null, last_wake_at: null, last_active_at: null, created_at: w.cio.created_at }],
+      sleep_uid: null, last_wake_at: null, last_active_at: null, created_at: w.cio.created_at }],
     bindings: {},
   });
   w.hello();
   w.report();
-  assert.deepEqual(w.model.desiredFor(w.office.id).bindings, { [w.cio.id]: { pane_id: 'w1:p1', terminal_id: 't1' } });
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings, { [w.cio.id]: { instance_id: 'w1:p1', uid: 't1' } });
   const retired = w.model.retireAgent(w.alice(), w.cio.id).agent;
   d = w.model.desiredFor(w.office.id);
   assert.deepEqual(d.agents, []);
@@ -98,7 +98,7 @@ function sleepWorld(patch = {}, global = '2s', session = 'S1') {
   w.cio = w.agent();
   w.idle = (o = {}) => w.inst({ status: 'idle', focused: false, session_id: session, ...o });
   w.bound = () => w.report({ instances: [w.idle()] });
-  w.request = (o = {}) => ({ agent_id: w.cio.id, pane_id: 'w1:p1', terminal_id: 't1', sleep_after: '2s', revision: w.cio.revision, ...o });
+  w.request = (o = {}) => ({ agent_id: w.cio.id, instance_id: 'w1:p1', uid: 't1', sleep_after: '2s', revision: w.cio.revision, ...o });
   w.trySleep = (o = {}, frame = {}, nodeId = w.office.id) => w.model.applyReport(nodeId, {
     revision: w.model.desiredFor(nodeId).revision, instances: [w.idle()], channels: [w.chan()], sleep_requests: [w.request(o)], ...frame,
   });
@@ -125,9 +125,9 @@ test('sleep request: only a fresh, eligible, unfocused bound omp pane can sleep'
     'missing frame revision': { frame: { revision: undefined } },
     'too soon': { seconds: 1 },
     'not previously bound': { unbound: true },
-    'wrong pane': { request: { pane_id: 'w1:p9' } },
-    'wrong terminal': { request: { terminal_id: 'different' } },
-    'replaced terminal': { request: { terminal_id: 'different' }, instance: { address: { terminal_id: 'different' } } },
+    'wrong pane': { request: { instance_id: 'w1:p9' } },
+    'wrong terminal': { request: { uid: 'different' } },
+    'replaced terminal': { request: { uid: 'different' }, instance: { uid: 'different' } },
     'wrong reported kind': { instance: { kind: 'codex' } },
     'wrong reported cwd': { instance: { cwd: '/another' } },
     'working': { instance: { status: 'working' } },
@@ -151,10 +151,10 @@ test('sleep request: only a fresh, eligible, unfocused bound omp pane can sleep'
       w.clock.ms = T0 + 1000 * (opts.seconds ?? 2);
       const pane = w.idle({ session_id: 'S1', ...opts.instance });
       const instances = [pane];
-      if (opts.duplicate === 'agent') instances.push(w.idle({ pane_id: 'w2:p1', address: { terminal_id: 't2' } }));
+      if (opts.duplicate === 'agent') instances.push(w.idle({ id: 'w2:p1', uid: 't2' }));
       if (opts.duplicate === 'pane') instances.push(w.idle({ agent_id: null }));
-      if (opts.duplicate === 'session') instances.push(w.idle({ agent_id: null, pane_id: 'w2:p1', address: { terminal_id: 't2' }, session_id: 'S1' }));
-      const conflicts = opts.conflict ? [{ agent_id: w.cio.id, pane_ids: ['w1:p1', 'w2:p1'] }] : [];
+      if (opts.duplicate === 'session') instances.push(w.idle({ agent_id: null, id: 'w2:p1', uid: 't2', session_id: 'S1' }));
+      const conflicts = opts.conflict ? [{ agent_id: w.cio.id, instance_ids: ['w1:p1', 'w2:p1'] }] : [];
       const node = opts.foreign ? w.laptop.id : w.office.id;
       if (opts.foreign) w.hello(node);
       w.trySleep(opts.request, { instances, conflicts, ...opts.frame }, node);
@@ -195,8 +195,8 @@ test('sleep waits for the full delay after work ended, even when the REST activi
   w.trySleep();
   const a = w.agent();
   assert.deepEqual([a.status, a.asleep_at, a.idle_since, a.sleep_reason], ['idle', stamp(6000), stamp(4000), 'idle 2s']);
-  assert.equal(Object.hasOwn(a, 'sleep_terminal_id'), false);
-  assert.equal(w.model.desiredFor(w.office.id).agents[0].sleep_terminal_id, 't1');
+  assert.equal(Object.hasOwn(a, 'sleep_uid'), false);
+  assert.equal(w.model.desiredFor(w.office.id).agents[0].sleep_uid, 't1');
   assert.equal(w.types().filter((type) => type === 'slept').length, 1);
 });
 
@@ -240,12 +240,12 @@ test('a pending sleep shows the live status; only a fresh screen report publishe
   assert.equal(contact().status, 'asleep');
   assert.deepEqual(contact().channels[0].display.commands, safe);
   w.bound();
-  assert.equal(w.model.desiredFor(w.office.id).bindings[w.cio.id].terminal_id, 't1');
+  assert.equal(w.model.desiredFor(w.office.id).bindings[w.cio.id].uid, 't1');
 
   const showScreen = () => w.report({
     instances: [w.idle({ status: 'asleep', kind: null, session_id: null })],
     channels: [screen, observedBuzz],
-    agent_changes: [{ op: 'retire', reason: 'exited', agent_id: w.cio.id, pane_id: 'w1:p1' }],
+    agent_changes: [{ op: 'retire', cause: 'program', reason: 'exited', agent_id: w.cio.id, instance_id: 'w1:p1' }],
   });
   showScreen();
   assert.equal(w.agent().status, 'asleep');
@@ -354,17 +354,18 @@ test('wake requests only match their own current sleep; a wake restarts the idle
 });
 
 test('hand-closing and expiry still retire sleepers', () => {
-  for (const reason of ['pane_closed', 'expired']) {
+  for (const reason of ['closed', 'expired']) {
     const expires_at = new Date(T0 + 3000).toISOString();
     const w = sleepWorld(reason === 'expired' ? { expires_at } : {});
     assert.ok(w.sleep());
     w.clock.ms = T0 + 3000;
     w.report({ instances: [], ...(reason === 'expired'
-      ? { results: [{ type: reason, seq: 1, agent_id: w.cio.id, detail: { expires_at, pane_id: 'w1:p1' } }] }
-      : { agent_changes: [{ op: 'retire', reason, agent_id: w.cio.id, pane_id: 'w1:p1' }] }) });
+      ? { results: [{ type: reason, seq: 1, agent_id: w.cio.id, detail: { expires_at, instance_id: 'w1:p1' } }] }
+      : { agent_changes: [{ op: 'retire', cause: 'owner', reason, agent_id: w.cio.id, instance_id: 'w1:p1' }] }) });
     assert.equal(w.agent().status, 'retired');
     assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
     assert.equal(JSON.parse(w.db.prepare("SELECT data FROM events WHERE type = 'agent_retired'").get().data).reason, reason);
+    assert.equal(w.model.agentRow(w.cio.id).retired_cause, reason === 'expired' ? 'deadline' : 'owner');
   }
 });
 
@@ -386,14 +387,14 @@ test('report: instances replaced wholesale; foreign agent ids dropped; status_ch
   const w = world();
   w.hello();
   const stranger = w.model.createAgent(w.alice(), { space: 'personal', name: 'r', kind: 'pi', node: w.laptop.id, profile: 'pi', cwd: '/r' }).agent;
-  w.report({ instances: [w.inst(), w.inst({ pane_id: 'w2:p1', agent_id: stranger.id, kind: 'pi', herdr_name: null })] });
-  const rows = w.db.prepare('SELECT pane_id, agent_id FROM instances WHERE node_id = ? ORDER BY pane_id').all(w.office.id);
-  assert.deepEqual(rows, [{ pane_id: 'w1:p1', agent_id: w.cio.id }, { pane_id: 'w2:p1', agent_id: null }]);
+  w.report({ instances: [w.inst(), w.inst({ id: 'w2:p1', agent_id: stranger.id, kind: 'pi', name: null })] });
+  const rows = w.db.prepare('SELECT id, agent_id FROM instances WHERE node_id = ? ORDER BY id').all(w.office.id);
+  assert.deepEqual(rows, [{ id: 'w1:p1', agent_id: w.cio.id }, { id: 'w2:p1', agent_id: null }]);
   assert.equal(w.model.getAgent(w.alice(), w.cio.id).agent.status, 'working');
   const s = w.seq();
   w.report({ instances: [w.inst({ status: 'idle' })] });
-  assert.deepEqual(w.db.prepare('SELECT pane_id FROM instances WHERE node_id = ?').all(w.office.id), [{ pane_id: 'w1:p1' }]);
-  assert.deepEqual(w.after(s), [{ type: 'status_changed', data: { old: 'working', new: 'idle', pane_id: 'w1:p1' } }]);
+  assert.deepEqual(w.db.prepare('SELECT id FROM instances WHERE node_id = ?').all(w.office.id), [{ id: 'w1:p1' }]);
+  assert.deepEqual(w.after(s), [{ type: 'status_changed', data: { old: 'working', new: 'idle', instance_id: 'w1:p1' } }]);
   w.report({ instances: [], channels: [] });
   assert.equal(w.model.getAgent(w.alice(), w.cio.id).agent.status, 'missing');
 });
@@ -401,12 +402,12 @@ test('report: instances replaced wholesale; foreign agent ids dropped; status_ch
 test('report: untracked_seen once per new untracked pane', () => {
   const w = world();
   w.hello();
-  const stray = w.inst({ pane_id: 'w9:p1', agent_id: null, herdr_name: null, cwd: '/x', kind: 'claude' });
+  const stray = w.inst({ id: 'w9:p1', agent_id: null, name: null, cwd: '/x', kind: 'claude' });
   w.report({ instances: [w.inst(), stray] });
   w.report({ instances: [w.inst(), stray] });
   assert.equal(w.types().filter((t) => t === 'untracked_seen').length, 1);
   assert.deepEqual(w.model.getNode(w.alice(), w.office.id).node.untracked,
-    [{ pane_id: 'w9:p1', kind: 'claude', herdr_name: null, cwd: '/x', workspace_label: 'cio', status: 'working' }]);
+    [{ instance_id: 'w9:p1', kind: 'claude', name: null, cwd: '/x', workspace_label: 'cio', status: 'working' }]);
 });
 
 const inference = (extra = {}) => ({
@@ -462,11 +463,11 @@ test('report inference: bindings, kind and current session gate observations; no
   const report = (extra = {}, sessions = []) => w.report({ instances: [w.inst({ session_id: 'S1', inference: value, ...extra })], sessions });
   report({}, [{ agent_id: w.cio.id, session_id: 'S1' }]);
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, value);
-  report({ pane_id: 'w2:p1', session_id: 'S2', inference: undefined }, [{ agent_id: w.cio.id, session_id: 'S2' }]);
+  report({ id: 'w2:p1', session_id: 'S2', inference: undefined }, [{ agent_id: w.cio.id, session_id: 'S2' }]);
   assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
-  report({ pane_id: 'w2:p1', session_id: 'S2' });
+  report({ id: 'w2:p1', session_id: 'S2' });
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, value);
-  report({ pane_id: 'w2:p1', session_id: null });
+  report({ id: 'w2:p1', session_id: null });
   assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
   report({ session_id: 'S2', kind: 'claude' });
   assert.equal(w.model.getAgent(w.alice(), 'CIO').agent.inference, null);
@@ -510,15 +511,15 @@ test('report inference: semantic transitions emit old/new while bound, timestamp
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.inference, timed);
   const changed = inference({ effort: { ...inference().effort, level: 'xhigh' } });
   report(changed);
-  assert.deepEqual(w.after(seq), [{ type: 'inference_changed', data: { old: timed, new: changed, pane_id: 'w1:p1' } }]);
+  assert.deepEqual(w.after(seq), [{ type: 'inference_changed', data: { old: timed, new: changed, instance_id: 'w1:p1' } }]);
   seq = w.seq();
-  report(null, { pane_id: 'w2:p1' });
+  report(null, { id: 'w2:p1' });
   assert.deepEqual(w.after(seq).filter((e) => e.type === 'inference_changed'),
-    [{ type: 'inference_changed', data: { old: changed, new: null, pane_id: 'w2:p1' } }]);
+    [{ type: 'inference_changed', data: { old: changed, new: null, instance_id: 'w2:p1' } }]);
   seq = w.seq();
-  report(inference(), { pane_id: 'w2:p1' });
+  report(inference(), { id: 'w2:p1' });
   assert.deepEqual(w.after(seq).filter((e) => e.type === 'inference_changed'),
-    [{ type: 'inference_changed', data: { old: null, new: inference(), pane_id: 'w2:p1' } }]);
+    [{ type: 'inference_changed', data: { old: null, new: inference(), instance_id: 'w2:p1' } }]);
   seq = w.seq();
   w.report({ instances: [], channels: [] });
   assert.equal(w.after(seq).some((e) => e.type === 'inference_changed'), false);
@@ -531,17 +532,17 @@ test('report links: the bound pane\'s links on every agent view, to viewers too;
   const viewer = w.person('vic', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, {});                     // no bound pane yet
   w.report({ instances: [w.inst({ links: { web: web('w1:p1'), Bad: 'https://x', js: 'javascript:alert(1)', num: 3, long: `https://x/${'a'.repeat(2048)}` } }),
-    w.inst({ pane_id: 'w2:p1', agent_id: null, herdr_name: null, kind: 'claude', links: { web: web('w2:p1') } })] });
+    w.inst({ id: 'w2:p1', agent_id: null, name: null, kind: 'claude', links: { web: web('w2:p1') } })] });
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, { web: web('w1:p1') });
   assert.deepEqual(w.model.listAgents(viewer.caller()).agents.map((a) => a.links), [{ web: web('w1:p1') }]);
-  const other = w.model.adoptAgent(w.alice(), { node: w.office.id, pane_id: 'w2:p1', space: 'work', name: 'other', profile: 'omp' }).agent;
+  const other = w.model.adoptAgent(w.alice(), { node: w.office.id, instance_id: 'w2:p1', space: 'work', name: 'other', profile: 'omp' }).agent;
   assert.deepEqual(other.links, { web: web('w2:p1') });                                     // unbound panes carry links too
   let s = w.seq();
   w.report({ instances: [w.inst({ links: { web: web('w1:p1') } })] });
   assert.equal(w.after(s).filter((e) => e.type === 'links_changed').length, 0);
   w.report({ instances: [w.inst({ links: { web: web('w1:p1'), log: 'http://x/log' } })] });  // new templates, same pane
   assert.deepEqual(w.after(s).filter((e) => e.type === 'links_changed').map((e) => e.data),
-    [{ old: { web: web('w1:p1') }, new: { web: web('w1:p1'), log: 'http://x/log' }, pane_id: 'w1:p1' }]);
+    [{ old: { web: web('w1:p1') }, new: { web: web('w1:p1'), log: 'http://x/log' }, instance_id: 'w1:p1' }]);
   w.report({ instances: [w.inst({ links: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`l${i}`, 'https://x'])) })] });
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.links, {});                     // more than 8: none
   w.report({ instances: [], channels: [] });
@@ -565,7 +566,7 @@ test('report tokens: the bound pane\'s on every agent view, to viewers too; bad 
   assert.equal(w.after(s).filter((e) => e.type === 'tokens_changed').length, 0);
   w.report({ instances: [w.inst({ tokens: [t('mr_opened', '\u{F04C2} 4')] })] });
   assert.deepEqual(w.after(s).filter((e) => e.type === 'tokens_changed').map((e) => e.data),
-    [{ old: [mr, t('zz', 'ok')], new: [t('mr_opened', '\u{F04C2} 4')], pane_id: 'w1:p1' }]);
+    [{ old: [mr, t('zz', 'ok')], new: [t('mr_opened', '\u{F04C2} 4')], instance_id: 'w1:p1' }]);
   w.report({ instances: [w.inst({ tokens: Array.from({ length: 20 }, (_, i) => t(`n${String(i).padStart(2, '0')}`, 'v')) })] });
   assert.deepEqual(w.model.getAgent(w.alice(), 'CIO').agent.tokens.map((x) => x.name), Array.from({ length: 16 }, (_, i) => `n${String(i).padStart(2, '0')}`));
   w.report({ instances: [w.inst({ tokens: 'nope' })] });
@@ -593,7 +594,7 @@ test('report: observed channel added, re-verified, moved (address_changed), gone
   w.report({ channels: [{ ...w.chan(), display: { text: 'pane w1:p1, renamed' } }] });   // display alone is not an address change
   assert.deepEqual(w.after(s).map((e) => e.type), []);
   assert.deepEqual(w.model.contact(w.alice(), 'CIO').channels[0].display, { text: 'pane w1:p1, renamed' });
-  w.report({ instances: [w.inst({ pane_id: 'w5:p2' })], channels: [w.chan('w5:p2')] });
+  w.report({ instances: [w.inst({ id: 'w5:p2' })], channels: [w.chan('w5:p2')] });
   const moved = w.after(s).find((e) => e.type === 'address_changed');
   assert.equal(moved.data.old.pane_id, 'w1:p1');
   assert.equal(moved.data.new.pane_id, 'w5:p2');
@@ -605,7 +606,7 @@ test('report: observed channel added, re-verified, moved (address_changed), gone
   assert.equal(gone.status, 'missing');
   assert.deepEqual(gone.channels.map((c) => c.state), ['gone']);
   s = w.seq();
-  w.report({ instances: [w.inst({ pane_id: 'w5:p2' })], channels: [w.chan('w5:p2'),
+  w.report({ instances: [w.inst({ id: 'w5:p2' })], channels: [w.chan('w5:p2'),
     { ...w.chan(), type: 'Bad Type' }, { ...w.chan(), type: 'odd', config: 'w1:p1' }, { ...w.chan(), type: 'nosource', source: undefined },
     { ...w.chan(), type: 'big', config: { x: 'a'.repeat(16400) } }, { ...w.chan(), agent_id: w.laptop.id }] });
   assert.deepEqual(w.model.contact(w.alice(), 'CIO').channels.map((c) => [c.type, c.state]), [['herdr-pane', 'ok']]);  // back; malformed ones dropped
@@ -654,7 +655,7 @@ test('report: sessions recorded once, bump revision; results appended; unknown r
   w.hello();
   const before = w.model.desiredFor(w.office.id).revision;
   w.report({ sessions: [{ agent_id: w.cio.id, session_id: 'S9' }], results: [
-    { seq: 1, agent_id: w.cio.id, type: 'launched', detail: { pane_id: 'w1:p1' } }, { seq: 2, agent_id: w.cio.id, type: 'teleported', detail: {} }] });
+    { seq: 1, agent_id: w.cio.id, type: 'launched', detail: { instance_id: 'w1:p1' } }, { seq: 2, agent_id: w.cio.id, type: 'teleported', detail: {} }] });
   const d = w.model.desiredFor(w.office.id);
   assert.equal(d.agents[0].session_id, 'S9');
   assert.ok(d.revision > before);
@@ -667,7 +668,7 @@ test('report: sessions recorded once, bump revision; results appended; unknown r
 test('report: results carry the node\'s sequence number; a resent report records each result once', () => {
   const w = world();
   w.hello();
-  const r = (seq) => ({ seq, agent_id: w.cio.id, type: 'resumed', detail: { pane_id: 'w1:p1', seq } });
+  const r = (seq) => ({ seq, agent_id: w.cio.id, type: 'resumed', detail: { instance_id: 'w1:p1', seq } });
   w.report({ results: [r(5), r(6)] });
   w.report({ results: [r(5), r(6), r(7)] });    // the node resends what it could not confirm, plus a new result
   w.report({ results: [r(4), { ...r(8), seq: undefined }, { ...r(9), seq: '9' }] }); // older than the last recorded; unnumbered
@@ -677,13 +678,13 @@ test('report: results carry the node\'s sequence number; a resent report records
 });
 
 test('report: due expiration cleanup retires once with history and an increased desired revision', () => {
-  for (const pane_id of ['w1:p1', null]) {
+  for (const instance_id of ['w1:p1', null]) {
     const w = world();
     w.hello();
     const expires_at = new Date(T0).toISOString();
     const a = w.model.updateAgent(w.alice(), w.cio.id, { expires_at, notes: 'history' }).agent;
     const s = w.seq();
-    const result = { seq: 1, agent_id: a.id, type: 'expired', detail: { expires_at, pane_id } };
+    const result = { seq: 1, agent_id: a.id, type: 'expired', detail: { expires_at, instance_id } };
     w.report({ instances: [], channels: [], results: [result, result] });
     const retired = w.model.getAgent(w.alice(), a.id).agent;
     assert.equal(retired.retired_at, expires_at);
@@ -693,8 +694,9 @@ test('report: due expiration cleanup retires once with history and an increased 
     assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
     assert.ok(w.model.desiredFor(w.office.id).revision > a.revision);
     assert.deepEqual(w.after(s), [
-      { type: 'agent_retired', data: { by: 'node', reason: 'expired', expires_at, pane_id } },
+      { type: 'agent_retired', data: { by: 'node', cause: 'deadline', reason: 'expired', expires_at, instance_id } },
     ]);
+    assert.equal(w.model.agentRow(a.id).retired_cause, 'deadline');
     const event = w.db.prepare("SELECT actor_id, node_id, space_id FROM events WHERE type = 'agent_retired'").get();
     assert.deepEqual(event, { actor_id: w.office.id, node_id: w.office.id, space_id: w.space.work });
     const done = w.seq();
@@ -711,7 +713,7 @@ test('report: expiration rejects future, null, changed, foreign, malformed and u
   const future = new Date(T0 + 60_000).toISOString();
   let seq = 0;
   const send = (expires_at, over = {}) => w.report({ instances: [], channels: [],
-    results: [{ seq: ++seq, agent_id: w.cio.id, type: 'expired', detail: { expires_at, pane_id: null }, ...over }] });
+    results: [{ seq: ++seq, agent_id: w.cio.id, type: 'expired', detail: { expires_at, instance_id: null }, ...over }] });
   send(due); // no configured intent
   w.model.updateAgent(w.alice(), w.cio.id, { expires_at: future });
   send(future); // the node's clock cannot make a future server deadline due
@@ -719,9 +721,9 @@ test('report: expiration rejects future, null, changed, foreign, malformed and u
   send(new Date(T0 - 2_000).toISOString()); // a stale deadline, even though both are due
   send(due.replace('.000Z', 'Z')); // the exact canonical configured timestamp is required
   send(due, { detail: { expires_at: due } });
-  send(due, { detail: { expires_at: due, pane_id: 1 } });
-  send(due, { detail: { expires_at: due, pane_id: '' } });
-  send(due, { detail: { expires_at: due, pane_id: null, log: 'x'.repeat(20_000) } });
+  send(due, { detail: { expires_at: due, instance_id: 1 } });
+  send(due, { detail: { expires_at: due, instance_id: '' } });
+  send(due, { detail: { expires_at: due, instance_id: null, log: 'x'.repeat(20_000) } });
   send(due, { seq: undefined });
   send(due, { agent_id: null });
   const foreign = w.model.createAgent(w.alice(), { space: 'work', name: 'other', kind: 'omp', node: w.laptop.id,
@@ -739,19 +741,20 @@ test('report: expiration failure is observable and retryable, never a generic re
   w.hello();
   const expires_at = new Date(T0).toISOString();
   w.model.updateAgent(w.alice(), w.cio.id, { expires_at });
-  const detail = { expires_at, pane_id: 'w1:p1', error: 'close failed' };
+  const detail = { expires_at, instance_id: 'w1:p1', error: 'close failed' };
   const s = w.seq();
   w.report({ instances: [], channels: [], results: [{ seq: 1, agent_id: w.cio.id, type: 'expire_failed', detail }],
-    agent_changes: [{ op: 'retire', agent_id: w.cio.id, reason: 'expired', pane_id: 'w1:p1', checkout_path: '/a/cio' }] });
+    agent_changes: [{ op: 'retire', agent_id: w.cio.id, cause: 'owner', reason: 'expired', instance_id: 'w1:p1', path: '/a/cio' },
+      { op: 'retire', agent_id: w.cio.id, cause: 'program', reason: 'expired', instance_id: 'w1:p1' }] });
   assert.deepEqual(w.after(s), [{ type: 'expire_failed', data: detail }]);
   assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
-  w.report({ instances: [], channels: [], results: [{ seq: 2, agent_id: w.cio.id, type: 'expired', detail: { expires_at, pane_id: 'w1:p1' } }] });
+  w.report({ instances: [], channels: [], results: [{ seq: 2, agent_id: w.cio.id, type: 'expired', detail: { expires_at, instance_id: 'w1:p1' } }] });
   assert.ok(w.model.agentRow(w.cio.id).retired_at);
 });
 
 test('report: channel changes seen in herdr (by hand) add and remove configured channels of the node\'s own agents', () => {
   const w = world();
-  w.hello(w.office.id, { plugins: ['herdr', 'herdr-pane', 'buzz'] });
+  w.hello(w.office.id, { channel_types: ['herdr-pane', 'buzz'] });
   const other = w.model.createAgent(w.alice(), { space: 'work', name: 'CFO', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/a/cfo' }).agent;
   const cfg = { identity: 'cio', npub: 'npub1x', relay: 'wss://r', channel: 'ch-1' };
   const before = w.seq();
@@ -776,7 +779,7 @@ test('report: channel changes seen in herdr (by hand) add and remove configured 
 
 test('report: a node cannot remove a channel of another node\'s agent, nor an observed one', () => {
   const w = world();
-  w.hello(w.office.id, { plugins: ['herdr', 'herdr-pane', 'buzz'] });
+  w.hello(w.office.id, { channel_types: ['herdr-pane', 'buzz'] });
   const other = w.model.createAgent(w.alice(), { space: 'work', name: 'CFO', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/a/cfo' }).agent;
   const theirs = w.buzz('CFO');
   w.report();
@@ -789,7 +792,7 @@ test('report: a node cannot remove a channel of another node\'s agent, nor an ob
 test('report: conflict logged when it appears, stored on the node, degrades health', () => {
   const w = world();
   w.hello();
-  const conflicts = [{ agent_id: w.cio.id, pane_ids: ['w1:p1', 'w2:p1'] }];
+  const conflicts = [{ agent_id: w.cio.id, instance_ids: ['w1:p1', 'w2:p1'] }];
   w.report({ conflicts });
   w.report({ conflicts });
   assert.equal(w.types().filter((t) => t === 'conflict').length, 1);
@@ -878,7 +881,7 @@ test('events: order=desc reads newest first; next is the highest seq returned, o
 
 test('events: channel settings, addresses and attach reasons only to callers who may contact the agent; others get the bare event', () => {
   const w = world();
-  w.hello(w.office.id, { plugins: ['herdr', 'buzz'] });
+  w.hello(w.office.id, { channel_types: ['herdr-pane', 'buzz'] });
   const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
   const member = w.person('m', [{ role: 'member', object_type: 'agent', object: { agent: w.cio.id } }]);
   const s = w.seq();
@@ -915,7 +918,7 @@ test('events: untracked panes only to the node owner and holders of a grant on t
   const secret = w.model.createAgent(w.alice(), { space: 'personal', name: 'secret', kind: 'omp', node: w.office.id, profile: 'omp', cwd: '/home/alice/secret' }).agent;
   const bob = w.person('bob', [{ role: 'viewer', object_type: 'agent', object: { agent: w.cio.id } }]);
   const nodeViewer = w.person('nv', [{ role: 'viewer', object_type: 'node', object: { node: w.office.id } }]);
-  const hers = (o = {}) => w.inst({ pane_id: 'w2:p1', agent_id: secret.id, herdr_name: 'secret', cwd: '/home/alice/secret', ...o });
+  const hers = (o = {}) => w.inst({ id: 'w2:p1', agent_id: secret.id, name: 'secret', cwd: '/home/alice/secret', ...o });
   w.report({ instances: [w.inst(), hers()], channels: [w.chan(), w.chan('w2:p1', secret.id)] });
   let s = w.seq();
   w.model.retireAgent(w.alice(), secret.id);
@@ -1001,7 +1004,7 @@ test('report: a session that is not safe as one command-line argument is ignored
   assert.equal(w.model.agentRow(w.cio.id).session_id, 'S1');
 });
 
-test('what a node sends into the registry and its log is bounded: versions, a pane address, a result detail', () => {
+test('what a node sends into the registry and its log is bounded: versions, a result detail; an instance address is not stored', () => {
   const w = world();
   const big = 'x'.repeat(20_000);
   const s = w.seq();
@@ -1013,11 +1016,11 @@ test('what a node sends into the registry and its log is bounded: versions, a pa
   assert.equal(w.after(s)[1].data.last_revision, 3);
   w.report({ instances: [w.inst({ address: { socket_path: big } })], channel_changes: [{ op: 'add', agent_id: w.cio.id, type: ['buzz'], config: {} }],
     channels: [{ ...w.chan(), type: ['herdr-pane'] }], results: [
-      { seq: 1, agent_id: w.cio.id, type: 'launched', detail: { pane_id: 'w1:p1', log: big } },
+      { seq: 1, agent_id: w.cio.id, type: 'launched', detail: { instance_id: 'w1:p1', log: big } },
       { seq: 2, agent_id: w.cio.id, type: 'resumed', detail: 'text' },
-      { seq: 3, agent_id: w.cio.id, type: 'renamed', detail: { pane_id: 'w1:p1' } }] });
-  assert.equal(w.db.prepare('SELECT address FROM instances').get().address, '{}');
-  assert.deepEqual(w.after(s).filter((e) => ['launched', 'resumed', 'renamed'].includes(e.type)).map((e) => e.data), [{}, {}, { pane_id: 'w1:p1' }]);
+      { seq: 3, agent_id: w.cio.id, type: 'renamed', detail: { instance_id: 'w1:p1' } }] });
+  assert.equal(JSON.stringify(w.db.prepare('SELECT * FROM instances').get()).includes('socket_path'), false);
+  assert.deepEqual(w.after(s).filter((e) => ['launched', 'resumed', 'renamed'].includes(e.type)).map((e) => e.data), [{}, {}, { instance_id: 'w1:p1' }]);
   assert.equal(w.db.prepare('SELECT COUNT(*) n FROM channels').get().n, 0);   // a type that is not a string is no channel
   assert.ok(w.db.prepare('SELECT MAX(LENGTH(data)) n FROM events').get().n < 1000);
 });
@@ -1169,8 +1172,8 @@ test('sweepNodes: node_stale then node_offline, once each; first sweep only seed
 function workers() {
   const w = world();
   w.hello();
-  w.worker = (o = {}) => w.inst({ pane_id: 'w8:p1', workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', herdr_name: 'cio-68', status: 'working', session_id: 'S8', agent_id: null, ...o });
-  w.reg = (o = {}) => ({ op: 'register', pane_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
+  w.worker = (o = {}) => w.inst({ id: 'w8:p1', workspace_label: 'CIO-68', cwd: '/w/a', kind: 'omp', name: 'cio-68', status: 'working', session_id: 'S8', agent_id: null, ...o });
+  w.reg = (o = {}) => ({ op: 'register', instance_id: 'w8:p1', name: 'CIO-68', space: 'work', kind: 'omp', cwd: '/w/a', profile: 'omp',
     workspace_label: 'CIO-68', session_id: 'S8', reports_to: w.cio.id, ...o });
   w.revision = () => w.model.desiredFor(w.office.id).revision;
   // a report built on the node's current desired state unless `revision` says otherwise
@@ -1187,17 +1190,17 @@ test('agent_changes register: an agent like adoption, bound to the pane, reporti
   const a = w.named('CIO-68');
   assert.deepEqual([a.space_id, a.node_id, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.enabled, a.resume, a.relaunch_on_exit, a.reports_to],
     [w.space.work, w.office.id, 'omp', 'omp', '/w/a', 'CIO-68', 'S8', 1, 1, 0, w.cio.principal_id]);
-  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE pane_id = 'w8:p1'").get().agent_id, a.id);
+  assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE id = 'w8:p1'").get().agent_id, a.id);
   const evs = w.db.prepare('SELECT type, actor_id, agent_id, node_id, data FROM events WHERE seq > ? AND agent_id = ? ORDER BY seq').all(seq, a.id);
   assert.deepEqual(evs.map((e) => e.type), ['adopted', 'reports_to_changed']);
   assert.ok(evs.every((e) => e.actor_id === w.office.id && e.node_id === w.office.id));
   const adopted = JSON.parse(evs[0].data);
-  assert.deepEqual([adopted.pane_id, adopted.by, adopted.reason], ['w8:p1', 'node', 'worktree']);
+  assert.deepEqual([adopted.instance_id, adopted.by, adopted.reason], ['w8:p1', 'node', 'worktree']);
   assert.deepEqual(JSON.parse(evs[1].data), { old: null, new: w.cio.principal_id, by: 'node', reason: 'worktree' });
   const d = w.model.desiredFor(w.office.id);
   assert.equal(d.agents.find((x) => x.id === a.id).reports_to, w.cio.principal_id);
   assert.equal(d.agents.find((x) => x.id === w.cio.id).reports_to, null);
-  assert.deepEqual(d.bindings[a.id], { pane_id: 'w8:p1', terminal_id: 't1' });
+  assert.deepEqual(d.bindings[a.id], { instance_id: 'w8:p1', uid: 't1' });
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.reports_to.name, 'CIO');
 });
 
@@ -1237,8 +1240,8 @@ test('agent_changes register: only from a report built on the current desired st
 
 test('agent_changes register: two agents with no session in one folder both register, once each, across the desired race', () => {
   const w = workers();
-  const quiet = (pane, o = {}) => w.worker({ pane_id: pane, workspace_label: 'notes', cwd: '/home/alice/notes', herdr_name: null, session_id: null, ...o });
-  const item = (pane) => w.reg({ pane_id: pane, name: 'notes', cwd: '/home/alice/notes', workspace_label: 'notes', session_id: null, reports_to: null });
+  const quiet = (pane, o = {}) => w.worker({ id: pane, workspace_label: 'notes', cwd: '/home/alice/notes', name: null, session_id: null, ...o });
+  const item = (pane) => w.reg({ instance_id: pane, name: 'notes', cwd: '/home/alice/notes', workspace_label: 'notes', session_id: null, reports_to: null });
   const stale = w.revision();
   w.changes([item('w2:p1'), item('w2:p2')], [w.inst(), quiet('w2:p1'), quiet('w2:p2')]);
   const [a, b] = [w.named('notes'), w.named('notes-2')];
@@ -1256,8 +1259,8 @@ test('agent_changes register: two agents with no session in one folder both regi
 test('agent_changes register without a manager: into an accepted space where the node already runs an agent; adopted by node, reason seen', () => {
   const w = workers();
   const seq = w.seq();
-  const item = w.reg({ pane_id: 'w2:p1', name: 'notes', cwd: '/home/alice/notes', workspace_label: 'notes', session_id: 'S2', reports_to: null });
-  const pane = w.worker({ pane_id: 'w2:p1', workspace_label: 'notes', cwd: '/home/alice/notes', herdr_name: null, session_id: 'S2' });
+  const item = w.reg({ instance_id: 'w2:p1', name: 'notes', cwd: '/home/alice/notes', workspace_label: 'notes', session_id: 'S2', reports_to: null });
+  const pane = w.worker({ id: 'w2:p1', workspace_label: 'notes', cwd: '/home/alice/notes', name: null, session_id: 'S2' });
   w.changes([{ ...item, space: 'personal' }], [w.inst(), pane]);   // personal: not accepted by this node
   assert.equal(w.named('notes'), undefined);
   w.hello(w.office.id, { accepted_spaces: ['work', 'personal'] });
@@ -1267,26 +1270,26 @@ test('agent_changes register without a manager: into an accepted space where the
   const a = w.named('notes');
   assert.deepEqual([a.space_id, a.node_id, a.kind, a.profile, a.cwd, a.workspace_label, a.session_id, a.reports_to, a.relaunch_on_exit],
     [w.space.work, w.office.id, 'omp', 'omp', '/home/alice/notes', 'notes', 'S2', null, 0]);
-  assert.deepEqual(w.after(seq).filter((e) => e.type === 'adopted' || e.type === 'reports_to_changed').map((e) => [e.type, e.data.pane_id, e.data.by, e.data.reason]),
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'adopted' || e.type === 'reports_to_changed').map((e) => [e.type, e.data.instance_id, e.data.by, e.data.reason]),
     [['adopted', 'w2:p1', 'node', 'seen']]);
-  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[a.id], { pane_id: 'w2:p1', terminal_id: 't1' });
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[a.id], { instance_id: 'w2:p1', uid: 't1' });
 });
 
 test('agent_changes register: two agents in one worktree (two sessions) become name and name-2; resent after the desired race, nothing new', () => {
   const w = workers();
-  const second = (o = {}) => w.worker({ pane_id: 'w8:p2', herdr_name: null, session_id: 'S9', ...o });
+  const second = (o = {}) => w.worker({ id: 'w8:p2', name: null, session_id: 'S9', ...o });
   const unbound = [w.inst(), w.worker(), second()];
-  w.changes([w.reg(), w.reg({ pane_id: 'w8:p2', session_id: 'S9' })], unbound);
+  w.changes([w.reg(), w.reg({ instance_id: 'w8:p2', session_id: 'S9' })], unbound);
   const [a, b] = [w.named('CIO-68'), w.named('CIO-68-2')];
   assert.deepEqual([a.session_id, a.cwd, b.session_id, b.cwd], ['S8', '/w/a', 'S9', '/w/a']);
-  assert.deepEqual(w.db.prepare("SELECT pane_id, agent_id FROM instances WHERE pane_id LIKE 'w8:%' ORDER BY pane_id").all(),
-    [{ pane_id: 'w8:p1', agent_id: a.id }, { pane_id: 'w8:p2', agent_id: b.id }]);
+  assert.deepEqual(w.db.prepare("SELECT id, agent_id FROM instances WHERE id LIKE 'w8:%' ORDER BY id").all(),
+    [{ id: 'w8:p1', agent_id: a.id }, { id: 'w8:p2', agent_id: b.id }]);
   const live = w.live().length;
-  w.changes([w.reg(), w.reg({ pane_id: 'w8:p2', session_id: 'S9' })], unbound); // the node had not seen the bindings yet
-  w.changes([w.reg({ pane_id: 'w8:p2', session_id: 'S9' })], [w.inst(), w.worker({ agent_id: a.id }), second()]);
+  w.changes([w.reg(), w.reg({ instance_id: 'w8:p2', session_id: 'S9' })], unbound); // the node had not seen the bindings yet
+  w.changes([w.reg({ instance_id: 'w8:p2', session_id: 'S9' })], [w.inst(), w.worker({ agent_id: a.id }), second()]);
   assert.equal(w.live().length, live);
   // the same session in another pane of this node is the same agent: an agent moved, not a new one
-  w.changes([w.reg({ pane_id: 'w8:p3', session_id: 'S9' })], [w.inst(), w.worker({ pane_id: 'w8:p3', session_id: 'S9' })]);
+  w.changes([w.reg({ instance_id: 'w8:p3', session_id: 'S9' })], [w.inst(), w.worker({ id: 'w8:p3', session_id: 'S9' })]);
   assert.equal(w.live().length, live);
 });
 
@@ -1318,7 +1321,7 @@ test('agent_changes register: dropped for an unaccepted space, unknown profile, 
     w.reg({ reports_to: pcio.id }),                      // manager in another space
     w.reg({ reports_to: 'nobody' }),
     w.reg({ kind: 'claude' }),                           // the pane runs omp
-    w.reg({ pane_id: 'w9:p9' }),                         // no such pane
+    w.reg({ instance_id: 'w9:p9' }),                         // no such pane
     w.reg({ cwd: 'relative/path' }),
     w.reg({ name: '' }),
   ]) w.changes([item]);
@@ -1355,58 +1358,76 @@ test('agent_changes link: only when reports_to is null, to a live agent on this 
   assert.equal(w.after(seq).filter((e) => e.type === 'reports_to_changed').length, 2);
 });
 
-test('agent_changes retire: own live agents whose cwd is the checkout path or under it, not a sibling sharing the prefix', () => {
+test('agent_changes retire by the owner (a removed worktree): own live agents the node names, the cleaned path in the event; foreign and resent items change nothing', () => {
   const w = workers();
   const make = (name, cwd, node = w.office.id) => w.model.createAgent(w.alice(), { space: 'work', name, kind: 'omp', node, profile: 'omp', cwd }).agent;
   const root = make('root', '/w/a');
   const deep = make('deep', '/w/a/src/x');
-  const sibling = make('sibling', '/w/ab');
+  const sibling = make('sibling', '/w/ab');   // the node selects the agents in a removed worktree: this one it does not name
   const remote = make('remote', '/w/a', w.laptop.id);
+  const loose = make('loose', '/w/c');
   const seq = w.seq();
-  w.changes([{ op: 'retire', agent_id: root.id, checkout_path: '/w/a/' }, { op: 'retire', agent_id: deep.id, checkout_path: '/w/a' },
-    { op: 'retire', agent_id: sibling.id, checkout_path: '/w/a' }, { op: 'retire', agent_id: remote.id, checkout_path: '/w/a' },
-    { op: 'retire', agent_id: w.cio.id, checkout_path: 'relative' }]);
+  const removed = (agentId, path) => ({ op: 'retire', agent_id: agentId, cause: 'owner', reason: 'worktree_removed', path });
+  w.changes([removed(root.id, '/w/a/'), removed(deep.id, '/w/a'), removed(remote.id, '/w/a'), removed(loose.id, 'relative')]);
   assert.ok(w.model.agentRow(root.id).retired_at);
   assert.ok(w.model.agentRow(deep.id).retired_at);
   assert.equal(w.model.agentRow(sibling.id).retired_at, null);
   assert.equal(w.model.agentRow(remote.id).retired_at, null);
   assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
   const retired = w.after(seq).filter((e) => e.type === 'agent_retired');
-  assert.deepEqual(retired.map((e) => e.data), [{ by: 'node', reason: 'worktree_removed', checkout_path: '/w/a/' },
-    { by: 'node', reason: 'worktree_removed', checkout_path: '/w/a' }]);
-  w.changes([{ op: 'retire', agent_id: root.id, checkout_path: '/w/a' }]);   // resent: already retired
-  assert.equal(w.after(seq).filter((e) => e.type === 'agent_retired').length, 2);
+  assert.deepEqual(retired.map((e) => e.data), [{ by: 'node', cause: 'owner', reason: 'worktree_removed', path: '/w/a' },
+    { by: 'node', cause: 'owner', reason: 'worktree_removed', path: '/w/a' },
+    { by: 'node', cause: 'owner', reason: 'worktree_removed' }]);   // a path that is not absolute is left out
+  assert.deepEqual([root, deep, loose, remote].map((a) => w.model.agentRow(a.id).retired_cause), ['owner', 'owner', 'owner', null]);
+  w.changes([removed(root.id, '/w/a')]);   // resent: already retired
+  assert.equal(w.after(seq).filter((e) => e.type === 'agent_retired').length, 3);
   assert.deepEqual(w.model.desiredFor(w.office.id).agents.map((a) => a.name).sort(), ['CIO', 'sibling']);
 });
 
-test('agent_changes retire pane_closed: own live agents, with the pane in the event; resent or foreign items change nothing', () => {
+test('agent_changes retire by the owner (closed): own live agents, with the instance in the event; resent, foreign, unknown-cause and bad-reason items change nothing', () => {
   const w = workers();
   const remote = w.model.createAgent(w.alice(), { space: 'work', name: 'remote', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/r' }).agent;
   const seq = w.seq();
-  const close = (agentId, o = {}) => ({ op: 'retire', agent_id: agentId, reason: 'pane_closed', pane_id: 'w1:p1', ...o });
-  w.changes([close(remote.id), close(w.cio.id, { pane_id: '' })]);
+  const close = (agentId, o = {}) => ({ op: 'retire', agent_id: agentId, cause: 'owner', reason: 'closed', instance_id: 'w1:p1', ...o });
+  w.changes([close(remote.id), close(w.cio.id, { cause: 'deadline' }), close(w.cio.id, { cause: 'host' }), close(w.cio.id, { cause: undefined }),
+    close(w.cio.id, { cause: ['owner'] }), close(w.cio.id, { reason: undefined }), close(w.cio.id, { reason: 'Closed by hand' }),
+    close(w.cio.id, { reason: 'x'.repeat(33) }), close(w.cio.id, { reason: 7 }), close(w.cio.id, { reason: 'expired' })]);
   assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
   assert.equal(w.model.agentRow(remote.id).retired_at, null);
+  assert.equal(w.after(seq).filter((e) => e.type === 'agent_retired').length, 0);
   w.changes([close(w.cio.id)], [], 0);                                       // applies whatever desired state the report was built on
   assert.ok(w.model.agentRow(w.cio.id).retired_at);
+  assert.equal(w.model.agentRow(w.cio.id).retired_cause, 'owner');
   w.changes([close(w.cio.id)], []);
-  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', reason: 'pane_closed', pane_id: 'w1:p1' }]);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', cause: 'owner', reason: 'closed', instance_id: 'w1:p1' }]);
   assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
 });
 
-test('agent_changes retire exited: own live agents not relaunched on exit, with the pane in the event; resent or other items change nothing', () => {
+test('agent_changes retire: the instance is optional, and one that is not a non-empty string is left out of the event', () => {
+  const w = workers();
+  const make = (name) => w.model.createAgent(w.alice(), { space: 'work', name, kind: 'omp', node: w.office.id, profile: 'omp', cwd: `/${name}` }).agent;
+  const seq = w.seq();
+  w.changes([{ op: 'retire', agent_id: make('a').id, cause: 'owner', reason: 'archived' },
+    { op: 'retire', agent_id: make('b').id, cause: 'owner', reason: 'closed', instance_id: '' },
+    { op: 'retire', agent_id: make('c').id, cause: 'owner', reason: 'closed', instance_id: 7, path: '/w//c/' }]);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', cause: 'owner', reason: 'archived' },
+    { by: 'node', cause: 'owner', reason: 'closed' }, { by: 'node', cause: 'owner', reason: 'closed', path: '/w/c' }]);
+});
+
+test('agent_changes retire by the program (exited): own live agents not relaunched on exit, with the instance in the event; resent or other items change nothing', () => {
   const w = workers();
   const remote = w.model.createAgent(w.alice(), { space: 'work', name: 'remote', kind: 'omp', node: w.laptop.id, profile: 'omp', cwd: '/r', relaunch_on_exit: false }).agent;
   const seq = w.seq();
-  const exit = (agentId, o = {}) => ({ op: 'retire', agent_id: agentId, reason: 'exited', pane_id: 'w1:p1', ...o });
-  w.changes([exit(remote.id), exit(w.cio.id, { pane_id: '' }), exit(w.cio.id)]);   // CIO is relaunched on exit (created by a person)
+  const exit = (agentId, o = {}) => ({ op: 'retire', agent_id: agentId, cause: 'program', reason: 'exited', instance_id: 'w1:p1', ...o });
+  w.changes([exit(remote.id), exit(w.cio.id, { instance_id: '' }), exit(w.cio.id)]);   // CIO is relaunched on exit (created by a person)
   assert.equal(w.model.agentRow(w.cio.id).retired_at, null);
   assert.equal(w.model.agentRow(remote.id).retired_at, null);
   w.model.updateAgent(w.alice(), w.cio.id, { relaunch_on_exit: false });
   w.changes([exit(w.cio.id)], [], 0);                                        // applies whatever desired state the report was built on
   assert.ok(w.model.agentRow(w.cio.id).retired_at);
+  assert.equal(w.model.agentRow(w.cio.id).retired_cause, 'program');
   w.changes([exit(w.cio.id)], []);
-  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', reason: 'exited', pane_id: 'w1:p1' }]);
+  assert.deepEqual(w.after(seq).filter((e) => e.type === 'agent_retired').map((e) => e.data), [{ by: 'node', cause: 'program', reason: 'exited', instance_id: 'w1:p1' }]);
   assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
 });
 
@@ -1414,13 +1435,13 @@ test('agent_changes register: a name or label longer than rostr allows is cut, a
   const w = workers();
   const long = 'n'.repeat(70);
   const label = 'L'.repeat(80);
-  const pane = (id, agentId = null) => w.worker({ pane_id: id, workspace_label: label, herdr_name: null, session_id: null, agent_id: agentId });
-  const item = (id) => w.reg({ pane_id: id, name: long, workspace_label: label, session_id: null, reports_to: null });
+  const pane = (id, agentId = null) => w.worker({ id, workspace_label: label, name: null, session_id: null, agent_id: agentId });
+  const item = (id) => w.reg({ instance_id: id, name: long, workspace_label: label, session_id: null, reports_to: null });
   w.changes([item('w8:p1'), item('w8:p2')], [w.inst(), pane('w8:p1'), pane('w8:p2')]);
   const [a, b] = w.live().filter((x) => x.name.startsWith('n'));
   assert.deepEqual([a.name, b.name], ['n'.repeat(64), `${'n'.repeat(62)}-2`]);
   assert.deepEqual([a.workspace_label, b.workspace_label], ['L'.repeat(64), 'L'.repeat(64)]);
-  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[b.id], { pane_id: 'w8:p2', terminal_id: 't1' });
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings[b.id], { instance_id: 'w8:p2', uid: 't1' });
   const live = w.live().length;
   w.changes([item('w8:p1'), item('w8:p2')], [w.inst(), pane('w8:p1', a.id), pane('w8:p2', b.id)]);   // the node's next pass: nothing left to register
   assert.equal(w.live().length, live);
@@ -1435,6 +1456,8 @@ test('agent_changes register: the folder is stored canonical, an unsafe session 
   assert.equal(w.model.getAgent(w.alice(), w.cio.id).agent.status, 'idle');   // the rest of the report applied
   const make = (name, cwd) => w.model.createAgent(w.alice(), { space: 'work', name, kind: 'omp', node: w.office.id, profile: 'omp', cwd }).agent;
   const deep = make('deep', '/w/b/src');
-  w.changes([{ op: 'retire', agent_id: deep.id, checkout_path: '/w//b/./' }]);   // a worktree path is compared in the same spelling
+  const seq = w.seq();
+  w.changes([{ op: 'retire', agent_id: deep.id, cause: 'owner', reason: 'worktree_removed', path: '/w//b/./' }]);   // a worktree path is stored in the same spelling
   assert.ok(w.model.agentRow(deep.id).retired_at);
+  assert.equal(w.after(seq).find((e) => e.type === 'agent_retired').data.path, '/w/b');
 });

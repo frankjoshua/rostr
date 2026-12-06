@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { cleanTokens, workspaceTokens, paneTokens } = require('./tokens');
+const { cleanTokens } = require('./tokens');
 
 const GLYPH = '\u{F04C2}'; // a supplementary-plane icon-font glyph: two UTF-16 units, one code point
 const t = (name, text, source = 'herdr-workspace') => ({ source, name, text });
@@ -29,19 +29,12 @@ test('sorted by (source, name), each source capped at its first 16 by name, extr
   assert.deepEqual(out.slice(1).map((x) => x.name), names(16));
 });
 
-test('pane tokens never squeeze out workspace tokens; same name at both levels kept twice; at most 32', () => {
-  const obj = (n, v) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`n${String(i).padStart(2, '0')}`, v]));
-  const out = cleanTokens([...paneTokens(obj(20, 'p')), ...workspaceTokens(obj(20, 'w'))]);
+test('one source never squeezes out another; the same name from two sources is kept twice; at most 32', () => {
+  const from = (source, v) => Array.from({ length: 20 }, (_, i) => t(`n${String(i).padStart(2, '0')}`, v, source));
+  const out = cleanTokens([...from('herdr-pane', 'p'), ...from('herdr-workspace', 'w')]);
   assert.equal(out.length, 32);
   assert.deepEqual(out.slice(0, 16).map((x) => [x.source, x.text]), Array(16).fill(['herdr-pane', 'p']));
   assert.deepEqual(out.slice(16).map((x) => [x.source, x.text]), Array(16).fill(['herdr-workspace', 'w']));
   assert.deepEqual(cleanTokens([t('prompt', 'w'), t('prompt', 'p', 'herdr-pane')]), [t('prompt', 'p', 'herdr-pane'), t('prompt', 'w')]);
-  assert.equal(cleanTokens(['a', 'b', 'c'].flatMap((s) => Object.keys(obj(16)).map((n) => t(n, 'v', s)))).length, 32);
-});
-
-test('workspaceTokens: herdr {name: text} → herdr-workspace tokens, glyphs byte-exact', () => {
-  assert.deepEqual(workspaceTokens({ mr_opened: `${GLYPH} 3`, ci: 'ok', Bad: 'x', n: null }), [t('ci', 'ok'), t('mr_opened', `${GLYPH} 3`)]);
-  assert.deepEqual(workspaceTokens(undefined), []);
-  assert.deepEqual(workspaceTokens(['x']), []);
-  assert.deepEqual(paneTokens({ prompt: 'hello', Bad: 'x' }), [t('prompt', 'hello', 'herdr-pane')]);
+  assert.equal(cleanTokens(['a', 'b', 'c'].flatMap((s) => from(s, 'v').slice(0, 16))).length, 32);
 });

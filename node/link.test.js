@@ -75,6 +75,33 @@ test('reconnects after the server drops the connection and says hello again', as
   link.close(); await s.close();
 });
 
+test('a server that takes the connection and refuses the hello is redialled ever more slowly; the delay starts over once one answers with desired', async () => {
+  const s = await server();
+  let accept = false;
+  const dials = [];
+  s.onFrame = (f, ws) => {
+    if (f.type !== 'hello') return;
+    dials.push(Date.now());
+    if (accept) return ws.send(JSON.stringify({ type: 'desired', revision: 1, agents: [] }));
+    ws.send(JSON.stringify({ type: 'error', error: 'protocol', detail: 'this server speaks node protocol 3' }));
+    ws.close(1008, 'protocol');
+  };
+  const logs = [];
+  let desired = 0;
+  const link = connect({ url: s.url, token: 't', hello, onDesired: () => { desired++; }, log: (m) => logs.push(m), retry: { minMs: 20, maxMs: 160 } });
+  await until(() => dials.length === 5);
+  // delays in the upper half of 20, 40, 80, 160: the fourth wait alone is longer than the first two together
+  const delays = logs.filter((m) => m.startsWith('disconnected')).map((m) => Number(/retry in (\d+) ms/.exec(m)[1]));
+  assert.ok(delays[0] <= 20 && delays[1] > 20 - 1 && delays[2] >= 40 && delays[3] >= 80, `delays ${delays}`);
+  assert.match(logs.find((m) => m.startsWith('server error')), /server error: protocol \("this server speaks node protocol 3"\)/);
+  accept = true;
+  await until(() => desired === 1);
+  s.sockets.at(-1).close(1001, 'restart');
+  await until(() => desired === 2);
+  assert.ok(Number(/retry in (\d+) ms/.exec(logs.filter((m) => m.startsWith('disconnected')).at(-1))[1]) <= 20, 'the delay started over');
+  link.close(); await s.close();
+});
+
 test('HTTP 401 at upgrade is fatal: onFatal, no retry', async () => {
   const s = await server(() => 401);
   const fatal = await new Promise((resolve) => connect({ url: s.url, token: 'bad', hello, onDesired: () => {}, onFatal: resolve, retry: FAST }));
