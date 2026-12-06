@@ -47,6 +47,7 @@ async function sandbox(t, state) {
   child.on('exit', (code, signal) => { loop.code = code ?? signal; });
   t.after(async () => {
     child.kill('SIGKILL');
+    if (loop.code === null) await new Promise((r) => child.once('exit', r)); // it writes its state until it is gone
     await t3.close();
     for (const c of wss.clients) c.terminate();
     await new Promise((r) => wss.close(r));

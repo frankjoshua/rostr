@@ -111,14 +111,24 @@ async function sandbox(t, { cached = [], replies = {}, server = true, onHello = 
     }
   }
   t.after(async () => {
-    const detached = lock()?.pid; // a loop node/start.js started here
+    const detached = lock()?.pid; // a loop node/start.js started here: detached, so a process group of its own
     for (const child of started) child.kill('SIGKILL');
-    if (detached) try { process.kill(detached, 'SIGKILL'); } catch { /* gone */ }
+    if (detached) try { process.kill(-detached, 'SIGKILL'); } catch { /* gone */ }
+    // Nothing of this computer may still be writing when its directory is removed: the kills are waited for.
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    await Promise.all(started.map((child) => (child.exitCode !== null || child.signalCode !== null ? null : new Promise((r) => child.once('exit', r)))));
+    for (const end = Date.now() + 5_000; detached && alive(detached) && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
     for (const s of subscribers) s.destroy();
     await new Promise((r) => events.close(r));
     if (server) await new Promise((r) => { for (const c of wss.clients) c.terminate(); wss.close(r); });
-    // a scripted herdr call the killed loop had started may still write its line
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    // A scripted herdr call that a killed loop had started still writes its line: each try empties the directory
+    // anew (rmSync's own retries only repeat the last rmdir, which that line keeps failing).
+    for (let attempt = 1; ; attempt += 1) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); break; } catch (e) {
+        if (e.code !== 'ENOTEMPTY' || attempt === 60) throw e;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
   });
   return {
     dir, state, sock, frames, run, lock, within, config: path.join(dir, 'node.toml'),
