@@ -422,6 +422,12 @@ function agentsModel(ctx) {
     return agentRow(row.id);
   }
 
+  // An agent that is bound as it is made (adopted, registered, restored) gained its instance like one whose
+  // instance turns up in a report, and the report that follows sees no change: its first status is written here,
+  // so the log says since when it runs for everyone who reads that there (last_active_at, /health, clients).
+  const appeared = (agent, inst, actorId) => m.append({ type: 'status_changed', actor_id: actorId, space_id: agent.space_id, node_id: agent.node_id,
+    agent_id: agent.id, data: { old: 'missing', new: inst.status || 'unknown', instance_id: inst.id } });
+
   // Inside tx(): an agent its host ended, back under the same id because the host shows its instance again.
   function restoreRow(row, inst, actorId) {
     db.prepare('UPDATE agents SET retired_at = NULL, retired_cause = NULL, revision = ? WHERE id = ?').run(nextRevision(), row.id);
@@ -429,6 +435,7 @@ function agentsModel(ctx) {
     const restored = agentRow(row.id);
     m.append({ type: 'agent_restored', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id,
       data: { instance_id: inst.id, by: 'node', agent: desiredRow(restored) } });
+    appeared(restored, inst, actorId);
     return restored;
   }
 
@@ -458,6 +465,7 @@ function agentsModel(ctx) {
   function adoptInstance(caller, inst, cols, eventData = {}, reportsToData = {}) {
     const agent = insertAgent(caller, cols, 'adopted', { instance_id: inst.id, ...eventData }, reportsToData);
     db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(agent.id, inst.node_id, inst.id);
+    appeared(agent, inst, callerId(caller));
     return agent;
   }
 

@@ -582,6 +582,13 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(400, 'GET', '/v1/usage', { query: '?by=colour' });
   await expect(404, 'GET', '/v1/usage', { query: '?space=nope' });
   assert.match(await expect(200, 'GET', '/metrics', { token: null }), /^rostr_usage_tokens_total\{space="work",agent="reviewer",role="subagent",type="input"\} 19728$/m);
+  // more rows than an answer holds: a code of its own with the limit, so a client asks for less and does not take it for a mistake
+  const earlier = new Date(Date.parse(hour) - 3_600_000).toISOString().replace('.000Z', 'Z');
+  node.send('NodeReport', report({ report_id: 900, sessions: [], results: [],
+    usage: Array.from({ length: 10_001 }, (_, i) => bucket({ role: 'helper', hour: earlier, session: `/s/${i}.jsonl`, input: 1, output: 0, cache_read: 0, reasoning: 0, cost: null })) }));
+  assert.equal((await node.next('report_ack')).report_id, 900);
+  const tooMany = await expect(400, 'GET', '/v1/usage', { query: `?by=session&from=${earlier}` });
+  assert.deepEqual([tooMany.error, tooMany.limit], ['too_many_rows', 10_000]);
 
   // -- registered agents: a report registers an untracked worktree pane (reporting to reviewer) and one in a plain folder (no
   // manager), links `other`, then retires the worker (worktree removed) and the other one (pane closed by hand)
@@ -788,7 +795,7 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual(frameErrors, []);
   const ops = Object.entries(SPEC.paths).flatMap(([p, item]) => METHODS.filter((m) => item[m]).map((m) => opKey(m, p)));
   assert.deepEqual(ops.filter((k) => !succeeded.has(k)), [], 'operations without a validated success response');
-  for (const e of ['400 bad_request', '401 unauthorized', '403 forbidden', '404 not_found', '409 conflict', '409 ambiguous', '409 no_channel', '409 host_cannot_launch', '422 invalid']) {
+  for (const e of ['400 bad_request', '400 too_many_rows', '401 unauthorized', '403 forbidden', '404 not_found', '409 conflict', '409 ambiguous', '409 no_channel', '409 host_cannot_launch', '422 invalid']) {
     assert.ok(errors.has(e), `no ${e} response exercised`);
   }
 });

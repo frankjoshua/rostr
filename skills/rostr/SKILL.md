@@ -51,7 +51,8 @@ herdr pane, a T3 Code thread. Most of this skill describes herdr. In **T3 Code**
 
 `idle` ready for input; `working`; `blocked` a question or permission prompt is waiting for a person, or (omp)
 a provider error stopped the turn, or (T3 Code) the run failed; `done`
-finished in the background, not yet looked at (T3 Code: its last run completed); `asleep` the omp session is
+finished in the background, not yet looked at (T3 Code: its last run completed and its owner has not snoozed
+the thread); `asleep` the omp session is
 saved and the pane can wake it;
 `exited` the program ended, pane still open; `unknown` the host cannot tell; `missing` should run, no pane yet;
 `disabled`; `retired`; `node_offline`. Node state: `stale` after 90 s of silence, `offline` after 10 min; a

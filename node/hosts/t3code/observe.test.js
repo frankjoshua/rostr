@@ -57,6 +57,10 @@ test('statusOf: a pending request blocks; a run under way or held by background 
   assert.equal(of({ status: 'waiting' }, detail({ pendingRequestCount: 1 })), 'blocked'); // an approval or a question
   assert.equal(of({ status: 'completed' }, detail({ pendingRequestCount: 2 })), 'blocked');
   assert.equal(of({ status: 'completed' }), 'done');
+  // put off by its owner: T3 hides it until its time, so it waits for no one's eyes; it still shows what it does
+  assert.equal(of({ status: 'completed', snoozed: true, snoozedUntil: '2026-10-07T08:00:00.000Z' }), 'idle');
+  assert.equal(of({ status: 'running', snoozed: true }), 'working');
+  assert.equal(of({ status: 'completed', snoozed: true }, detail({ pendingRequestCount: 1 })), 'blocked');
   assert.equal(of({ status: 'failed' }), 'blocked');
   for (const status of ['idle', 'interrupted', 'cancelled', 'rolled_back']) assert.equal(of({ status }), 'idle', status);
   // the turn ended, the thread is still at work

@@ -786,7 +786,8 @@ paths:
         Nodes report full totals per (agent, session, role, name, model, UTC hour); this sums the buckets
         whose hour starts in [`from`, `to`) per the `by` keys. Retired agents are included. Buckets older
         than `ROSTR_USAGE_RETENTION_DAYS` (400) are pruned. A page holds at most 10000 rows: a request that
-        would give more is 400; narrow `from` and `to`, filter by `space`, `agent` or `node`, or group by fewer keys.
+        would give more is 400 with the error `too_many_rows` (and that `limit`), so a client can tell it from a
+        malformed request; narrow `from` and `to`, filter by `space`, `agent` or `node`, or group by fewer keys.
       parameters:
         - { name: from, in: query, schema: { type: string }, description: ISO time; default `to` minus 24 h. }
         - { name: to, in: query, schema: { type: string }, description: ISO time; default now. }
@@ -1135,7 +1136,7 @@ components:
         fields: { type: array, uniqueItems: true, items: { type: string, enum: [space_id, name, source, enabled, definition, execution, observation, metadata] } }
     Error:
       description: |
-        Error body. `error` → HTTP status: bad_request 400, unauthorized 401, forbidden 403,
+        Error body. `error` → HTTP status: bad_request 400, too_many_rows 400, unauthorized 401, forbidden 403,
         not_found 404, conflict 409, ambiguous 409, no_channel 409, host_cannot_launch 409, invalid 422, internal 500.
       type: object
       additionalProperties: false
@@ -1143,7 +1144,7 @@ components:
       properties:
         error:
           type: string
-          enum: [bad_request, unauthorized, forbidden, not_found, conflict, ambiguous, no_channel, host_cannot_launch, invalid, internal]
+          enum: [bad_request, too_many_rows, unauthorized, forbidden, not_found, conflict, ambiguous, no_channel, host_cannot_launch, invalid, internal]
         detail: { type: string }
         candidates:
           description: '`ambiguous` only: the agents the name matched.'
@@ -1152,7 +1153,13 @@ components:
         status:
           description: '`no_channel` only: the agent''s status.'
           $ref: '#/components/schemas/AgentStatus'
+        limit:
+          description: '`too_many_rows` only: the most rows one answer holds.'
+          type: integer
       allOf:
+        - if: { properties: { error: { const: too_many_rows } } }
+          then: { required: [limit] }
+          else: { not: { required: [limit] } }
         - if: { properties: { error: { const: ambiguous } } }
           then: { required: [candidates] }
           else: { not: { required: [candidates] } }
@@ -1907,7 +1914,12 @@ components:
             `agent_restored` (`{instance_id, by: node, agent}`): an agent its host had ended (cause `owner`, on a
             host with `durable`) is live again under the same id because the host shows its instance again.
             `agent_changed` carries `by: node` when a node made the agent follow its instance (a host with
-            `describes: host`). Events written before hosts keep their older field names (`pane_id`,
+            `describes: host`).
+            `status_changed` (`{old, new, instance_id}`) is written when a report shows an agent's instance in
+            another status, `missing` standing for no instance; and right after `adopted` and `agent_restored`,
+            with `old: missing` and the status the instance has then, because such an agent is bound as it is made
+            and no report will show it gaining its instance. So every agent's time in an instance starts with a
+            `status_changed` whose `old` is `missing`. Events written before hosts keep their older field names (`pane_id`,
             `herdr_name`, reason `pane_closed`, `checkout_path`).
       allOf:
         - if: { properties: { type: { const: slept } }, required: [type] }

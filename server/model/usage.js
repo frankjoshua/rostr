@@ -114,8 +114,9 @@ function usageModel(ctx) {
         AND (@node IS NULL OR u.node_id = @node OR u.node_id IN (SELECT id FROM nodes WHERE name = @node))
       GROUP BY ${by.map((_, i) => `k${i}`).join(', ')} LIMIT ${MAX_GROUPS + 1}`)
       .all({ from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), agents: JSON.stringify([...agents.keys()]), node: q.node || null });
+    // Its own code: the request is well formed, it only asks for more than one answer holds.
     if (rows.length > MAX_GROUPS) {
-      fail('bad_request', `more than ${MAX_GROUPS} groups: narrow from and to, filter by space, agent or node, or group by fewer keys`);
+      fail('too_many_rows', `more than ${MAX_GROUPS} rows: narrow from and to, filter by space, agent or node, or group by fewer keys`, { limit: MAX_GROUPS });
     }
     // Names for the ids the rows carry, read once for the page.
     const named = (table, column) => new Map(db.prepare(`SELECT id, ${column} name FROM ${table}`).all().map((r) => [r.id, r.name]));

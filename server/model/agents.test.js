@@ -318,6 +318,11 @@ test('adopt: record built from an untracked instance, which becomes bound', () =
   assert.equal(a.relaunch_on_exit, true);                                  // adopted by a person: relaunched like any agent
   assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE id = 'w3:p1'").get().agent_id, a.id);
   assert.equal(JSON.parse(w.events('adopted')[0].data).instance_id, 'w3:p1');
+  // bound as it is made, so no report will ever show it gaining its pane: its first status is logged with the adoption
+  const first = w.db.prepare("SELECT seq, actor_id, agent_id, node_id, data FROM events WHERE type = 'status_changed' ORDER BY seq").all();
+  assert.deepEqual(first.map((e) => [e.agent_id, e.node_id, JSON.parse(e.data)]), [[a.id, w.office, { old: 'missing', new: 'idle', instance_id: 'w3:p1' }]]);
+  assert.ok(first[0].seq > w.events('adopted')[0].seq);
+  assert.equal(first[0].actor_id, w.events('adopted')[0].actor_id);
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), body)), 'conflict');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, instance_id: 'w9:p9' })), 'not_found');
   assert.equal(codeOf(() => w.model.adoptAgent(w.alice(), { ...body, instance_id: undefined })), 'bad_request');

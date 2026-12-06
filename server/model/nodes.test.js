@@ -1197,11 +1197,13 @@ test('agent_changes register: an agent like adoption, bound to the pane, reporti
     [w.space.work, w.office.id, 'omp', 'omp', '/w/a', 'CIO-68', 'S8', 1, 1, 0, w.cio.principal_id]);
   assert.equal(w.db.prepare("SELECT agent_id FROM instances WHERE id = 'w8:p1'").get().agent_id, a.id);
   const evs = w.db.prepare('SELECT type, actor_id, agent_id, node_id, data FROM events WHERE seq > ? AND agent_id = ? ORDER BY seq').all(seq, a.id);
-  assert.deepEqual(evs.map((e) => e.type), ['adopted', 'reports_to_changed']);
+  assert.deepEqual(evs.map((e) => e.type), ['adopted', 'reports_to_changed', 'status_changed']);
   assert.ok(evs.every((e) => e.actor_id === w.office.id && e.node_id === w.office.id));
   const adopted = JSON.parse(evs[0].data);
   assert.deepEqual([adopted.instance_id, adopted.by, adopted.reason], ['w8:p1', 'node', 'worktree']);
   assert.deepEqual(JSON.parse(evs[1].data), { old: null, new: w.cio.principal_id, by: 'node', reason: 'worktree' });
+  // the agent's first status, as the pane showed it when it was registered: the log says since when it runs
+  assert.deepEqual(JSON.parse(evs[2].data), { old: 'missing', new: w.db.prepare("SELECT status FROM instances WHERE id = 'w8:p1'").get().status, instance_id: 'w8:p1' });
   const d = w.model.desiredFor(w.office.id);
   assert.equal(d.agents.find((x) => x.id === a.id).reports_to, w.cio.principal_id);
   assert.equal(d.agents.find((x) => x.id === w.cio.id).reports_to, null);
@@ -1218,12 +1220,17 @@ test('agent_changes register: a resent item creates nothing twice, before or aft
   const before = count();
   const events = w.db.prepare('SELECT COUNT(*) n FROM events WHERE type IN (?, ?)').pluck();
   const logged = events.get('adopted', 'reports_to_changed');
+  const statuses = () => w.db.prepare("SELECT data FROM events WHERE type = 'status_changed' AND agent_id = ? ORDER BY seq").all(a.id).map((e) => JSON.parse(e.data));
+  assert.equal(statuses().length, 1);
   w.changes([w.reg()], undefined, stale);                        // the node had not seen the binding yet: pane unbound again
   w.changes([w.reg()], [w.inst(), w.worker({ agent_id: a.id })]); // and once it has
   w.changes([w.reg(), w.reg()]);                                 // twice in one report
   w.changes([w.reg()]);                                          // a current report showing the pane unbound: its session is a's
   assert.equal(count(), before);
   assert.equal(events.get('adopted', 'reports_to_changed'), logged);
+  // the first status was logged once, with the registration; later ones continue from it
+  assert.deepEqual(statuses()[0], { old: 'missing', new: statuses()[0].new, instance_id: 'w8:p1' });
+  assert.ok(statuses().slice(1).every((s, i, rest) => s.old === (i ? rest[i - 1].new : statuses()[0].new)), JSON.stringify(statuses()));
 });
 
 test('agent_changes register: only from a report built on the current desired state; links and retires apply regardless', () => {
@@ -1598,6 +1605,15 @@ test('restore: on a host that keeps a record, an instance back with the session 
   const [restored] = w.after(seq).filter((e) => e.type === 'agent_restored');
   assert.deepEqual([restored.data.instance_id, restored.data.by, restored.data.agent.id, restored.data.agent.name], ['thread-1', 'node', a.id, 'Fix the build']);
   assert.equal(w.model.getAgent(w.alice(), a.id).agent.status, 'idle');
+  // and, as for any agent that gains its instance, the status it comes back with: its new start in the log
+  const logged = (type) => w.db.prepare('SELECT seq, data FROM events WHERE seq > ? AND type = ? AND agent_id = ? ORDER BY seq').all(seq, type, a.id)
+    .map((e) => ({ seq: e.seq, data: JSON.parse(e.data) }));
+  assert.deepEqual(logged('status_changed').map((e) => [e.data, e.seq > logged('agent_restored')[0].seq]), [[{ old: 'missing', new: 'idle', instance_id: 'thread-1' }, true]]);
+  // the node's next report shows the binding it was sent: nothing new; a change after that continues from there
+  w.send({ instances: [w.thread({ agent_id: a.id })] });
+  assert.equal(logged('status_changed').length, 1);
+  w.send({ instances: [w.thread({ status: 'working', agent_id: a.id })] });
+  assert.deepEqual(logged('status_changed').map((e) => e.data).slice(1), [{ old: 'idle', new: 'working', instance_id: 'thread-1' }]);
   // resent before the node saw it: bound now, so nothing more
   w.send({ instances: [w.thread()], agent_changes: [w.reg()], revision });
   assert.equal(w.after(seq).filter((e) => e.type === 'agent_restored' || e.type === 'adopted').length, 1);

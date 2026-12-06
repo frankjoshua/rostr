@@ -122,7 +122,8 @@ instance, described by T3:
   `conflict`). What rostr keeps of an agent stays yours to set: its space, tags, notes, artifacts, reports-to,
   grants and expiration.
 - Status: `working` while a run is under way or background work holds the thread, `blocked` while an approval
-  or a question waits for you or the run failed, `done` after a completed run, else `idle`.
+  or a question waits for you or the run failed, `done` after a completed run, else `idle`. A snoozed thread
+  whose run completed is `idle` too: you put it off, and T3 wakes it by itself when it needs you.
 - `links.web` is T3's own link to the thread, `inference.model` its model, and its tokens (source `t3-thread`)
   are `pr`, `branch`, `mode` and `snoozed`.
 - The threads of an agent's subagents and the agent steps of workflow runs, which T3 keeps out of its own
@@ -550,7 +551,9 @@ rostr agent edit reviewer --artifacts '[]'
 (its pane closed by hand, with `instance_id`), `worktree_removed` (with `path`) or `settled`, `archived` or
 `deleted` (its T3 Code thread, with `instance_id`), `program` with `exited` (its program ended in `instance_id`,
 `relaunch_on_exit` false), `deadline` with `expired`. `agent_restored` (`{instance_id, by: "node", agent}`) is
-an agent its host had ended, live again under the same id because the host shows its instance again. An instance
+an agent its host had ended, live again under the same id because the host shows its instance again. An agent's
+time in an instance always starts with a `status_changed` whose `old` is `missing`: from the report that first
+shows the instance, or written right after `adopted` and `agent_restored` with the status the instance had then. An instance
 is the place an agent runs in on its computer: in herdr a pane and `instance_id` its pane id, in T3 Code a thread
 and its thread id.
 
@@ -785,8 +788,8 @@ online every rule applies to it as usual.
 `rostr_conflicts`, `rostr_untracked`, `rostr_channels`, `rostr_usage_tokens_total{space,agent,role,type}` and
 `rostr_usage_cost_usd_total{space,agent,role}` (over the retained usage buckets; read at most once a minute, so
 up to a minute old) in Prometheus text format. Both endpoints are unauthenticated: expose them only where your
-monitoring needs them. `GET /v1/usage` returns at most 10000 rows (a 400 beyond that: narrow the window, filter,
-or group by fewer keys).
+monitoring needs them. `GET /v1/usage` returns at most 10000 rows (a 400 with the error `too_many_rows` beyond that: narrow the
+window, filter, or group by fewer keys).
 
 ## Configuration
 

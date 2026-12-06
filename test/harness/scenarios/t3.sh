@@ -79,16 +79,23 @@ api GET "/v1/agents/$A" | jq -e --arg cwd "$HOME/.t3/worktrees/app/build" '.agen
   and .inference.model.id=="gpt-example" and ([.tokens[] | .name + "=" + .text] == ["branch=t3code/build","mode=full-access"])' >/dev/null \
   || fail "agent: $(api GET "/v1/agents/$A" | jq -c .agent)"
 events "$A" | jq -e 'any(.events[]; .type=="adopted" and .data.reason=="seen" and .data.by=="node" and .data.instance_id=="t-build")' >/dev/null || fail "no adopted event by the node"
+# bound as it was registered: its first status is in the log with the registration, for whoever follows status there
+[ "$(events "$A" | jq -c '[.events[] | select(.type=="status_changed") | .data][0]')" = '{"old":"missing","new":"working","instance_id":"t-build"}' ] \
+  || fail "first status: $(events "$A" | jq -c '[.events[] | select(.type=="status_changed") | .data]')"
 wait_eq "its thread as its channel" 30 'New thread ok' channel_label "$A"
 channel "$A" | jq -e '.config=={"environment_id":"env-harness","url":"http://localhost:3773","thread_id":"t-build"} and .display.commands.read==["t3","thread","show","t-build"]' >/dev/null \
   || fail "channel: $(channel "$A")"
 [ "$(untracked)" = '[]' ] || fail "still untracked: $(untracked)"
 
-say "2. it asks its owner something, then finishes its turn"
+say "2. it asks its owner something, then finishes its turn; snoozed, it waits for no one"
 thread t-build '{status: "waiting", pendingRequestCount: 1}'
 wait_eq "blocked while a request waits" 30 blocked agent_field "$A" status
 thread t-build '{status: "completed", pendingRequestCount: 0}'
 wait_eq "done" 30 done agent_field "$A" status
+thread t-build '{snoozed: true, snoozedUntil: "2031-01-01T00:00:00.000Z"}'
+wait_eq "idle while its owner has put it off" 30 idle agent_field "$A" status
+thread t-build '{snoozed: false, snoozedUntil: null}'
+wait_eq "done again" 30 done agent_field "$A" status
 
 say "3. T3 names the thread: the agent follows; rostr renames nothing there and starts nothing there"
 thread t-build '{title: "Fix the flaky build", providerInstanceId: "claude_work", model: "claude-example"}'
@@ -124,6 +131,8 @@ thread t-build '{settled: false, settledAt: null, status: "running"}'
 wait_eq "the same agent, at work" 30 working agent_field "$A" status
 [ "$(agent_of t-build)" = "$A" ] || fail "another agent for the reopened thread: $(agent_of t-build)"
 events "$A" | jq -e 'any(.events[]; .type=="agent_restored" and .data.by=="node" and .data.instance_id=="t-build")' >/dev/null || fail "no agent_restored"
+events "$A" | jq -e '(.events | map(.type) | index("agent_restored")) as $i | .events[$i + 1] | .type=="status_changed" and .data=={"old":"missing","new":"working","instance_id":"t-build"}' >/dev/null \
+  || fail "no first status after the restore: $(events "$A" | jq -c '[.events[] | select(.type=="status_changed" or .type=="agent_restored") | [.type, .data.old, .data.new]]')"
 [ "$(agent_field "$A" notes)" = 'watch this one' ] || fail "the restored agent lost what rostr kept of it"
 
 say "7. T3 stops: nothing is decided, and the node says so once; started again, it carries on"

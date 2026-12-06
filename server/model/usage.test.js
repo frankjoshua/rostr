@@ -160,9 +160,11 @@ test('listUsage answers at most 10000 groups and says how to narrow; hidden agen
   w.report(sessions(10_000, 10_001));
   let err;
   try { w.model.listUsage(w.alice(), { by: 'session' }); } catch (e) { err = e; }
-  assert.equal(err.code, 'bad_request');
-  assert.match(err.detail, /more than 10000 groups.*from.*to.*space.*agent.*node.*fewer keys/);
-  assert.equal(codeOf(() => w.model.listUsage(w.alice(), { by: 'session,agent,space,node' })), 'bad_request');
+  // a code of its own: the request is well formed, so a client can tell this from a mistake and ask for less
+  assert.deepEqual([err.code, err.extra], ['too_many_rows', { limit: 10_000 }]);
+  assert.match(err.detail, /more than 10000 rows.*from.*to.*space.*agent.*node.*fewer keys/);
+  assert.equal(codeOf(() => w.model.listUsage(w.alice(), { by: 'session,agent,space,node' })), 'too_many_rows');
+  assert.equal(codeOf(() => w.model.listUsage(w.alice(), { by: 'session,cost' })), 'bad_request');
   assert.deepEqual(w.model.listUsage(w.alice(), { by: 'role,space,node' }).rows.map((r) => [r.space, r.node, r.input]),
     [['personal', 'workstation', 100], ['work', 'workstation', 10_001]]);
   assert.equal(w.model.listUsage(w.alice(), { by: 'session', space: 'personal' }).rows.length, 1);

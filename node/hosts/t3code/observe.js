@@ -26,7 +26,9 @@ function statusOf(thread, detail) {
   if ((detail?.pendingRequestCount ?? 0) > 0) return 'blocked'; // an approval or a question waits for a person
   if (['preparing', 'queued', 'starting', 'running', 'waiting'].includes(thread.status)) return 'working';
   if (thread.blockedOnThreadWait === true || (thread.pendingBackgroundTasks ?? []).some(holds)) return 'working';
-  if (thread.status === 'completed') return 'done';
+  // A finished turn waits for its owner's eyes, unless the owner put the thread off: T3 hides a snoozed thread
+  // until its time, and wakes it by itself when it asks, fails or gets a message.
+  if (thread.status === 'completed') return thread.snoozed ? 'idle' : 'done';
   if (thread.status === 'failed') return 'blocked'; // as an omp provider error is
   return 'idle'; // idle, interrupted, cancelled, rolled_back
 }
