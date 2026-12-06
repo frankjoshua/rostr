@@ -29,7 +29,9 @@ const file = config ?? (session ? herdr().configFor(session) : undefined);
 if (cmd === 'enroll' && (args.length === 2 || args.length === 3)) {
   try {
     const fromStdin = args[2] === undefined || args[2] === '-';
-    if (fromStdin && process.stdin.isTTY) console.error('node token (paste it, then Enter and Ctrl-D):');
+    // isatty, not process.stdin: touching the stream makes a pipe non-blocking, and the read below would then
+    // fail (EAGAIN) whenever the program writing the token is slower to start than this one.
+    if (fromStdin && require('node:tty').isatty(0)) console.error('node token (paste it, then Enter and Ctrl-D):');
     const token = fromStdin ? require('node:fs').readFileSync(0, 'utf8').trim() : args[2];
     const written = require('../node/enroll').enroll({
       server: args[0], nodeId: args[1], token, file, host,

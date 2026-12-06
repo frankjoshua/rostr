@@ -54,6 +54,12 @@ test('rostr-node enroll reads the token from standard input when it is "-" or le
     const token = n === 'c' ? 'node.work2.token' : 'node.token';
     assert.equal(fs.readFileSync(path.join(cliHome, '.config/rostr', token), 'utf8'), `rostr_stdin_${n}\n`);
   }
+  // a token that arrives after this program is up (the writer of the pipe started more slowly) is waited for
+  const slowHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-home-'));
+  const slow = spawnSync('sh', ['-c', `(sleep 0.4; printf 'rostr_slow\\n') | '${process.execPath}' '${bin}' enroll https://rostr.example.net n-slow`],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: slowHome } });
+  assert.equal(slow.status, 0, slow.stderr);
+  assert.equal(fs.readFileSync(path.join(slowHome, '.config/rostr/node.token'), 'utf8'), 'rostr_slow\n');
   const none = spawnSync(process.execPath, [bin, 'enroll', 'https://rostr.example.net', 'n-1'], { input: '', encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home } });
   assert.equal(none.status, 1);
   assert.match(none.stderr, /token must start with rostr_/);
