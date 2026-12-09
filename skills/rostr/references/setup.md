@@ -42,8 +42,8 @@ or `operator` on, the node).
    whatever the server says), one `[profiles.<name>]` per way of launching an agent (`argv`, optional
    `env`), optionally `[register]` (`space`, `profiles` per kind, optional `label`, `repo`) so agents
    started by hand in herdr are registered, `[channels.buzz] bridge = "…/herdr-buzz/bin/bridge"` for Buzz
-   channels, `[links]` for per-pane URLs, and `may_sleep = true` on a laptop. The README's Configuration
-   section has every key.
+   channels, `[links]` for per-pane URLs, and `may_sleep = true` on a laptop. The
+   [configuration reference](../../../docs/configuration.md) has every key.
 4. In `~/.config/herdr/config.toml` set `[session] resume_agents_on_restore = false`, so herdr does not
    restart agents itself with a bare `claude --resume` (rostr restarts them with their profiles).
 5. Install herdr's integration per agent kind you run: `herdr integration install claude` (and `omp`,

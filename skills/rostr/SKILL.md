@@ -17,8 +17,8 @@ it never discovers or runs them.
 rostr never sends prompts or carries messages, sends no alerts, and never starts, stops or restarts herdr or
 T3 Code.
 
-The full command list is `rostr --help`; the API, every JSON field and event type are in `openapi.yaml` and
-the README of a rostr checkout (`~/development/workspace/rostr` on this machine).
+The full command list is `rostr --help`. In a rostr checkout, see the [API reference](../../docs/api.md)
+and [OpenAPI contract](../../openapi.yaml) for fields and event types.
 
 ## Connect
 
@@ -111,8 +111,8 @@ within seconds. Side effects:
 - `--expires <ISO>|none` (add, edit, adopt): at expiry the client closes the verified pane, even if working,
   and retires the agent; setting it is explicit permission to stop the agent. It uses the client's clock and
   cached date, so extend or clear it before expiry; downtime delays cleanup, and conflicted or unverifiable
-  panes are not closed. Joshua's standing rule (2026-11-15): an agent that launches another agent for a job
-  and registers it sets an expiry on it (expected finish plus a margin) and extends it if the job runs long.
+  panes are not closed. When you launch and register another agent for a job, set its expiry to the expected
+  finish plus a margin, and extend it if the job runs long.
   Do not add one to agents an owner started or to long-running agents, and do not infer a date from a parent,
   status, tags or who authenticated the request.
 - `rostr sleep-after` reads the server-wide policy. `rostr sleep-after 24h` sets it; `off` stops new sleeps
