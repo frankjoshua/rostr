@@ -3,12 +3,12 @@
 // A stand-in T3 Code environment for tests: the parts of its server an outside program meets (T3 Code 0.1.13).
 // The unit tests require it (startFakeT3); the harness runs it: `fake-t3 <port> <state.json>` shows what that file
 // holds, read on every request, so a scenario changes threads by rewriting it.
-// - OAuth for outside programs: the two discovery documents, client registration, an authorize address that
-//   approves at once (or refuses, `state.deny`), and the code-for-token exchange with PKCE.
+// - OAuth for outside programs: discovery, client registration, browser approval (or refusal, `state.deny`),
+//   approval with a one-time code (`state.pairingCode`), and the code-for-token exchange with PKCE.
 // - MCP over Streamable HTTP at /mcp: initialize, then tools/call for the tools rostr reads with.
 // What it shows is `state()`, read on every request, so a test or a harness scenario changes threads under it:
 //   { environmentId, label, version, projects: [{id, title, workspaceRoot}], providers: [{providerInstanceId, driverKind}],
-//     threads: [thread…], lifetimeSeconds?, deny?, sse?, forgetSessions? }
+//     threads: [thread…], lifetimeSeconds?, deny?, pairingCode?, sse?, forgetSessions? }
 // A thread is a t3_thread_list item plus what only t3_thread_read says (worktreePath, branch, pendingRequestCount,
 // archived); `deleted: true` makes T3 no longer know it.
 const crypto = require('node:crypto');
@@ -28,9 +28,23 @@ const detail = (t) => { const { deleted, ...rest } = thread(t); return { ...rest
 // → an http.Server (not listening). calls: every tool call made, as [tool, args]; tokens: the bearers it accepts.
 function fakeT3(state, { calls = [], tokens = new Map() } = {}) {
   const codes = new Map(), sessions = new Set();
+  const usedPairingCodes = new Set();
   const origin = (req) => `http://${req.headers.host}`;
   const send = (res, status, body, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(body)); };
   const body = (req) => new Promise((resolve) => { let text = ''; req.on('data', (d) => { text += d; }); req.on('end', () => resolve(text)); });
+
+  function authorize(req, q, scope, denied = false) {
+    const back = new URL(q.get('redirect_uri'));
+    back.searchParams.set('state', q.get('state'));
+    back.searchParams.set('iss', origin(req));
+    if (denied) back.searchParams.set('error', 'access_denied');
+    else {
+      const code = crypto.randomUUID();
+      codes.set(code, { client: q.get('client_id'), challenge: q.get('code_challenge'), redirect: q.get('redirect_uri'), scope, resource: q.get('resource') });
+      back.searchParams.set('code', code);
+    }
+    return back.href;
+  }
 
   const tools = {
     t3_environment_read: (s) => ({ environmentId: s.environmentId, label: s.label ?? 'workstation', serverVersion: s.version ?? '0.1.13', platform: { os: 'linux', arch: 'x64', machine: 'desktop' }, preferences: {} }),
@@ -86,17 +100,17 @@ function fakeT3(state, { calls = [], tokens = new Map() } = {}) {
     }
     // The owner's approval, at once: T3 sends the browser back with a code (or with the refusal).
     if (route === 'GET /oauth/mcp/authorize') {
-      const q = url.searchParams, back = new URL(q.get('redirect_uri'));
-      back.searchParams.set('state', q.get('state'));
-      back.searchParams.set('iss', origin(req));
-      if (s.deny) back.searchParams.set('error', 'access_denied');
-      else {
-        const code = crypto.randomUUID();
-        codes.set(code, { client: q.get('client_id'), challenge: q.get('code_challenge'), redirect: q.get('redirect_uri'), scope: q.get('scope'), resource: q.get('resource') });
-        back.searchParams.set('code', code);
-      }
-      res.writeHead(302, { location: back.href });
+      res.writeHead(302, { location: authorize(req, url.searchParams, url.searchParams.get('scope'), s.deny) });
       return res.end();
+    }
+    if (route === 'POST /oauth/mcp/decision') {
+      const { authorization, decision } = JSON.parse(await body(req));
+      if (decision?._tag !== 'pairing-code' || decision.access !== 'read-only' || !s.pairingCode
+          || decision.code !== s.pairingCode || usedPairingCodes.has(decision.code)) {
+        return send(res, 400, { message: 'The code is invalid, already used, or does not grant this access.' });
+      }
+      usedPairingCodes.add(decision.code);
+      return send(res, 200, { redirectTo: authorize(req, new URLSearchParams(authorization), 'orchestration:read') });
     }
     if (route === 'POST /oauth/mcp/token') {
       const form = new URLSearchParams(await body(req)), pending = codes.get(form.get('code'));

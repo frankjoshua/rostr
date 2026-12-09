@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFile } = require('node:child_process');
 const { PassThrough } = require('node:stream');
 const { discover, begin, answerIn, signIn, writeCredential, readCredential } = require('./oauth');
 const { startFakeT3 } = require('../../../test/harness/bin/fake-t3');
@@ -39,6 +40,19 @@ test('begin and finish: a read-only sign-in with PKCE, good for as long as the e
   });
   // the code is good once, and only with this sign-in's verifier
   await assert.rejects(flow.finish(Object.fromEntries(back.searchParams)), /completing the sign-in: .* HTTP 400 invalid_grant/);
+});
+
+test('the OAuth exchange rejects a grant broader than read-only', async (t) => {
+  const { t3 } = await environment(t);
+  const flow = await begin({
+    url: t3.url, clientName: 'rostr', redirectUri: 'http://127.0.0.1:4321/callback',
+    fetch: async (url, init) => {
+      const res = await fetch(url, init);
+      if (!url.endsWith('/oauth/mcp/token')) return res;
+      return Response.json({ ...await res.json(), scope: 'orchestration:read orchestration:operate' });
+    },
+  });
+  await assert.rejects(flow.finish(Object.fromEntries((await approve(flow.authorizeUrl)).searchParams)), /expected only orchestration:read access/);
 });
 
 test('finish refuses an answer that is not this sign-in\'s: a refusal, another state, another issuer', async (t) => {
@@ -86,6 +100,52 @@ test('signIn: a refusal ends it; nobody approving ends it too', async (t) => {
   await assert.rejects(signIn({ url: t3.url, clientName: 'rostr', input: new PassThrough(), say: (text) => { fetch(/^\s+(http\S+)$/m.exec(text)[1]); } }),
     /the sign-in was not approved: access_denied/);
   await assert.rejects(signIn({ url: t3.url, clientName: 'rostr', input: new PassThrough(), say: () => {}, waitMs: 30 }), /nobody approved the sign-in in time/);
+});
+
+test('pairing codes are not sent to a plain HTTP address off loopback', async () => {
+  await assert.rejects(signIn({ url: 'http://t3.example.net', pairingCode: 'READ-Q8RZ3NWD5KTC' }),
+    /requires an HTTPS or loopback host URL/);
+});
+
+test('rostr-node login reads a one-time pairing code from stdin and writes a read-only sign-in without a browser', async (t) => {
+  const { t3, state } = await environment(t);
+  state.pairingCode = 'READ-Q8RZ3NWD5KTC';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-pairing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'node.t3.toml'), credentialFile = path.join(dir, 'node.t3.host.json');
+  fs.writeFileSync(file, `server = "http://127.0.0.1:1"\nnode_id = "test"\naccepted_spaces = []\n[host]\ntype = "t3code"\nurl = "${t3.url}"\n`);
+  const bin = path.resolve(__dirname, '../../../bin/rostr-node');
+  const run = (code, ...args) => new Promise((resolve) => {
+    const cmd = execFile(process.execPath, [bin, 'login', '--config', file, '--pairing-code-stdin', ...args], { timeout: 3000 },
+      (err, stdout, stderr) => resolve({ status: err?.code ?? 0, stdout, stderr }));
+    cmd.stdin.end(code);
+  });
+
+  const argv = await run('', state.pairingCode);
+  assert.equal(argv.status, 2);
+  assert.ok(!argv.stderr.includes(state.pairingCode));
+  const empty = await run('\n');
+  assert.equal(empty.status, 1);
+  assert.match(empty.stderr, /provide one T3 Code pairing code on standard input/);
+  const invalid = await run('invalid-code\n');
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /approving with a pairing code.*HTTP 400/);
+  assert.equal(fs.existsSync(credentialFile), false);
+
+  const approved = await run(` ${state.pairingCode}\n`);
+  assert.equal(approved.status, 0, approved.stderr);
+  assert.equal(approved.stderr, '');
+  assert.match(approved.stdout, /^signed in: wrote .* \(0600\), good until /);
+  const saved = readCredential(credentialFile);
+  assert.equal(saved.environment_id, state.environmentId);
+  assert.equal(saved.scope, 'orchestration:read');
+  assert.equal(fs.statSync(credentialFile).mode & 0o777, 0o600);
+
+  const spent = await run(`${state.pairingCode}\n`);
+  assert.equal(spent.status, 1);
+  assert.match(spent.stderr, /approving with a pairing code.*HTTP 400/);
+  assert.ok(!spent.stderr.includes(state.pairingCode));
+  assert.deepEqual(readCredential(credentialFile), saved);
 });
 
 test('answerIn: what an approval sent back, out of the address the browser was sent to', () => {

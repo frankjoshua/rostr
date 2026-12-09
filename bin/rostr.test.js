@@ -69,6 +69,18 @@ function run(args, env = {}) {
   });
 }
 
+test('help flags print usage at the top level and after subcommands without making an API call', async () => {
+  for (const flag of ['--help', '-h']) {
+    for (const command of [[], ['agents'], ['node', 'add']]) {
+      const r = await run([...command, flag]);
+      assert.equal(r.code, 0, r.stderr);
+      assert.match(r.stdout, /^usage:\n\s+rostr me/m);
+      assert.equal(r.stderr, '');
+    }
+  }
+  assert.deepEqual(requests, []);
+});
+
 test('contact --json prints the contact and sends the token', async () => {
   routes[`GET /v1/agents/${CIO}/contact?type=herdr-pane`] = [200, CONTACT];
   const r = await run(['contact', CIO, '--type', 'herdr-pane', '--json']);

@@ -163,8 +163,8 @@ every address of the host: set `ROSTR_BIND=127.0.0.1` when a proxy on the same h
 #### Sign in with Tailscale (optional)
 
 People can use the status page and the API with their Tailscale identity instead of a token, through
-[`tailscale serve`](https://tailscale.com/docs/features/tailscale-serve) on the server's host. rostr never
-needs it; tokens keep working everywhere.
+[`tailscale serve`](https://tailscale.com/docs/features/tailscale-serve) on the server's host. Node tokens
+use the main listener only.
 
 1. Set `ROSTR_TAILSCALE_PORT` (e.g. `8788`) for the server. It then opens a second listener on that port,
    where the `Tailscale-User-Login` header identifies the caller; the main port ignores the header. Nothing
@@ -182,9 +182,10 @@ Check: `curl -s https://<host>.<tailnet>.ts.net/v1/me` from a tailnet device sho
 
 ### 2. Add rostr to each computer's herdr
 
-Run these on the computer, with `ROSTR_URL` and a person's token in `ROSTR_TOKEN` (unscoped, or scoped
-`owner`: a narrower token cannot enrol a computer). Nothing here restarts herdr or touches the agents already
-running in it.
+Run these on the computer. `rostr node add` uses the CLI's `ROSTR_URL` and `ROSTR_TOKEN` (unscoped or
+`owner`), or your linked Tailscale sign-in. Set `ROSTR_NODE_URL` to the main rostr server URL reachable by
+the node (the same as `ROSTR_URL` if the CLI uses the main listener), not the Tailscale sign-in listener.
+Nothing here restarts herdr or touches its agents.
 
 1. **Get the client.**
    ```bash
@@ -196,7 +197,7 @@ running in it.
    command to the other through a pipe, never onto a command line:
    ```bash
    bin/rostr node add --name workstation --ssh-target alice@workstation | {
-     read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id"
+     read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_NODE_URL" "$id"
    }   # enroll reads the token from standard input; writes ~/.config/rostr/node.toml + node.token (0600)
    ```
 3. **Say what it runs.** In `~/.config/rostr/node.toml`, set `accepted_spaces` and add one
@@ -232,7 +233,7 @@ session they run in, and do nothing in a session without a config file. To add o
 
 ```bash
 bin/rostr node add --name workstation-work2 --ssh-target alice@workstation | {
-  read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id" --session work2
+  read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_NODE_URL" "$id" --session work2
 }   # writes node.work2.toml + node.work2.token
 # set accepted_spaces and [profiles.*] in ~/.config/rostr/node.work2.toml, then start it without a restart:
 herdr --session work2 plugin action invoke reconcile --plugin rostr
@@ -245,15 +246,15 @@ the default session's node keeps `node.toml`, `node.token` and the state directo
 ### 3. Add a T3 Code environment (optional)
 
 A T3 Code environment (its server: `t3 serve`, or the one the desktop app runs) gets a node of its own, on
-the computer it runs on. The client reads it over the environment's MCP endpoint with a read-only sign-in you
-approve once; nothing here restarts T3 Code or changes a thread. Run these on that computer, with `ROSTR_URL`
-and `ROSTR_TOKEN` as in step 2, and the client from step 2.1.
+the computer it runs on. The client reads it over the environment's MCP endpoint with read-only access;
+nothing here restarts T3 Code or changes a thread. Use the CLI sign-in, main server URL (`ROSTR_NODE_URL`)
+and client from step 2.
 
 1. **Register the node** and write its config (any file name; one config file per node):
    ```bash
    bin/rostr node add --name workstation-t3 --ssh-target alice@workstation | {
      read -r id token && printf '%s\n' "$token" |
-       bin/rostr-node enroll "$ROSTR_URL" "$id" --host t3code --config ~/.config/rostr/node.t3.toml
+       bin/rostr-node enroll "$ROSTR_NODE_URL" "$id" --host t3code --config ~/.config/rostr/node.t3.toml
    }   # writes node.t3.toml + node.t3.token (0600)
    ```
 2. **Say what it serves.** In `node.t3.toml` set `[host] url` to the environment's own address (the default
@@ -264,14 +265,20 @@ and `ROSTR_TOKEN` as in step 2, and the client from step 2.1.
    ```bash
    bin/rostr grant add --principal <node id> --role operator --space work
    ```
-4. **Sign the node in.** `login` prints an address: open it in a browser signed in to the environment (or
-   enter a pairing code from T3's *Settings → Sharing & access*, or from `t3 auth pairing create`), choose
-   **Read only**, approve.
+4. **Sign the node in.** For browser approval, open the address `login` prints in a browser signed in to
+   the environment (or enter a T3 pairing code there), choose **Read only**, and approve.
    ```bash
    bin/rostr-node login --config ~/.config/rostr/node.t3.toml
    ```
-   A browser on another computer ends on an address it cannot open: paste that address into the waiting
-   command. The sign-in is kept in `node.t3.host.json` (0600) and lasts 30 days, T3's limit: the client logs a
+   If the browser is on another computer, paste the address it ends on back into the waiting command.
+   For headless setup, pipe just a T3 pairing code to `login --pairing-code-stdin`. For example, on the
+   environment's computer, with `jq` (if T3 uses a custom data directory, pass `--base-dir <home>` to
+   `t3 auth pairing create`):
+   ```bash
+   t3 auth pairing create --scope orchestration:read --json | jq -er .credential |
+     bin/rostr-node login --pairing-code-stdin --config ~/.config/rostr/node.t3.toml
+   ```
+   The sign-in is kept in `node.t3.host.json` (0600) and lasts 30 days, T3's limit: the client logs a
    reminder in its last week, and `login` again at any time replaces it under the running client. Take it
    away in T3's *Settings → Sharing & access*.
 5. **Run the client** and keep it running, for example as a systemd user service:
