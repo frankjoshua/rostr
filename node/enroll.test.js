@@ -11,6 +11,18 @@ for (const v of ['HERDR_SOCKET_PATH', 'ROSTR_NODE_SESSION', 'ROSTR_NODE_CONFIG']
 const { enroll } = require('./enroll');
 const { loadConfig } = require('./config');
 
+test('rostr-node help flags print usage at the top level and after each subcommand', () => {
+  const bin = path.join(__dirname, '../bin/rostr-node');
+  for (const flag of ['--help', '-h']) {
+    for (const command of [[], ['enroll'], ['run'], ['login']]) {
+      const r = spawnSync(process.execPath, [bin, ...command, flag], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /^usage: rostr-node enroll/);
+      assert.equal(r.stderr, '');
+    }
+  }
+});
+
 test('missing config: written from the template, token 0600 at the default token_file', () => {
   const file = path.join(home, '.config/rostr/node.toml');
   const r = enroll({ server: 'https://rostr.example.net/', nodeId: 'n-1', token: 'rostr_secret', file });

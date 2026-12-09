@@ -1,7 +1,7 @@
 'use strict';
 // Signing in to a T3 Code environment as an outside program (T3's docs, "Outside agents"): OAuth with PKCE against
-// the environment's own authorization server, for read-only access, approved once by the environment's owner on
-// its sign-in page (in a browser already signed in there, or with a pairing code from `t3 auth pairing create`).
+// the environment's own authorization server, for read-only access. The owner approves on the sign-in page
+// or supplies a pairing code directly to the same approval endpoint.
 // A sign-in lasts as long as the environment says (30 days); there is no refresh, it is approved again.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -48,11 +48,12 @@ async function begin({ url, clientName, redirectUri, fetch = globalThis.fetch, n
   }, 'registering with the environment');
   if (typeof client.client_id !== 'string') throw new Error('registering with the environment: no client id came back');
   const verifier = b64(crypto.randomBytes(32)), state = b64(crypto.randomBytes(16));
-  const authorizeUrl = new URL(meta.authorize);
-  authorizeUrl.search = new URLSearchParams({
-    response_type: 'code', client_id: client.client_id, redirect_uri: redirectUri, scope: SCOPE, state, resource: meta.resource,
+  const authorization = {
+    response_type: 'code', client_id: client.client_id, redirect_uri: redirectUri, state, resource: meta.resource,
     code_challenge: b64(crypto.createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256',
-  });
+  };
+  const authorizeUrl = new URL(meta.authorize);
+  authorizeUrl.search = new URLSearchParams({ ...authorization, scope: SCOPE });
   async function finish(answer) {
     if (answer.error) throw new Error(`the sign-in was not approved: ${answer.error}${answer.error_description ? ` (${answer.error_description})` : ''}`);
     if (!answer.code || answer.state !== state) throw new Error('that answer is not for this sign-in (start again)');
@@ -62,13 +63,14 @@ async function begin({ url, clientName, redirectUri, fetch = globalThis.fetch, n
       body: new URLSearchParams({ grant_type: 'authorization_code', code: answer.code, redirect_uri: redirectUri, client_id: client.client_id, code_verifier: verifier, resource: meta.resource }),
     }, 'completing the sign-in');
     if (typeof granted.access_token !== 'string') throw new Error('completing the sign-in: no access token came back');
+    if (granted.scope !== SCOPE) throw new Error(`completing the sign-in: expected only ${SCOPE} access`);
     const lifetime = Number.isFinite(granted.expires_in) ? granted.expires_in * 1000 : null;
     return {
-      url: new URL(url).origin, issuer: meta.issuer, resource: meta.resource, access_token: granted.access_token, scope: granted.scope ?? SCOPE,
+      url: new URL(url).origin, issuer: meta.issuer, resource: meta.resource, access_token: granted.access_token, scope: granted.scope,
       obtained_at: new Date(now()).toISOString(), expires_at: lifetime === null ? null : new Date(now() + lifetime).toISOString(),
     };
   }
-  return { authorizeUrl: authorizeUrl.href, finish };
+  return { authorizeUrl: authorizeUrl.href, authorization, finish };
 }
 
 // What an approval sent back, out of the address the browser was sent to (the page a person may paste when the
@@ -80,10 +82,28 @@ function answerIn(text) {
   return q.has('code') || q.has('error') ? Object.fromEntries(['code', 'state', 'iss', 'error', 'error_description'].filter((k) => q.has(k)).map((k) => [k, q.get(k)])) : null;
 }
 
-// The whole sign-in for a terminal: listens on this computer for the approval's redirect, says where to approve,
-// and also takes the redirect address pasted on `input` (a browser elsewhere cannot reach this computer's
-// loopback: its address bar then shows the address to paste). → the credential.
-async function signIn({ url, clientName, say, input = process.stdin, fetch = globalThis.fetch, waitMs = 600_000 }) {
+// A pairing code goes to T3's own decision endpoint (the same JSON the connect-agent page sends). The reply
+// contains the redirect address, so there is no need to visit it or listen for it.
+async function approveWithCode({ url, clientName, fetch, pairingCode }) {
+  const code = pairingCode.trim();
+  if (!/^\S+$/.test(code)) throw new Error('provide one T3 Code pairing code on standard input');
+  const origin = new URL(url);
+  if (origin.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) {
+    throw new Error('a T3 Code pairing code requires an HTTPS or loopback host URL');
+  }
+  const flow = await begin({ url, clientName, redirectUri: 'http://127.0.0.1/callback', fetch });
+  const decision = await json(fetch, new URL('/oauth/mcp/decision', origin), {
+    method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'error',
+    body: JSON.stringify({ authorization: flow.authorization, decision: { _tag: 'pairing-code', access: 'read-only', code } }),
+  }, 'approving with a pairing code (use a fresh code with orchestration:read)');
+  const answer = answerIn(decision.redirectTo);
+  if (!answer) throw new Error('approving with a pairing code: no authorization answer came back');
+  return flow.finish(answer);
+}
+
+// Browser approval takes the redirect on this computer's loopback or reads its address from `input` when pasted.
+async function signIn({ url, clientName, say, input = process.stdin, fetch = globalThis.fetch, waitMs = 600_000, pairingCode }) {
+  if (pairingCode !== undefined) return approveWithCode({ url, clientName, fetch, pairingCode });
   const server = http.createServer();
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   try {

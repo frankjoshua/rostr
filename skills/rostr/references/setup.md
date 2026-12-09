@@ -26,16 +26,17 @@ person. Check with `rostr me`.
 
 ## Add rostr to a computer's herdr
 
-You need herdr ≥ 0.8.2, Node.js ≥ 22.13, the server's URL and a person's token, unscoped or scoped `owner` (any
-person may enrol a computer and owns it; placing agents on it needs `operator` on the space and ownership of,
-or `operator` on, the node).
+You need herdr ≥ 0.8.2, Node.js ≥ 22.13, and a CLI sign-in (a person's unscoped or `owner` token, or a linked
+Tailscale identity). Set `ROSTR_NODE_URL` to the main rostr server URL reachable by the node, not the
+Tailscale sign-in listener used by the CLI. Anyone with that sign-in can enroll a computer and owns it;
+placing agents on it needs `operator` on the space and ownership of, or `operator` on, the node.
 
 1. The client code: `git clone https://github.com/frankjoshua/rostr.git ~/rostr && cd ~/rostr && npm ci --ignore-scripts` (no compiled addon needed).
 2. Register the computer and write its config. The node token is shown this once; pipe it from one command
-   into the other, so it never sits on a command line (`ROSTR_URL` must be set in this shell):
+   into the other, so it never sits on a command line:
    ```bash
    bin/rostr node add --name workstation --ssh-target alice@workstation | {
-     read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id"
+     read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_NODE_URL" "$id"
    }   # enroll reads the token from standard input; writes ~/.config/rostr/node.toml + node.token (0600)
    ```
 3. Edit `~/.config/rostr/node.toml`: `accepted_spaces` (spaces this computer runs agents for; final,
@@ -70,7 +71,7 @@ nothing in a session without a config file.
 
 ```bash
 bin/rostr node add --name workstation-work2 --ssh-target alice@workstation | {
-  read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_URL" "$id" --session work2
+  read -r id token && printf '%s\n' "$token" | bin/rostr-node enroll "$ROSTR_NODE_URL" "$id" --session work2
 }   # node.work2.toml + node.work2.token
 # set accepted_spaces and [profiles.*] in ~/.config/rostr/node.work2.toml, then:
 herdr --session work2 plugin action invoke reconcile --plugin rostr
@@ -80,11 +81,12 @@ herdr --session work2 plugin action invoke reconcile --plugin rostr
 
 A T3 Code environment (≥ 0.1.13) gets a node of its own on the computer its server runs on. The client only
 reads it, with a sign-in its owner approves; nothing restarts T3 Code or changes a thread.
+Use the CLI sign-in and the main rostr server URL (`ROSTR_NODE_URL`) as above.
 
 ```bash
 bin/rostr node add --name workstation-t3 --ssh-target alice@workstation | {
   read -r id token && printf '%s\n' "$token" |
-    bin/rostr-node enroll "$ROSTR_URL" "$id" --host t3code --config ~/.config/rostr/node.t3.toml
+    bin/rostr-node enroll "$ROSTR_NODE_URL" "$id" --host t3code --config ~/.config/rostr/node.t3.toml
 }   # node.t3.toml + node.t3.token
 ```
 
@@ -92,12 +94,19 @@ bin/rostr node add --name workstation-t3 --ssh-target alice@workstation | {
    too when its data directory is not T3's default), `accepted_spaces`, and `[register] space`.
 2. `rostr grant add --principal <node id> --role operator --space <space>`: lets the node register its
    threads there. Without it they stay untracked.
-3. `bin/rostr-node login --config ~/.config/rostr/node.t3.toml` prints an address. Its owner opens it in a
-   browser signed in to the environment (or enters a pairing code from T3's Settings → Sharing & access),
-   chooses **Read only** and approves; from another computer, the address the browser ends on is pasted back
-   into the command. Approving is the owner's decision: an agent does it only when the owner asked it to set
-   this node up. It lasts 30 days (`login` again
-   renews it, also under a running client) and is revoked in T3's Settings → Sharing & access.
+3. For browser approval, run `bin/rostr-node login --config ~/.config/rostr/node.t3.toml`. Open the printed
+   address in a browser signed in to the environment (or enter a T3 pairing code there), choose **Read only**,
+   and approve. From another computer, paste the address the browser ends on back into the waiting command.
+   Without a browser, pipe just a pairing code to `login --pairing-code-stdin`. On the environment's computer,
+   for example, with `jq` (if T3 uses a custom data directory, pass `--base-dir <home>` to
+   `t3 auth pairing create`):
+   ```bash
+   t3 auth pairing create --scope orchestration:read --json | jq -er .credential |
+     bin/rostr-node login --pairing-code-stdin --config ~/.config/rostr/node.t3.toml
+   ```
+   Approving is the owner's decision: an agent does it only when the owner asked it to set this node up.
+   Sign-in lasts 30 days; run `login` again to renew without restarting the node. Revoke it in T3's
+   Settings → Sharing & access.
 4. Keep `bin/rostr-node run --config ~/.config/rostr/node.t3.toml` running, e.g. as a systemd user service
    with `Restart=always` (the README has the unit).
 5. Check: `rostr get /v1/nodes` shows the node `online` with `host.type` `t3code`; `rostr agents` lists the

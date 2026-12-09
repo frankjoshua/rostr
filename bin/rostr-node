@@ -3,11 +3,16 @@
 const USAGE = `usage: rostr-node enroll <server-url> <node-id> [<token>] [--host <type>] [--config <file> | --session <name>]
          (the node token is read from standard input when it is left out or "-", which keeps it off the command line)
        rostr-node run [--config <file> | --session <name>]   (the loop in the foreground; herdr's plugin normally starts it)
-       rostr-node login [--config <file>]   (sign the node in to its host, where the host asks for it: T3 Code)
+       rostr-node login [--config <file>] [--pairing-code-stdin]
+         (sign in to the host; --pairing-code-stdin reads a T3 Code pairing code instead of using a browser)
 One node per host, one config file per node: --config names it (default: ROSTR_NODE_CONFIG, else
 ~/.config/rostr/node.toml). --host: the system the node serves (default herdr). --session <name>: the node of that
 herdr session, whose file is node.<name>.toml.`;
 const [cmd, ...args] = process.argv.slice(2);
+if (cmd === '--help' || cmd === '-h' || args.includes('--help') || args.includes('-h')) {
+  console.log(USAGE);
+  process.exit(0);
+}
 
 const usage = () => { console.error(USAGE); process.exit(2); };
 const flag = (name) => {
@@ -54,13 +59,14 @@ if (cmd === 'enroll' && (args.length === 2 || args.length === 3)) {
     }
     require('../node/loop').main(file).catch(fail);
   } catch (e) { fail(e); }
-} else if (cmd === 'login' && args.length === 0 && !host && !session) {
+} else if (cmd === 'login' && (args.length === 0 || (args.length === 1 && args[0] === '--pairing-code-stdin')) && !host && !session) {
   // The host's own sign-in, kept beside the node's config; a running loop reads the new one by itself.
   (async () => {
     const cfg = require('../node/config').loadConfig(file);
     const adapter = require('../node/hosts').getHost(cfg.host.type);
     if (!adapter.login) throw new Error(`a ${cfg.host.type} node needs no sign-in`);
-    const done = await adapter.login({ settings: cfg.host, cfg, say: (text) => console.error(text) });
+    const pairingCode = args.length ? require('node:fs').readFileSync(0, 'utf8') : undefined;
+    const done = await adapter.login({ settings: cfg.host, cfg, pairingCode, say: (text) => console.error(text) });
     console.log(`signed in: wrote ${cfg.host_credential_file} (0600)${done.expires_at ? `, good until ${done.expires_at}` : ''}`);
   })().catch((e) => { console.error(`rostr-node login: ${e.message}`); process.exit(1); });
 } else {

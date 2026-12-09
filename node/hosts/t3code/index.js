@@ -46,8 +46,8 @@ function settings(table) {
 const clientInfo = () => ({ name: 'rostr', version: require('../../../package.json').version });
 
 // `rostr-node login`: the owner approves read-only access once; the credential is kept beside the node's config.
-async function login({ settings: s, cfg, say, input, fetch }) {
-  const credential = await signIn({ url: s.url, clientName: `rostr (${os.hostname().split('.')[0]})`, say, input, fetch });
+async function login({ settings: s, cfg, say, input, fetch, pairingCode }) {
+  const credential = await signIn({ url: s.url, clientName: `rostr (${os.hostname().split('.')[0]})`, say, input, fetch, pairingCode });
   // Which environment this is, by its own word: the node says so at every hello, also while T3 is not running.
   const mcp = mcpClient({ url: `${s.url}/mcp`, token: () => credential.access_token, clientInfo: clientInfo(), fetch });
   const id = (await mcp.call('t3_environment_read')).environmentId;
