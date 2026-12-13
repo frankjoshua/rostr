@@ -146,10 +146,11 @@ settle; settle
 t3_start
 wait_for "passes working again" 30 grep -q 'passes work again' "$NODE_LOG"
 
-say "8. the sign-in is taken away in T3: the node says how to sign in, and a new sign-in applies while it runs"
+say "8. the sign-in is taken away in T3: the node says how to sign in, and a pairing code renews it without a browser"
 : >"$T3_STATE.tokens"
 wait_for "the refusal with the way out" 30 grep -q "refuses this sign-in: run \`rostr-node login --config $CONFIG\`" "$NODE_LOG"
-login
+t3 '.pairingCode = "READ-Q8RZ3NWD5KTC"'
+jq -er .pairingCode "$T3_STATE" | rostr-node login --pairing-code-stdin --config "$CONFIG"
 thread t-docs '{status: "running"}'
 wait_eq "the node reading again" 30 working agent_field "$B" status
 kill -0 "$LOOP" || fail "the node did not keep running"

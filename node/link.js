@@ -34,7 +34,8 @@ function connect({ url, token, hello, onDesired, onFatal = () => {}, log = () =>
     sock.on('message', (data) => { alive(sock); receive(data); });
     sock.on('error', (e) => {
       const status = /Unexpected server response: (\d+)/.exec(e.message)?.[1];
-      if (status === '401' || status === '403') stop(new Error(`server refused the node token (HTTP ${status})`));
+      if (status === '403') stop(new Error('server refused the node token (HTTP 403): use the main rostr server URL in the node config, not the Tailscale sign-in URL; if already on the main URL, check the node token'));
+      else if (status === '401') stop(new Error('server refused the node token (HTTP 401)'));
       else log(`link error: ${e.message}`);
     });
     sock.on('close', (code, reason) => {

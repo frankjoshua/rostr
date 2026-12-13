@@ -8,6 +8,7 @@ const { parseSpaces } = require('./index');
 const { openDb } = require('./db');
 const { createModel } = require('./model');
 const { resolvePrincipal } = require('./auth');
+const { connect } = require('../node/link');
 
 const INDEX = path.join(__dirname, 'index.js');
 const tmpDb = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-index-')), 'rostr.db');
@@ -71,22 +72,26 @@ test('serve logs rostr listening on :<port> and answers /health', async () => {
   }
 });
 
-test('ROSTR_TAILSCALE_PORT: a second listener where Tailscale-User-Login identifies; the main port ignores it', async () => {
+test('the Tailscale sign-in listener identifies people but refuses the node link with a main-URL hint', { timeout: 5000 }, async (t) => {
   const dbPath = tmpDb();
   const db = openDb(dbPath);
   const model = createModel(db);
   const boot = model.init({ owner: 'alice', spaces: [{ slug: 'personal', name: 'Personal' }] });
-  model.linkTailscale(resolvePrincipal({ headers: { authorization: `Bearer ${boot.token}` } }, db), boot.principal_id, { login: 'alice@example.net' });
+  const alice = resolvePrincipal({ headers: { authorization: `Bearer ${boot.token}` } }, db);
+  model.linkTailscale(alice, boot.principal_id, { login: 'alice@example.net' });
+  const { token } = model.createNode(alice, { name: 'workstation' });
   db.close();
   // HOST opens the main port to the network; the listener that trusts the header stays on loopback.
   const { child, ports } = await serve({ ROSTR_DB: dbPath, ROSTR_TAILSCALE_PORT: '0', HOST: '0.0.0.0' });
-  try {
-    const me = (port) => fetch(`http://127.0.0.1:${port}/v1/me`, { headers: { 'tailscale-user-login': 'alice@example.net' } });
-    const viaTailscale = await me(ports.tailscale);
-    assert.equal(viaTailscale.status, 200);
-    assert.equal((await viaTailscale.json()).principal.id, boot.principal_id);
-    assert.equal((await me(ports.main)).status, 401);
-  } finally {
-    child.kill('SIGTERM');
-  }
+  t.after(() => child.kill('SIGTERM'));
+  const me = (port) => fetch(`http://127.0.0.1:${port}/v1/me`, { headers: { 'tailscale-user-login': 'alice@example.net' } });
+  const viaTailscale = await me(ports.tailscale);
+  assert.equal(viaTailscale.status, 200);
+  assert.equal((await viaTailscale.json()).principal.id, boot.principal_id);
+  assert.equal((await me(ports.main)).status, 401);
+  const fatal = await new Promise((resolve) => {
+    const link = connect({ url: `ws://127.0.0.1:${ports.tailscale}/v1/node`, token, onFatal: resolve });
+    t.after(() => link.close());
+  });
+  assert.match(fatal.message, /HTTP 403.*use the main rostr server URL.*not the Tailscale sign-in URL/);
 });
