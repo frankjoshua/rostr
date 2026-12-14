@@ -74,7 +74,8 @@ first. If it is a question, tell the user instead of typing into it (`herdr agen
 `missing`, `exited`, `node_offline`, `disabled` and `retired` have nothing running to reach.
 
 `rostr contact X` (needs `member`) prints each channel with ready-made commands. Prefer the agent's Buzz
-channel when it is `attached` (see the buzz-messaging skill). Otherwise run the printed `herdr-pane`
+channel when it is `attached` (see herdr-buzz's
+[buzz-messaging skill](https://github.com/frankjoshua/herdr-buzz/tree/main/skills/buzz-messaging)). Otherwise run the printed `herdr-pane`
 command, replacing `<text>` and nothing else. When the computer has an ssh target the whole remote command is
 one quoted `ssh` argument, so the text must not contain a single quote; reword it. On that computer you may run
 the inner `herdr agent prompt <name> '<text>'` directly (a single quote is then written `'\''`). Do not guess
@@ -94,7 +95,7 @@ environment's computer as printed (they may carry `--base-dir`); its `web` link 
 ## Changing records
 
 Change records when the task needs it. Your own temporary agents are yours to register, edit and expire
-(standing rule below). Adding, retiring, disabling or moving a long-running agent is creating or closing an
+(see `--expires` below). Adding, retiring, disabling or moving a long-running agent is creating or closing an
 agent, which an owner decides. Agent changes need `operator` on the space or agent and reach the computer
 within seconds. Side effects:
 
