@@ -665,3 +665,199 @@ test("on a host that describes its agents, a person cannot change what the insta
   assert.deepEqual([moved.node_id, moved.name, moved.profile], [w.office, 'mine', 'cl']);
   assert.equal(w.model.updateAgent(w.alice(), a.id, { name: 'renamed' }).agent.name, 'renamed');
 });
+
+test('rebind: herdr -> t3code (untracked and takeover) keeps id, reports_to, tags, notes, artifacts, grants and history', () => {
+  const w = world();
+  serving(w, w.office, HERDR);
+  serving(w, w.laptop, T3);
+  const boss = w.create({ name: 'boss', cwd: '/home/alice/boss' });
+  const artifacts = [{ url: 'https://example.net/plan', metadata: { title: 'Plan' } }];
+  const expiresAt = '2099-12-01T00:00:00.000Z';
+  const a = w.create({
+    name: 'standing', kind: 'omp', node: w.office, profile: 'omp', cwd: '/home/alice/work',
+    reports_to: boss.id, tags: ['core', 'standing'], notes: 'keep me', artifacts, expires_at: expiresAt,
+    sleep_after: 'never', relaunch_on_exit: false,
+  });
+  const watcher = w.person('watcher', [{ role: 'member', object_type: 'agent', object: { agent: a.id } }]);
+  w.db.prepare(`INSERT INTO instances (node_id, id, uid, cwd, kind, name, status, session_id, observed_at)
+    VALUES (?, 'w1:p1', 'u1', '/home/alice/work', 'omp', 'standing', 'working', 'S-old', ?)`).run(w.office, iso(T0));
+  w.db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(a.id, w.office, 'w1:p1');
+
+  // 1) Untracked T3 thread (any kind id allowed; name/profile taken from instance because describes === 'host')
+  w.db.prepare(`INSERT INTO instances (node_id, id, workspace_label, cwd, kind, name, profile, status, session_id, observed_at)
+    VALUES (?, 'thread-1', 'proj', '/home/alice/t3-work', 'acp', 'Standing Thread', 'acp-work', 'idle', 'thread-1', ?)`).run(w.laptop, iso(T0));
+  w.clock.ms += 5_000;
+  const rebound = w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', name: 'ignored-name' }).agent;
+  assert.equal(rebound.id, a.id);
+  assert.equal(rebound.principal_id, a.principal_id);
+  assert.equal(rebound.space_id, a.space_id);
+  assert.equal(rebound.node_id, w.laptop);
+  assert.equal(rebound.kind, 'acp');
+  assert.equal(rebound.profile, 'acp-work');
+  assert.equal(rebound.name, 'Standing Thread');
+  assert.equal(rebound.cwd, '/home/alice/t3-work');
+  assert.equal(rebound.workspace_label, 'proj');
+  assert.equal(rebound.session_id, 'thread-1');
+  assert.equal(rebound.reports_to.agent_id, boss.id);
+  assert.deepEqual(rebound.tags, ['core', 'standing']);
+  assert.equal(rebound.notes, 'keep me');
+  assert.deepEqual(rebound.artifacts, artifacts);
+  assert.equal(rebound.expires_at, expiresAt);
+  assert.equal(rebound.sleep_after, 'never');
+  assert.equal(rebound.relaunch_on_exit, false);
+  assert.equal(rebound.enabled, true);
+  assert.equal(rebound.resume, true);
+  assert.equal(rebound.status, 'idle');
+  assert.equal(rebound.status_since, iso(T0 + 5_000));
+  assert.ok(rebound.revision > a.revision);
+  // Old instance unbound; new instance bound; watcher's agent grant still works
+  assert.equal(w.db.prepare('SELECT agent_id FROM instances WHERE node_id = ? AND id = ?').get(w.office, 'w1:p1').agent_id, null);
+  assert.equal(w.db.prepare('SELECT agent_id FROM instances WHERE node_id = ? AND id = ?').get(w.laptop, 'thread-1').agent_id, a.id);
+  assert.equal(w.model.getAgent(watcher.caller(), a.id).agent.id, a.id);
+  // Events: agent_rebound + status_changed (working -> idle)
+  const [rebEv] = w.events('agent_rebound');
+  assert.equal(rebEv.agent_id, a.id);
+  assert.equal(rebEv.node_id, w.laptop);
+  assert.deepEqual(JSON.parse(rebEv.data).old_node_id, w.office);
+  assert.deepEqual(JSON.parse(rebEv.data).old_instance_id, 'w1:p1');
+  assert.deepEqual(JSON.parse(rebEv.data).instance_id, 'thread-1');
+  const statusEvs = w.events('status_changed');
+  assert.deepEqual(JSON.parse(statusEvs.at(-1).data), { old: 'working', new: 'idle', instance_id: 'thread-1' });
+
+  // 2) Idempotent rebind: same node + same instance_id changes nothing
+  const revBefore = rebound.revision;
+  const evCountBefore = w.events('agent_rebound').length;
+  const same = w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1' }).agent;
+  assert.equal(same.revision, revBefore);
+  assert.equal(w.events('agent_rebound').length, evCountBefore);
+
+  // 3) Auto-registered instance on T3: conflict without takeover, succeeds with takeover and transfers observed channels
+  w.model.applyReport(w.laptop, {
+    revision: w.model.desiredFor(w.laptop).revision,
+    instances: [
+      { id: 'thread-1', workspace_label: 'proj', cwd: '/home/alice/t3-work', kind: 'acp', name: 'Standing Thread', profile: 'acp-work', status: 'idle', session_id: 'thread-1', agent_id: a.id },
+      { id: 'thread-2', workspace_label: 'proj2', cwd: '/home/alice/t3-two', kind: 'gemini', name: 'Auto Thread', profile: 'gemini-work', status: 'working', session_id: 'thread-2', agent_id: null },
+    ],
+    agent_changes: [{ op: 'register', instance_id: 'thread-2', space: 'work', name: 'Auto Thread', kind: 'gemini', cwd: '/home/alice/t3-two', profile: 'gemini-work', workspace_label: 'proj2', session_id: 'thread-2', reports_to: null }],
+  });
+  const dup = w.model.listAgents(w.alice(), { node: w.laptop, name: 'Auto Thread' }).agents[0];
+  assert.ok(dup && dup.id !== a.id);
+  w.model.applyReport(w.laptop, {
+    revision: w.model.desiredFor(w.laptop).revision,
+    instances: [
+      { id: 'thread-1', workspace_label: 'proj', cwd: '/home/alice/t3-work', kind: 'acp', name: 'Standing Thread', profile: 'acp-work', status: 'idle', session_id: 'thread-1', agent_id: a.id },
+      { id: 'thread-2', workspace_label: 'proj2', cwd: '/home/alice/t3-two', kind: 'gemini', name: 'Auto Thread', profile: 'gemini-work', status: 'working', session_id: 'thread-2', agent_id: dup.id },
+    ],
+    channels: [
+      { agent_id: a.id, type: 't3-thread', source: 'observed', config: { thread_id: 'thread-1' }, display: { text: 'thread 1' }, label: 'Standing Thread' },
+      { agent_id: dup.id, type: 't3-thread', source: 'observed', config: { thread_id: 'thread-2' }, display: { text: 'thread 2' }, label: 'Auto Thread' },
+    ],
+  });
+  const conflictErr = errOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-2' }));
+  assert.deepEqual([conflictErr.code, conflictErr.detail], ['conflict', `instance thread-2 is already bound to ${dup.id}`]);
+
+  const taken = w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-2', takeover: true }).agent;
+  assert.equal(taken.id, a.id);
+  assert.equal(taken.name, 'Auto Thread');
+  assert.equal(taken.kind, 'gemini');
+  assert.equal(taken.profile, 'gemini-work');
+  assert.equal(taken.status, 'working');
+  // Duplicate retired with cause 'rebound', reason 'taken_over', into: a.id
+  const dupRow = w.model.agentRow(dup.id);
+  assert.ok(dupRow.retired_at);
+  assert.equal(dupRow.retired_cause, 'rebound');
+  const retiredEv = w.events('agent_retired').find((e) => e.agent_id === dup.id);
+  assert.deepEqual(JSON.parse(retiredEv.data), { cause: 'rebound', reason: 'taken_over', into: a.id });
+  // Contact resolves immediately with zero wait (no duplicate t3-thread rows)
+  const contact = w.model.contact(watcher.caller(), a.id);
+  assert.equal(contact.channels.length, 1);
+  assert.equal(contact.channels[0].type, 't3-thread');
+  assert.equal(contact.channels[0].state, 'ok');
+  assert.deepEqual(contact.channels[0].config, { thread_id: 'thread-2' });
+  assert.equal(contact.channels[0].display.text, 'thread 2');
+});
+
+test('rebind: t3code -> herdr (rebind to existing pane AND edit to relaunch) enforces kind and profile rules', () => {
+  const w = world();
+  serving(w, w.office, HERDR);
+  serving(w, w.laptop, T3);
+  w.db.prepare(`INSERT INTO instances (node_id, id, workspace_label, cwd, kind, name, profile, status, session_id, observed_at)
+    VALUES (?, 'thread-1', 'app', '/home/alice/app', 'gemini', 'T3 Agent', 'gemini-work', 'idle', 'thread-1', ?)`).run(w.laptop, iso(T0));
+  const a = w.model.adoptAgent(w.alice(), { node: w.laptop, instance_id: 'thread-1', space: 'work' }).agent;
+
+  // Unrunnable kind on launching host -> 422 invalid
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, status, observed_at)
+    VALUES (?, 'w1:p9', '/home/alice/app', 'gemini', 'g', 'idle', ?)`).run(w.office, iso(T0));
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.office, instance_id: 'w1:p9', profile: 'cl' })), 'invalid');
+
+  // Runnable pane on herdr (no instance profile, and existing 'gemini-work' is not in herdr's profiles ['omp', 'cl'])
+  w.db.prepare(`INSERT INTO instances (node_id, id, workspace_label, cwd, kind, name, status, session_id, observed_at)
+    VALUES (?, 'w2:p1', 'ws', '/home/alice/herdr-app', 'claude', 'pane-name', 'idle', 'S-herdr', ?)`).run(w.office, iso(T0));
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.office, instance_id: 'w2:p1' })), 'bad_request');
+
+  // With explicit profile (and optional name; omitted keeps existing name on rostr-described host)
+  const back = w.model.rebindAgent(w.alice(), a.id, { node: w.office, instance_id: 'w2:p1', profile: 'cl', name: 'back-on-herdr' }).agent;
+  assert.deepEqual([back.id, back.node_id, back.kind, back.profile, back.name, back.cwd, back.session_id],
+    [a.id, w.office, 'claude', 'cl', 'back-on-herdr', '/home/alice/herdr-app', 'S-herdr']);
+
+  // On herdr, agent can now be edited to relaunch / move again via PATCH
+  const edited = w.model.updateAgent(w.alice(), a.id, { name: 'relaunched', profile: 'omp', kind: 'omp' }).agent;
+  assert.deepEqual([edited.name, edited.profile, edited.kind], ['relaunched', 'omp', 'omp']);
+
+  // Rebind from herdr to another pane on herdr without --profile falls back to existing valid profile ('omp')
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, status, session_id, observed_at)
+    VALUES (?, 'w2:p2', '/home/alice/herdr-two', 'omp', 'ignored-pane-name', 'working', 'S-2', ?)`).run(w.office, iso(T0));
+  const sameHost = w.model.rebindAgent(w.alice(), a.id, { node: w.office, instance_id: 'w2:p2' }).agent;
+  assert.deepEqual([sameHost.profile, sameHost.name, sameHost.cwd, sameHost.session_id], ['omp', 'relaunched', '/home/alice/herdr-two', 'S-2']);
+});
+
+test('rebind: permissions, asleep refusal, retired refusal and input validation', () => {
+  const w = world();
+  serving(w, w.office, HERDR);
+  serving(w, w.laptop, T3);
+  const a = w.create({ name: 'mover', node: w.office });
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, profile, status, session_id, observed_at)
+    VALUES (?, 'thread-1', '/home/alice/t3', 'codex', 'Thread One', 'codex-work', 'idle', 'thread-1', ?)`).run(w.laptop, iso(T0));
+  const other = w.model.adoptAgent(w.alice(), { node: w.laptop, instance_id: 'thread-1', space: 'personal' }).agent;
+
+  // No manage on agent -> 403
+  const viewer = w.person('viewer', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  assert.equal(codeOf(() => w.model.rebindAgent(viewer.caller(), a.id, { node: w.laptop, instance_id: 'thread-1' })), 'forbidden');
+
+  // Manage on agent, NO placement on target node -> 403 (and does not leak instance existence)
+  const spaceOp = w.person('space-op', [{ role: 'operator', object_type: 'space', object: { space: 'work' } }]);
+  assert.equal(codeOf(() => w.model.rebindAgent(spaceOp.caller(), a.id, { node: w.laptop, instance_id: 'thread-1' })), 'forbidden');
+  assert.equal(codeOf(() => w.model.rebindAgent(spaceOp.caller(), a.id, { node: w.laptop, instance_id: 'nope' })), 'forbidden');
+
+  // Placement on target node (as node owner), takeover: true, but NO manage on bound agent `other` (in personal space) -> 403
+  const ownedLaptop = w.addNode('owned-laptop', spaceOp.id);
+  serving(w, ownedLaptop, T3);
+  w.model.issueGrant(spaceOp.caller(), { subject_type: 'principal', subject: { principal: w.boot.principal_id }, role: 'operator', object_type: 'node', object: { node: ownedLaptop } });
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, name, profile, status, session_id, observed_at)
+    VALUES (?, 'thread-owned', '/home/alice/t3', 'codex', 'Owned Thread', 'codex-work', 'idle', 'thread-owned', ?)`).run(ownedLaptop, iso(T0));
+  const personalOther = w.model.adoptAgent(w.alice(), { node: ownedLaptop, instance_id: 'thread-owned', space: 'personal' }).agent;
+  assert.equal(w.db.prepare('SELECT agent_id FROM instances WHERE node_id = ? AND id = ?').get(ownedLaptop, 'thread-owned').agent_id, personalOther.id);
+  assert.equal(codeOf(() => w.model.rebindAgent(spaceOp.caller(), a.id, { node: ownedLaptop, instance_id: 'thread-owned', takeover: true })), 'forbidden');
+
+  // Asleep bound agent cannot be taken over -> 409
+  w.db.prepare('UPDATE agents SET asleep_at = ? WHERE id = ?').run(iso(T0), other.id);
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', takeover: true })), 'conflict');
+  w.db.prepare('UPDATE agents SET asleep_at = NULL WHERE id = ?').run(other.id);
+
+  // Asleep target agent cannot be rebound -> 409
+  w.db.prepare('UPDATE agents SET asleep_at = ? WHERE id = ?').run(iso(T0), a.id);
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', takeover: true })), 'conflict');
+  w.db.prepare('UPDATE agents SET asleep_at = NULL WHERE id = ?').run(a.id);
+
+  // Missing / invalid instance checks
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'missing' })), 'not_found');
+  w.db.prepare(`INSERT INTO instances (node_id, id, cwd, kind, status, observed_at) VALUES (?, 'rel', 'relative', 'codex', 'idle', ?)`).run(w.laptop, iso(T0));
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'rel' })), 'invalid');
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop })), 'bad_request');
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', takeover: 'yes' })), 'bad_request');
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', extra: 1 })), 'bad_request');
+
+  // Retired target agent cannot be rebound -> 409
+  w.model.retireAgent(w.alice(), a.id);
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', takeover: true })), 'conflict');
+});

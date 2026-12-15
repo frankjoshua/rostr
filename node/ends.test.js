@@ -29,6 +29,18 @@ test('released: an instance whose agent left desired while running there is held
   const thread = inst({ id: 'T1', uid: null });
   assert.deepEqual(released({}, { bindings: { 'a-gone': { instance_id: 'T1' } }, agents: [], observed: [thread] }), { T1: null });
   assert.deepEqual(released({ T1: null }, { bindings: {}, agents: [], observed: [thread] }), { T1: null });
+  // takeover: old duplicate left desired while a surviving desired agent is now bound to the same instance_id
+  assert.deepEqual(released({}, {
+    bindings: { 'a-dup': { instance_id: 'T1' }, 'a-cto': { instance_id: 'T1' } },
+    agents: [CTO],
+    observed: [thread],
+  }), {});
+  // an instance previously in released is dropped once a desired agent binds to it
+  assert.deepEqual(released({ T1: null }, {
+    bindings: { 'a-cto': { instance_id: 'T1' } },
+    agents: [CTO],
+    observed: [thread],
+  }), {});
 });
 
 test('removed paths: kept while a desired agent is in them, for at most 7 days', () => {

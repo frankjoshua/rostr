@@ -203,7 +203,7 @@ async function main(file = configArg() ?? configPath()) {
         && !unverified.has(knownBindings[a.id]?.instance_id)).map((a) => a.id));
       const stillEnded = keepEnded(ended, desired.agents, ends);
       if (Object.keys(stillEnded).length !== Object.keys(ended).length) { ended = stillEnded; writeJson('ended.json', ended); }
-      const nowReleased = letGo(released, { bindings, agents: desired.agents, observed });
+      const nowReleased = letGo(released, { bindings: knownBindings, agents: desired.agents, observed });
       if (JSON.stringify(nowReleased) !== JSON.stringify(released)) { released = nowReleased; writeJson('released.json', released); }
       const leaving = retiring(desired.agents, removed);
       // Ends (spec §5.3; a removed path's agents are retired for that instead). A host that forgets: a bound

@@ -403,3 +403,44 @@ test('a stream that stops reading is disconnected when its queued events exceed 
   assert.equal(socket.destroyed, true);
   assert.equal((await call('GET', '/v1/me')).status, 200);
 });
+
+test('POST /v1/agents/:ref/rebind moves an agent onto an observed instance and supports takeover with immediate contact', async () => {
+  const t3 = (await call('POST', '/v1/nodes', { name: 't3-box' })).body;
+  model.nodeConnected(t3.id, {
+    host: { type: 't3code', id: 'env-app', can: [], describes: 'host', durable: true, reads: ['model'] },
+    channel_types: ['t3-thread'], profiles: [], accepted_spaces: ['work'],
+  });
+  const standing = (await call('POST', '/v1/agents', agentBody({ name: 'rebind-me', tags: ['keep'], notes: 'history' }))).body.agent;
+  // Auto-registered / adopted agent holding thread-1 with an observed channel
+  model.applyReport(t3.id, {
+    revision: model.desiredFor(t3.id).revision,
+    instances: [{ id: 'thread-1', workspace_label: 'proj', cwd: '/work/proj', kind: 'acp', name: 'Thread One', profile: 'acp-work', status: 'idle', session_id: 'thread-1', agent_id: null }],
+  });
+  const dup = (await call('POST', '/v1/agents/adopt', { node: t3.id, instance_id: 'thread-1', space: 'work' })).body.agent;
+  model.applyReport(t3.id, {
+    revision: model.desiredFor(t3.id).revision,
+    instances: [{ id: 'thread-1', workspace_label: 'proj', cwd: '/work/proj', kind: 'acp', name: 'Thread One', profile: 'acp-work', status: 'working', session_id: 'thread-1', agent_id: dup.id }],
+    channels: [{ agent_id: dup.id, type: 't3-thread', source: 'observed', config: { thread_id: 'thread-1' }, display: { text: 'thread-1 on t3-box' }, label: 'Thread One' }],
+  });
+  // Without takeover -> 409 conflict
+  const conflict = await call('POST', `/v1/agents/${standing.id}/rebind`, { node: t3.id, instance_id: 'thread-1' });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error, 'conflict');
+  // With takeover -> 200, keeps id/tags/notes, retires duplicate, transfers observed contact channel immediately
+  const rebound = await call('POST', `/v1/agents/${standing.id}/rebind`, { node: t3.id, instance_id: 'thread-1', takeover: true });
+  assert.equal(rebound.status, 200);
+  assert.equal(rebound.body.agent.id, standing.id);
+  assert.equal(rebound.body.agent.node_id, t3.id);
+  assert.equal(rebound.body.agent.name, 'Thread One');
+  assert.deepEqual(rebound.body.agent.tags, ['keep']);
+  assert.equal(rebound.body.agent.notes, 'history');
+  assert.equal((await call('GET', `/v1/agents/${dup.id}`)).body.agent.status, 'retired');
+  const contact = await call('GET', `/v1/agents/${standing.id}/contact`);
+  assert.equal(contact.status, 200);
+  assert.equal(contact.body.channels[0].type, 't3-thread');
+  assert.equal(contact.body.channels[0].display.text, 'thread-1 on t3-box');
+  // Idempotent repeat -> 200 with unchanged revision
+  const again = await call('POST', `/v1/agents/${standing.id}/rebind`, { node: t3.id, instance_id: 'thread-1' });
+  assert.equal(again.status, 200);
+  assert.equal(again.body.agent.revision, rebound.body.agent.revision);
+});

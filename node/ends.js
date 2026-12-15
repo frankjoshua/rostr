@@ -88,13 +88,18 @@ const keepEnded = (ended, agents, ends) => Object.fromEntries(Object.entries(end
 // Instances let go: an agent that left desired while bound (retired through the API, moved to another computer,
 // expired on a host that closes nothing) leaves its program in its instance; that instance is not registered again
 // while the same one (by uid) still runs an agent (released.json: {instance_id: uid}). Once that agent exits, a new
-// one started there registers. bindings: bindings.json, which still names the agent at the first pass after it
-// left; agents: desired rows.
+// one started there registers. An instance actively bound to a surviving desired agent (e.g. after rebind --takeover)
+// is never placed in or kept in released. bindings: bindings.json merged with desired.bindings; agents: desired rows.
 function released(prev, { bindings, agents, observed }) {
   const ids = new Set(agents.map((a) => a.id));
+  const active = new Set(Object.entries(bindings).filter(([id]) => ids.has(id)).map(([, b]) => b.instance_id));
   const byId = new Map(observed.map((p) => [p.id, p]));
   const next = {};
-  const keep = (instanceId, uid) => { const p = byId.get(instanceId); if (p?.kind && (p.uid ?? null) === uid) next[instanceId] = uid; };
+  const keep = (instanceId, uid) => {
+    if (active.has(instanceId)) return;
+    const p = byId.get(instanceId);
+    if (p?.kind && (p.uid ?? null) === uid) next[instanceId] = uid;
+  };
   for (const [instanceId, uid] of Object.entries(prev)) keep(instanceId, uid);
   for (const [id, b] of Object.entries(bindings)) if (!ids.has(id)) keep(b.instance_id, byId.get(b.instance_id)?.uid ?? null);
   return next;

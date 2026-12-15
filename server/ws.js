@@ -3,8 +3,8 @@ const { WebSocketServer } = require('ws');
 const { PROTOCOL } = require('../shared/protocol');
 
 const PING_MS = 20_000;
-// A move names the old node in data.changes.node_id.old.
-const PUSH_TYPES = new Set(['agent_created', 'agent_changed', 'agent_retired', 'agent_restored', 'adopted', 'session_recorded',
+// A move names the old node in data.changes.node_id.old (or data.old_node_id on rebind).
+const PUSH_TYPES = new Set(['agent_created', 'agent_changed', 'agent_rebound', 'agent_retired', 'agent_restored', 'adopted', 'session_recorded',
   'channel_added', 'channel_changed', 'channel_removed', 'reports_to_changed', 'slept', 'woke']);
 const CLOSE_POLICY = 1008;
 const CLOSE_REPLACED = 4000;
@@ -45,7 +45,7 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
     }
     if (!PUSH_TYPES.has(e.type)) return;
     schedule(e.node_id);
-    schedule(e.data?.changes?.node_id?.old);
+    schedule(e.data?.changes?.node_id?.old ?? e.data?.old_node_id);
   });
 
   function closeWith(ws, error, detail) {

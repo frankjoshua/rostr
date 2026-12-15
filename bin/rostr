@@ -28,6 +28,7 @@ const USAGE = `usage:
                   [--resume|--no-resume] [--relaunch|--no-relaunch] [--expires iso|none] [--sleep-after duration|never|default] [--json]
   rostr agent retire <ref> [--json]
   rostr agent wake <ref> [--json]
+  rostr agent rebind <ref> --node id --instance <instance id> [--profile p] [--name n] [--takeover] [--json]
   rostr adopt --node id --instance <instance id> --space s [--name n] [--profile p] [--expires iso|none] [--json]
   rostr channel add <ref> --type t --config '<json object>' [--ord n] [--json]
   rostr channel rm <ref> <channel-id> [--json]
@@ -45,6 +46,8 @@ const USAGE = `usage:
 agent add: only on a computer whose host launches agents (herdr); on another (T3 Code) adopt what it shows.
 adopt: an untracked instance of a computer (rostr get /v1/nodes: untracked[].instance_id; a herdr pane id, a T3 Code
        thread id). --name and --profile default to what the host says of it; herdr says no profile, so name one there.
+agent rebind: moves an existing agent onto an observed instance (keeping its id, reports-to, tags, notes, artifacts,
+              grants and history); --takeover retires another live agent bound to that instance and keeps its contact.
 agent --expires: closes the agent's verified instance and retires it at expiry (where the host can close); none clears the date.
 sleep-after: a positive whole number with s, m, h or d (e.g. 90m); off stops future sleeping server-wide.
 agent --sleep-after: never opts out; default inherits the server setting. Server-wide off overrides all agents.
@@ -515,6 +518,20 @@ const COMMANDS = {
     const { values, positionals: [ref] } = parse(args, {}, 1);
     const r = await api('POST', `/v1/agents/${enc(ref)}/wake`, {});
     return values.json ? r : formatAgent(r.agent);
+  },
+
+  async 'agent rebind'(args) {
+    const { values, positionals: [ref] } = parse(args, {
+      node: str, instance: str, profile: str, name: str, takeover: { type: 'boolean' },
+    }, 1);
+    required(values, ['node', 'instance']);
+    const r = await api('POST', `/v1/agents/${enc(ref)}/rebind`, {
+      node: values.node, instance_id: values.instance,
+      ...(values.profile !== undefined && { profile: values.profile }),
+      ...(values.name !== undefined && { name: values.name }),
+      ...(values.takeover && { takeover: true }),
+    });
+    return values.json ? r : esc(`rebound ${r.agent.id} ${r.agent.name}`);
   },
 
   async adopt(args) {

@@ -44,6 +44,7 @@ function routes(model) {
     ['PATCH', '/v1/agents/:ref', ({ caller, params, body }) => model.updateAgent(caller, params.ref, body)],
     ['POST', '/v1/agents/:ref/retire', ({ caller, params }) => model.retireAgent(caller, params.ref)],
     ['POST', '/v1/agents/:ref/wake', ({ caller, params }) => model.wakeAgent(caller, params.ref)],
+    ['POST', '/v1/agents/:ref/rebind', ({ caller, params, body }) => model.rebindAgent(caller, params.ref, body)],
     ['GET', '/v1/agents/:ref/contact', ({ caller, params, query }) => model.contact(caller, params.ref, query.type || null)],
     ['POST', '/v1/agents/:ref/channels', ({ caller, params, body }) => model.addChannel(caller, params.ref, body), 201],
     ['PUT', '/v1/agents/:ref/channels/:id', ({ caller, params, body }) => model.updateChannel(caller, params.ref, params.id, body)],

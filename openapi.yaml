@@ -448,6 +448,38 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /v1/agents/{ref}/rebind:
+    parameters:
+      - $ref: '#/components/parameters/AgentRef'
+    post:
+      tags: [agents]
+      operationId: rebindAgent
+      summary: Rebind an existing agent to an observed instance (operator on the agent, plus placement on the target node)
+      description: |
+        Moves an existing live, awake agent onto an observed instance on any node (including a host whose `can`
+        lacks `launch`), keeping its id, space, reports_to, tags, notes, artifacts, expiration, flags, grants
+        and event history. Retired or asleep agents answer 409. Placement on `(agent.space_id, node)` is checked
+        before looking at the node's instances (403). If the instance is already bound to this agent on that node,
+        answers 200 without changes. If it is bound to a different live agent, answers 409 unless `takeover: true`
+        (which requires operator on that agent, refuses if it is asleep, retires it with `cause: rebound`,
+        `reason: taken_over`, `into: <agent id>`, and transfers its live observed channels on that node).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RebindRequest' }
+      responses:
+        '200':
+          description: The agent after rebinding.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
   /v1/agents/{ref}/contact:
     parameters:
       - $ref: '#/components/parameters/AgentRef'
@@ -1778,6 +1810,16 @@ components:
         name: { type: string, minLength: 1, maxLength: 64, description: 'Default: the instance''s name; required when it has none.' }
         profile: { type: string, minLength: 1, maxLength: 64, description: 'Default: the instance''s profile; required when its host says none (herdr).' }
         expires_at: { $ref: '#/components/schemas/AgentExpiration' }
+    RebindRequest:
+      type: object
+      additionalProperties: false
+      required: [node, instance_id]
+      properties:
+        node: { type: string, description: Target node id. }
+        instance_id: { type: string, minLength: 1, description: Observed instance id on the target node. }
+        profile: { type: string, minLength: 1, maxLength: 64, description: 'Default: the instance''s profile, else the agent''s existing profile if valid on the target node; ignored when the target host describes its agents and reports a profile.' }
+        name: { type: string, minLength: 1, maxLength: 64, description: 'Default: the agent''s existing name; ignored when the target host describes its agents (the instance''s name is used).' }
+        takeover: { type: boolean, default: false, description: 'Retire a different live agent bound to the instance (requires operator on it) and transfer its live observed channels on that node.' }
 
     # ---- channels
     ChannelType:
@@ -1935,7 +1977,7 @@ components:
         can:
           description: |
             What rostr can ask of the host: `launch` (start an agent; without it agents cannot be created on or
-            moved to the node, only adopted or registered from what it shows), `rename`, `relabel`, `close`
+            moved to the node with PATCH/PUT, only adopted, registered or rebound onto what it shows), `rename`, `relabel`, `close`
             (without it an expired agent is retired and its instance left as it is), `sleep`.
           type: array
           maxItems: 16
@@ -2081,6 +2123,20 @@ components:
               properties:
                 by: { const: node, description: The agent followed changes to its instance. }
                 changes: { $ref: '#/components/schemas/AgentEventChanges' }
+        - required: [type, data]
+          properties:
+            type: { const: agent_rebound }
+            data:
+              description: An existing agent was rebound to an observed instance (on the same node or another).
+              type: object
+              additionalProperties: false
+              required: [instance_id, old_node_id, old_instance_id, agent]
+              properties:
+                instance_id: { type: string, minLength: 1 }
+                old_node_id: { type: string }
+                old_instance_id: { type: [string, 'null'] }
+                took_over: { type: string, description: Agent id retired when taking over an already-bound instance. }
+                agent: { $ref: '#/components/schemas/EventAgent' }
         - required: [type, data]
           properties:
             type: { const: agent_retired }
@@ -2632,6 +2688,13 @@ components:
       description: A person's retirement has empty data. Only deadline cleanup records the exact expiry.
       oneOf:
         - $ref: '#/components/schemas/EmptyEventData'
+        - type: object
+          additionalProperties: false
+          required: [cause, reason, into]
+          properties:
+            cause: { const: rebound }
+            reason: { const: taken_over }
+            into: { type: string, description: Surviving agent id that took over the instance. }
         - type: object
           additionalProperties: false
           required: [by, cause, reason]

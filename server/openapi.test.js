@@ -75,8 +75,11 @@ test('event types select their payload, including retained rows and node results
   for (const [type, data] of [
     ['adopted', { ...instance, agent: snapshot, by: 'node', reason: 'seen' }],
     ['agent_restored', { ...instance, by: 'node', agent: snapshot }],
+    ['agent_rebound', { ...instance, old_node_id: 'node-old', old_instance_id: 'w0:p1', took_over: 'dup-agent', agent: snapshot }],
+    ['agent_rebound', { ...instance, old_node_id: 'node-old', old_instance_id: null, agent: snapshot }],
     ['agent_changed', { changes: { enabled: { old: 1, new: 0 }, notes: { old: '', new: 'Review' } } }],
     ['agent_retired', {}],
+    ['agent_retired', { cause: 'rebound', reason: 'taken_over', into: 'agent' }],
     ['agent_retired', { by: 'node', cause: 'owner', reason: 'worktree_removed', path: '/work' }],
     ['agent_retired', { ...instance, by: 'node', cause: 'program', reason: 'exited' }],
     ['status_changed', { ...instance, ...status }],
@@ -109,6 +112,8 @@ test('event types select their payload, including retained rows and node results
     ['agent_changed', { changes: { session_id: { old: null, new: 's1' } } }],
     ['agent_retired', { by: 'node', reason: 'closed', ...instance }],
     ['agent_retired', { by: 'node', cause: 'deadline', reason: 'exited', ...instance }],
+    ['agent_retired', { cause: 'rebound', reason: 'taken_over' }],
+    ['agent_rebound', { ...instance, old_node_id: 'node-old', agent: snapshot }],
     ['status_changed', status],
     ['status_changed', { ...instance, ...status, pane_id: 'w1:p1' }],
     ['status_changed', { ...instance, ...status, new: 'retired' }],
@@ -887,13 +892,25 @@ test('responses conform to openapi.yaml', async (t) => {
   await t3Report({ instances: [boundThread, { ...thread, id: 'thread-2', name: 'Another', session_id: 'thread-2', links: {} }] });
   const adoptedThread = (await expect(201, 'POST', '/v1/agents/adopt', { body: { node: laptop.id, instance_id: 'thread-2', space: 'work' } })).agent;
   assert.deepEqual([adoptedThread.name, adoptedThread.kind, adoptedThread.profile, adoptedThread.session_id], ['Another', 'gemini', 'gemini-work', 'thread-2']);
+  // rebinding an existing agent from herdr onto t3code (taking over adoptedThread), and back onto herdr
+  const reboundThread = (await expect(200, 'POST', '/v1/agents/{ref}/rebind', {
+    params: { ref: reviewer.id }, body: { node: laptop.id, instance_id: 'thread-2', takeover: true },
+  })).agent;
+  assert.deepEqual([reboundThread.id, reboundThread.node_id, reboundThread.name, reboundThread.kind], [reviewer.id, laptop.id, 'Another', 'gemini']);
+  await expect(200, 'POST', '/v1/agents/{ref}/rebind', {
+    params: { ref: reviewer.id }, body: { node: laptop.id, instance_id: 'thread-2' },
+  });
+  const backToHerdr = (await expect(200, 'POST', '/v1/agents/{ref}/rebind', {
+    params: { ref: reviewer.id }, body: { node: office.id, instance_id: 'w1:p1', profile: 'claude', name: 'reviewer' },
+  })).agent;
+  assert.deepEqual([backToHerdr.id, backToHerdr.node_id, backToHerdr.name, backToHerdr.profile], [reviewer.id, office.id, 'reviewer', 'claude']);
   t3.ws.close();
   await waitFor(() => !model.nodeRow(laptop.id).connected); // its node_disconnected is in the log before the page below is read
 
   // -- events: the page and the stream
   const page = await expect(200, 'GET', '/v1/events', { query: '?since=0&limit=1000' });
   const types = new Set(page.events.map((e) => e.type));
-  for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
+  for (const type of ['agent_created', 'adopted', 'agent_changed', 'agent_rebound', 'agent_retired', 'session_recorded', 'channel_added', 'channel_failed',
     'channel_attached', 'channel_removed', 'address_changed', 'status_changed', 'conflict', 'untracked_seen', 'launched', 'launch_refused',
     'node_enrolled', 'node_connected', 'grant_issued', 'grant_revoked', 'credential_revoked', 'principal_created', 'reports_to_changed',
     'schedule_created', 'schedule_changed', 'schedule_removed', 'inference_changed', 'expire_failed', 'sleep_after_changed', 'agent_restored']) assert.ok(types.has(type), type);

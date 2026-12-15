@@ -765,3 +765,23 @@ test('adopt sends the instance id; the old --pane flag and a missing --instance 
   assert.equal((await run(['adopt', '--node', 'n1', '--space', 'work', '--instance', 'thread-1'])).code, 0);
   assert.deepEqual(requests[1].body, { node: 'n1', instance_id: 'thread-1', space: 'work' });
 });
+
+test('agent rebind posts to /v1/agents/:ref/rebind with optional profile, name and takeover; missing flags are usage errors', async () => {
+  routes[`POST /v1/agents/${CIO}/rebind`] = [200, { agent: { id: CIO, name: 'Standing Thread', revision: 4 } }];
+  const r = await run(['agent', 'rebind', CIO, '--node', 'n2', '--instance', 'thread-1', '--takeover']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `rebound ${CIO} Standing Thread\n`);
+  assert.deepEqual(requests[0].body, { node: 'n2', instance_id: 'thread-1', takeover: true });
+
+  const full = await run(['agent', 'rebind', CIO, '--node', 'n1', '--instance', 'w2:p1', '--profile', 'claude', '--name', 'ops', '--json']);
+  assert.equal(full.code, 0, full.stderr);
+  assert.deepEqual(JSON.parse(full.stdout), { agent: { id: CIO, name: 'Standing Thread', revision: 4 } });
+  assert.deepEqual(requests[1].body, { node: 'n1', instance_id: 'w2:p1', profile: 'claude', name: 'ops' });
+
+  for (const bad of [
+    ['agent', 'rebind', '--node', 'n1', '--instance', 'w1:p1'],
+    ['agent', 'rebind', CIO, '--node', 'n1'],
+    ['agent', 'rebind', CIO, '--instance', 'w1:p1'],
+  ]) assert.equal((await run(bad)).code, 64, bad.join(' '));
+  assert.equal(requests.length, 2);
+});

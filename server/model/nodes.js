@@ -700,7 +700,7 @@ function nodesModel(ctx) {
     // This runs without a credential, so the log is read only where a rule needs it (a missing agent; a running
     // one with a channel not attached), newest event first, stopping at the first match.
     const missingSince = db.prepare(`SELECT at FROM events WHERE agent_id = ?
-      AND type IN ('agent_created', 'adopted', 'agent_changed', 'status_changed', 'woke') ORDER BY seq DESC LIMIT 1`);
+      AND type IN ('agent_created', 'adopted', 'agent_changed', 'agent_rebound', 'status_changed', 'woke') ORDER BY seq DESC LIMIT 1`);
     // When the agent's running instance last appeared.
     const runningSince = db.prepare(`SELECT at FROM events WHERE agent_id = ? AND type = 'status_changed'
       AND json_extract(data, '$.old') IN ('missing', 'exited', 'asleep') ORDER BY seq DESC LIMIT 1`);

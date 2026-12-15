@@ -7,7 +7,7 @@ The full contract is [`openapi.yaml`](../openapi.yaml) (OpenAPI 3.1), also serve
 |---|---|
 | `GET /v1/me`, `GET/POST /v1/spaces` | the caller; spaces |
 | `GET/PUT /v1/me/preferences/:app` | your own settings for one app |
-| `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name); `reports_to` is set on create, PUT or PATCH |
+| `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/:ref/rebind`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name); `reports_to` is set on create, PUT or PATCH; `rebind` moves an existing agent onto an observed instance |
 | `GET/PUT /v1/settings/sleep-after`, `POST /v1/agents/:ref/wake` | read or set the global sleep policy; wake one agent |
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
@@ -213,8 +213,19 @@ the node is away and null for unknown, unbound, exited or retired agents. Don't 
 
 **Last active.** Agent views carry `last_active_at`: now while the agent is `working`, else the time of its latest `status_changed` to or from `working`, `null` when none is left in the event log.
 
+**Rebinding across hosts.** `POST /v1/agents/:ref/rebind` (`rostr agent rebind <ref> --node <id> --instance <instance id>`)
+moves an existing live, awake agent onto any observed instance—including onto a host that cannot launch
+(such as T3 Code) and back onto a launching host—without losing its id, space, `reports_to`, tags, notes,
+artifacts, expiration, flags, grants or event history. The caller needs `operator` on the agent and placement
+on `(space, node)`. When the instance is already bound to another live agent (for example, auto-registered
+by `[register]`), pass `takeover: true` (`--takeover`; requires `operator` on the bound agent and refuses if
+it is asleep): rostr atomically retires the duplicate (`agent_retired`, `cause: "rebound"`, `reason: "taken_over"`,
+`into: <agent id>`), binds the surviving agent and transfers the duplicate's live observed channels on that node
+so `GET /v1/agents/:ref/contact` resolves immediately. Rebinding to the instance the agent already holds on that
+node is a 200 no-op. Both the old and new nodes receive updated desired state over WebSocket (`agent_rebound`).
+
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`
-(with `by: "node"` when a node made the agent follow its instance), `agent_retired`, `agent_restored`,
+(with `by: "node"` when a node made the agent follow its instance), `agent_rebound`, `agent_retired`, `agent_restored`,
 `reports_to_changed` with `{old, new}` principal ids and `by: "node"` when a node set it,
 `session_recorded`), channels (`channel_*`, `address_changed`; `address_changed`, `channel_attached`,
 `channel_detached` and `channel_failed` carry the channel's `label`), what nodes saw (`status_changed`,

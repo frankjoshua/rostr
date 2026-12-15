@@ -511,3 +511,45 @@ test('GET /v1/nodes shows the host and channel types of the last hello; no host 
     assert.equal((await shown())[s.office.id][0], null, JSON.stringify(host));
   }
 });
+
+test('rebinding an agent pushes updated desired frames to both old and new nodes (including takeover)', async (t) => {
+  const s = await start();
+  t.after(s.stop);
+  const a = (await s.call('POST', '/v1/agents', agentBody(s.office.id))).body.agent;
+  const office = connect(s.url, s.office.token);
+  const laptop = connect(s.url, s.laptop.token);
+  await Promise.all([office.opened, laptop.opened]);
+  office.hello();
+  laptop.hello({
+    host: { type: 't3code', id: 'env-1', can: [], describes: 'host', durable: true, reads: ['model'] },
+    channel_types: ['t3-thread'], profiles: [],
+  });
+  await Promise.all([office.next('desired'), laptop.next('desired')]);
+
+  // Report an observed thread on laptop, then adopt it as a duplicate agent with a live channel
+  laptop.send({
+    type: 'report', report_id: 1, revision: s.model.desiredFor(s.laptop.id).revision,
+    instances: [{ id: 'thread-1', workspace_label: 'app', cwd: '/a/app', kind: 'gemini', name: 'Thread One', profile: 'gemini-work', status: 'idle', session_id: 'thread-1', agent_id: null }],
+  });
+  await laptop.next('report_ack');
+  const dup = (await s.call('POST', '/v1/agents/adopt', { node: s.laptop.id, instance_id: 'thread-1', space: 'work' })).body.agent;
+  await laptop.next('desired');
+  laptop.send({
+    type: 'report', report_id: 2, revision: s.model.desiredFor(s.laptop.id).revision,
+    instances: [{ id: 'thread-1', workspace_label: 'app', cwd: '/a/app', kind: 'gemini', name: 'Thread One', profile: 'gemini-work', status: 'working', session_id: 'thread-1', agent_id: dup.id }],
+    channels: [{ agent_id: dup.id, type: 't3-thread', source: 'observed', config: { thread_id: 'thread-1' }, display: { text: 'thread-1' }, label: 'Thread One' }],
+  });
+  await Promise.all([laptop.next('report_ack'), laptop.next('desired')]);
+
+  // Rebind `a` from office (herdr) onto laptop (t3code) taking over `dup`
+  const res = await s.call('POST', `/v1/agents/${a.id}/rebind`, { node: s.laptop.id, instance_id: 'thread-1', takeover: true });
+  assert.equal(res.status, 200);
+  const [oldDesired, newDesired] = await Promise.all([office.next('desired'), laptop.next('desired')]);
+  assert.deepEqual(oldDesired.agents, []);
+  assert.deepEqual(newDesired.agents.map((x) => x.id), [a.id]);
+  assert.deepEqual(newDesired.bindings, { [a.id]: { instance_id: 'thread-1' } });
+  const contact = await s.call('GET', `/v1/agents/${a.id}/contact`);
+  assert.equal(contact.status, 200);
+  assert.equal(contact.body.channels[0].type, 't3-thread');
+  office.ws.close(); laptop.ws.close();
+});

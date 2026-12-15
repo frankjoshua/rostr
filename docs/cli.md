@@ -1,7 +1,7 @@
 # CLI
 
 `bin/rostr` is a thin client of the REST API: `me`, `get`, `contact`, `agents`, `usage`, `schedules`, `sleep-after`,
-`agent show|add|edit|retire|wake`, `schedule show|add|edit|rm`, `adopt`, `channel add|rm`, `space add`,
+`agent show|add|edit|retire|wake|rebind`, `schedule show|add|edit|rm`, `adopt`, `channel add|rm`, `space add`,
 `node add`, `principal add|tailscale`, `token create|rm`, `grant add|rm`.
 It takes `ROSTR_URL` and `ROSTR_TOKEN` from the environment; when `ROSTR_URL` is unset, from `KEY=VALUE` lines in
 `~/.config/rostr/cli.env` (`$XDG_CONFIG_HOME/rostr/cli.env`; only those two keys, quotes stripped, the
@@ -20,6 +20,9 @@ id; `none` clears it); `rostr agents` shows it in the REPORTS TO column, `rostr 
 `rostr sleep-after [duration|off]` reads or sets the global policy; `rostr agent edit <ref> --sleep-after
 <duration>|never|default` overrides it for one agent. `rostr agents --status asleep` finds sleepers; `rostr
 agent wake <ref>` wakes one without sending a message.
+`rostr agent rebind <ref> --node <id> --instance <instance id> [--profile <p>] [--name <n>] [--takeover]` moves an
+existing agent onto an observed instance on any host (keeping its id, reports-to, tags, notes, artifacts, grants and
+history); `--takeover` retires another live agent bound to that instance and transfers its observed contact channels.
 `rostr schedules` lists inventory; `rostr schedule show <id>` shows one record. `schedule add|edit --config '<json object>'`
 registers or updates rostr's record only, not a cron entry or timer, and `schedule rm <id>` removes only that
 record. See [Schedules](api.md#schedules).

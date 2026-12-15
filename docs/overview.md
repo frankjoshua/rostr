@@ -88,7 +88,7 @@ client has connected once.
 | `describes` | `rostr`: you name the agent, rostr names its pane | `host`: the agent follows its thread |
 | `durable` | `false`: herdr forgets a pane that is gone | `true`: T3 keeps the thread and says what became of it |
 | `reads` | `usage`, `model`, `effort` | `model` |
-| agents come from | the API, adoption, `[register]` | adoption, `[register]` |
+| agents come from | the API, adoption, `[register]`, rebind | adoption, `[register]`, rebind |
 | an agent ends when | you retire it, close its pane by hand, its program ends (`relaunch_on_exit` false) or its date passes | you retire it, or settle, archive or delete its thread; its date passes |
 | channels | `herdr-pane`, `buzz` | `t3-thread` |
 
@@ -120,8 +120,10 @@ instance, described by T3:
   `settled`, `archived` or `deleted`). Open a settled or archived thread again and it is the same agent again,
   with its id, history and everything rostr kept of it (`agent_restored`). An agent you retire in rostr leaves
   its thread alone, and that thread is not registered again while it stays open.
-- rostr starts nothing there: `POST /v1/agents` on such a node, and moving an agent to it, answer 409
-  `host_cannot_launch`. Agents come from `[register]` or `rostr adopt`. An expiration date retires the agent
-  and leaves its thread. There is no relaunch, sleep, session resume or usage metering.
+- rostr starts nothing there: `POST /v1/agents` on such a node, and moving an agent to it with `PATCH`/`PUT`, answer 409
+  `host_cannot_launch`. Agents come from `[register]`, `rostr adopt`, or `rostr agent rebind` (to move an existing
+  agent onto an observed thread without losing its id, metadata, grants or history; `--takeover` replaces an
+  auto-registered duplicate). An expiration date retires the agent and leaves its thread. There is no relaunch, sleep,
+  session resume or usage metering.
 - While T3 Code does not answer, the node reports nothing and decides nothing: it shows `stale` after 90 s and
   `offline` after 10 min, and its agents come back as they were when T3 does.
