@@ -1,10 +1,14 @@
 'use strict';
+const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto');
 const { fail } = require('./errors');
 
 const ROLES = new Set(['main', 'advisor', 'subagent', 'helper']);
 const TOKENS = ['input', 'output', 'cache_read', 'cache_write', 'reasoning'];
-// Grouping keys of GET /v1/usage and the column each groups by (u: the bucket, a: its agent).
-const BY = { agent: 'u.agent_id', space: 'a.space_id', node: 'u.node_id', role: 'u.role', name: 'u.name', model: 'u.model', hour: 'u.hour', session: 'u.session' };
+// Each grouping key's output columns in sort order. Names can tie; the ids break ties.
+const BY = {
+  agent: { agent: 'a.name', agent_id: 'u.agent_id' }, space: { space: 's.slug' }, node: { node: 'n.name', node_id: 'u.node_id' },
+  role: { role: 'u.role' }, name: { name: 'u.name' }, model: { model: 'u.model' }, hour: { hour: 'u.hour' }, session: { session: 'u.session' },
+};
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MAX_GROUPS = 10_000;
@@ -26,13 +30,6 @@ function usageItem(u) {
   const item = { agent_id: u.agent_id, session: u.session, role: u.role, name: u.name ?? '', model: u.model ?? '', hour: isoHour(ms), cost: u.cost ?? null };
   for (const k of TOKENS) item[k] = u[k];
   return item;
-}
-
-function compareKeys(a, b) {
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-  }
-  return 0;
 }
 
 // Token usage per agent (contract: usage tracking). The server stores the bucket totals nodes report and
@@ -93,50 +90,79 @@ function usageModel(ctx) {
     return ms;
   }
 
+  // A cursor may contain a session path: keep it out of URL logs. The key lives for one server run.
+  const cursorKey = randomBytes(32);
+  function encodeCursor(scope, position) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', cursorKey, iv);
+    cipher.setAAD(scope);
+    const data = cipher.update(JSON.stringify(position));
+    return Buffer.concat([iv, data, cipher.final(), cipher.getAuthTag()]).toString('base64url');
+  }
+
+  function decodeCursor(scope, cursor) {
+    const data = Buffer.from(cursor, 'base64url');
+    if (data.length <= 28 || data.toString('base64url') !== cursor) fail('bad_request', 'invalid usage cursor');
+    const cipher = createDecipheriv('aes-256-gcm', cursorKey, data.subarray(0, 12));
+    cipher.setAAD(scope);
+    cipher.setAuthTag(data.subarray(-16));
+    const text = cipher.update(data.subarray(12, -16));
+    try { cipher.final(); } catch { fail('bad_request', 'invalid usage cursor for this query'); }
+    return JSON.parse(text.toString());
+  }
+
   // Buckets whose hour starts in [from, to), summed per `by` keys, over agents the caller may see.
   function listUsage(caller, q = {}) {
-    const toMs = q.to ? isoParam(q.to, 'to') : clock();
-    const fromMs = q.from ? isoParam(q.from, 'from') : toMs - DAY_MS;
-    if (fromMs > toMs) fail('bad_request', 'from is after to');
+    const paged = q.limit != null;
+    const limit = paged ? Number(q.limit) : MAX_GROUPS;
+    if (paged && (!/^\d+$/.test(q.limit) || limit < 1 || limit > MAX_GROUPS)) fail('bad_request', `limit must be an integer from 1 to ${MAX_GROUPS}`);
+    if (q.cursor != null && !paged) fail('bad_request', 'cursor requires limit');
     const by = q.by == null ? ['agent'] : [...new Set(String(q.by).split(',').map((s) => s.trim()).filter(Boolean))];
     if (!by.length || by.some((k) => !Object.hasOwn(BY, k))) fail('bad_request', `by must be a comma list of ${Object.keys(BY).join(', ')}`);
     const spaceId = q.space ? m.spaceRow(q.space)?.id ?? fail('not_found', `unknown space ${q.space}`) : null;
     const agentId = q.agent ? m.resolveRef(caller, q.agent).id : null;
+    const node = q.node || null;
+    const scope = paged ? Buffer.from(JSON.stringify([caller.principal.id, by, spaceId, agentId, node])) : null;
+    const position = q.cursor == null ? null : decodeCursor(scope, q.cursor);
+    const toMs = q.to ? isoParam(q.to, 'to') : position?.toMs ?? clock();
+    const fromMs = q.from ? isoParam(q.from, 'from') : position?.fromMs ?? toMs - DAY_MS;
+    if (fromMs > toMs) fail('bad_request', 'from is after to');
+    if (position && (fromMs !== position.fromMs || toMs !== position.toMs)) fail('bad_request', 'usage cursor window changed');
+    const from = new Date(fromMs).toISOString();
+    const to = new Date(toMs).toISOString();
     // Only the buckets of agents the caller may see are summed, so hidden agents neither show nor count towards the cap.
     // `+u.agent_id` keeps the search on the hour index: the window, not an agent's whole history, bounds what is read.
-    const agents = new Map(db.prepare(`SELECT * FROM agents a WHERE (@space IS NULL OR a.space_id = @space) AND (@agent IS NULL OR a.id = @agent)
+    const agents = db.prepare(`SELECT * FROM agents a WHERE (@space IS NULL OR a.space_id = @space) AND (@agent IS NULL OR a.id = @agent)
       AND EXISTS (SELECT 1 FROM usage u WHERE u.agent_id = a.id)`).all({ space: spaceId, agent: agentId })
-      .filter((a) => m.canDo(caller, 'see', m.agentTarget(a))).map((a) => [a.id, a]));
-    const rows = db.prepare(`SELECT ${by.map((k, i) => `${BY[k]} k${i}`).join(', ')},
-      ${TOKENS.map((k) => `SUM(u.${k}) ${k}`).join(', ')}, TOTAL(u.cost) cost, SUM(u.cost IS NULL) unpriced
+      .filter((a) => m.canDo(caller, 'see', m.agentTarget(a))).map((a) => a.id);
+    // Seek on the exact GROUP BY tuple before summing. All columns are non-null, including '' for a missing label.
+    const columns = Object.assign({}, ...by.map((k) => BY[k]));
+    const keys = Object.keys(columns);
+    const order = Object.values(columns).join(', ');
+    const params = { from, to, agents: JSON.stringify(agents), node, count: limit + 1 };
+    if (position) keys.forEach((k, i) => { params[`after_${k}`] = position.after[i]; });
+    const rows = db.prepare(`SELECT ${keys.map((k) => `${columns[k]} AS ${k}`).join(', ')},
+      ${TOKENS.map((k) => `SUM(u.${k}) ${k}`).join(', ')}, TOTAL(u.cost) cost, MIN(u.cost IS NOT NULL) cost_complete
       FROM usage u JOIN agents a ON a.id = u.agent_id
+      ${by.includes('space') ? 'JOIN spaces s ON s.id = a.space_id' : ''}
+      ${by.includes('node') ? 'JOIN nodes n ON n.id = u.node_id' : ''}
       WHERE u.hour >= @from AND u.hour < @to AND +u.agent_id IN (SELECT value FROM json_each(@agents))
         AND (@node IS NULL OR u.node_id = @node OR u.node_id IN (SELECT id FROM nodes WHERE name = @node))
-      GROUP BY ${by.map((_, i) => `k${i}`).join(', ')} LIMIT ${MAX_GROUPS + 1}`)
-      .all({ from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), agents: JSON.stringify([...agents.keys()]), node: q.node || null });
-    // Its own code: the request is well formed, it only asks for more than one answer holds.
-    if (rows.length > MAX_GROUPS) {
-      fail('too_many_rows', `more than ${MAX_GROUPS} rows: narrow from and to, filter by space, agent or node, or group by fewer keys`, { limit: MAX_GROUPS });
+        ${position ? `AND (${order}) > (${keys.map((k) => `@after_${k}`).join(', ')})` : ''}
+      GROUP BY ${order} ORDER BY ${order} LIMIT @count`).all(params);
+    const page = { from, to, by, rows };
+    if (paged) page.next = null;
+    if (rows.length > limit) {
+      if (!paged) fail('too_many_rows', `more than ${MAX_GROUPS} rows: use limit to page, narrow from and to, filter by space, agent or node, or group by fewer keys`, { limit: MAX_GROUPS });
+      rows.pop();
+      page.next = encodeCursor(scope, { fromMs, toMs, after: keys.map((k) => rows.at(-1)[k]) });
     }
-    // Names for the ids the rows carry, read once for the page.
-    const named = (table, column) => new Map(db.prepare(`SELECT id, ${column} name FROM ${table}`).all().map((r) => [r.id, r.name]));
-    const spaces = by.includes('space') ? named('spaces', 'slug') : null;
-    const nodes = by.includes('node') ? named('nodes', 'name') : null;
-    const out = rows.map((r) => {
-      const keys = {};
-      const order = [];
-      by.forEach((k, i) => {
-        const v = r[`k${i}`];
-        if (k === 'agent') { keys.agent_id = v; keys.agent = agents.get(v).name; order.push(keys.agent, v); }
-        else if (k === 'space') { keys.space = spaces.get(v); order.push(keys.space); }
-        else if (k === 'node') { keys.node_id = v; keys.node = nodes.get(v); order.push(keys.node, v); }
-        else { keys[k] = v === '' ? null : v; order.push(v); }
-      });
-      const row = { ...keys };
-      for (const k of TOKENS) row[k] = r[k];
-      return { order, row: Object.assign(row, { cost: r.cost, cost_complete: !r.unpriced }) };
-    }).sort((x, y) => compareKeys(x.order, y.order)).map((g) => g.row);
-    return { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), by, rows: out };
+    for (const row of rows) {
+      if (row.name === '') row.name = null;
+      if (row.model === '') row.model = null;
+      row.cost_complete = !!row.cost_complete;
+    }
+    return page;
   }
 
   // Retention (ROSTR_USAGE_RETENTION_DAYS): drop buckets whose hour is older than `days`. Returns rows deleted.

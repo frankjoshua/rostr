@@ -63,6 +63,58 @@ test('hello: connected, versions, accepted space slugs stored as ids; disconnect
   assert.deepEqual(w.types().slice(-2), ['node_connected', 'node_disconnected']);
 });
 
+test('status_since follows the displayed status, independent of reads, edits, reconnects and event retention', () => {
+  const w = world();
+  const at = (ms) => { w.clock.ms = T0 + ms; };
+  const check = (status, ms) => {
+    const agent = w.model.getAgent(w.alice(), w.cio.id).agent;
+    assert.deepEqual([agent.status, agent.status_since], [status, new Date(T0 + ms).toISOString()]);
+    assert.equal(w.model.listAgents(w.alice(), { status }).agents[0].status_since, agent.status_since);
+  };
+  check('node_offline', 0);
+  at(100); w.hello();
+  check('missing', 100);
+  at(200); w.report();
+  at(300); w.report();
+  w.model.updateAgent(w.alice(), w.cio.id, { enabled: false, status_since: 'now', notes: 'review' });
+  w.model.nodeDisconnected(w.office.id);
+  at(400); w.hello();
+  w.model.pruneEvents(0);
+  check('working', 200);
+  at(500); w.report({ instances: [] });
+  check('disabled', 500);
+  at(600); w.model.updateAgent(w.alice(), w.cio.id, { enabled: true });
+  check('missing', 600);
+  at(601000);
+  check('node_offline', 600500);
+  at(602000); w.report({ instances: [] });
+  check('missing', 602000);
+  at(603000); w.model.retireAgent(w.alice(), w.cio.id);
+  check('retired', 603000);
+});
+
+test('current_session follows the binding, not old usage, a stale resume target or the wrong kind', () => {
+  const w = world();
+  w.hello();
+  const agent = () => w.model.getAgent(w.alice(), w.cio.id).agent;
+  const report = (fields, sessions = []) => w.report({ instances: [w.inst(fields)], sessions });
+  report({ usage_session: 'folder' });
+  assert.deepEqual([agent().current_session, agent().session_id, agent().inference], ['folder', null, null]);
+  assert.equal(w.model.desiredFor(w.office.id).agents[0].session_id, null);
+  report({ usage_session: 'other', session_id: 'fresh' }, [{ agent_id: w.cio.id, session_id: 'saved' }]);
+  assert.deepEqual([agent().current_session, agent().session_id], ['fresh', 'saved']);
+  report({});
+  assert.equal(agent().current_session, 'saved');
+  report({ kind: 'claude', session_id: 'wrong' });
+  assert.equal(agent().current_session, null);
+  report({ status: 'exited' });
+  assert.equal(agent().current_session, null);
+  w.report({ instances: [] });
+  assert.equal(agent().current_session, null);
+  report({ session_id: 'fresh' });
+  assert.equal(w.model.retireAgent(w.alice(), w.cio.id).agent.current_session, null);
+});
+
 test('desiredFor: contract row shape, live agents of this node only, bindings, revision', () => {
   const w = world();
   const other = w.model.createAgent(w.alice(), { space: 'personal', name: 'rover', kind: 'pi', node: w.laptop.id, profile: 'pi', cwd: '/r' }).agent;
@@ -334,17 +386,20 @@ test('wake requests only match their own current sleep; a wake restarts the idle
     { ...wake, reason: 'operator' }, { ...wake, asleep_at: new Date(T0).toISOString() },
   ] });
   assert.equal(w.agent().asleep_at, asleep_at);
+  assert.equal(w.agent().current_session, w.agent().session_id);
+  w.clock.ms += 100;
   const seq = w.seq();
   w.report({ instances: [w.idle({ status: 'asleep' })], wake_requests: [wake, wake] });
   const awake = w.agent();
   assert.deepEqual([awake.status, awake.asleep_at, awake.idle_since, awake.sleep_reason, awake.last_wake_at],
-    ['missing', null, null, null, new Date(T0 + 5000).toISOString()]);
+    ['missing', null, null, null, new Date(T0 + 5100).toISOString()]);
+  assert.equal(awake.status_since, awake.last_wake_at);
   assert.deepEqual(w.after(seq), [{ type: 'woke', data: { reason: 'input' } }]);
   w.bound();
-  w.clock.ms = T0 + 6999;
+  w.clock.ms = T0 + 7099;
   w.trySleep({ revision: awake.revision });
   assert.equal(w.agent().asleep_at, null);
-  w.clock.ms = T0 + 7000;
+  w.clock.ms = T0 + 7100;
   w.trySleep({ revision: awake.revision }, { wake_requests: [wake] });
   const sleptAgain = w.agent();
   assert.notEqual(sleptAgain.asleep_at, asleep_at);
@@ -876,10 +931,36 @@ test('events: order=desc reads newest first; next is the highest seq returned, o
   assert.deepEqual(page.events.map((e) => e.seq), [last, last - 1, last - 2]);
   assert.equal(page.next, last);
   assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'desc', since: last - 1 }).events.map((e) => e.seq), [last]);
-  assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'desc', since: last }), { events: [], next: last });
+  assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'desc', since: last }), { events: [], next: last, prev: null });
   assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'desc', agent: 'CIO' }).events.map((e) => e.type), ['agent_created']);
   assert.deepEqual(w.model.visibleEvents(w.alice(), { order: 'asc', limit: 1 }).events.map((e) => e.seq), [1]);
   assert.equal(codeOf(() => w.model.visibleEvents(w.alice(), { order: 'sideways' })), 'bad_request');
+});
+
+test('events: before steps over entirely hidden pages and excludes newer arrivals; both filters and since still apply', () => {
+  const w = world();
+  const viewer = w.person('v', [{ role: 'viewer', object_type: 'space', object: { space: 'personal' } }]).caller();
+  const since = w.seq();
+  const add = (space_id, agent_id = null) => w.model.tx(() => w.model.append({ type: 'agent_changed', actor_id: w.office.id, space_id, agent_id })).seq;
+  const visible = add(w.space.personal);
+  const older = add(w.space.work, w.cio.id);
+  add(w.space.work);
+  const last = add(w.space.work, w.cio.id);
+  const page = w.model.visibleEvents(viewer, { order: 'desc', since, limit: 3 });
+  assert.deepEqual(page, { events: [], next: last, prev: older });
+  add(w.space.personal);
+  const end = w.model.visibleEvents(viewer, { since, before: page.prev, limit: 1 });
+  assert.deepEqual(end.events.map((e) => e.seq), [visible]);
+  assert.equal(end.prev, null);
+  const filters = { agent: 'CIO', space: 'work', since, limit: 1 };
+  const first = w.model.visibleEvents(w.alice(), { ...filters, order: 'desc' });
+  assert.equal(first.prev, last);
+  const second = w.model.visibleEvents(w.alice(), { ...filters, before: first.prev });
+  assert.deepEqual(second.events.map((e) => e.seq), [older]);
+  assert.equal(second.prev, null);
+  for (const q of [{ before: '' }, { before: '-1' }, { before: '1.5' }, { before: '9007199254740992' }, { before: 3, order: 'asc' }]) {
+    assert.equal(codeOf(() => w.model.visibleEvents(w.alice(), q)), 'bad_request');
+  }
 });
 
 test('events: channel settings, addresses and attach reasons only to callers who may contact the agent; others get the bare event', () => {

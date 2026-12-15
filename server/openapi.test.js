@@ -61,6 +61,117 @@ test('every component schema compiles', () => {
   for (const name of Object.keys(SPEC.components.schemas)) assert.ok(ajv.getSchema(`${SPEC_ID}${schemaOf(name)}`), name);
 });
 
+test('event types select their payload, including retained rows and node results without detail', () => {
+  const at = '2026-10-06T12:00:00.000Z';
+  const envelope = { seq: 1, at, space_id: 'work', agent_id: 'agent', node_id: 'node', actor_id: 'node' };
+  const valid = (type, data, ids) => ajv.validate(`${SPEC_ID}${schemaOf('Event')}`, { ...envelope, ...ids, type, data });
+  const instance = { instance_id: 'w1:p1' };
+  const launch = { ...instance, workspace_id: 'w1', name: 'reviewer' };
+  const status = { old: 'missing', new: 'working' };
+  const agent = { id: 'agent', space_id: 'work', space_slug: 'work', name: 'reviewer', kind: 'omp', profile: 'omp', cwd: '/work',
+    workspace_label: null, session_id: 's1', resume: true, relaunch_on_exit: false, enabled: true, tags: [], revision: 2 };
+  const snapshot = { ...agent, reports_to: null, expires_at: null, sleep_after: null, asleep_at: null, idle_since: null,
+    sleep_reason: null, last_wake_at: null };
+  for (const [type, data] of [
+    ['adopted', { ...instance, agent: snapshot, by: 'node', reason: 'seen' }],
+    ['agent_restored', { ...instance, by: 'node', agent: snapshot }],
+    ['agent_changed', { changes: { enabled: { old: 1, new: 0 }, notes: { old: '', new: 'Review' } } }],
+    ['agent_retired', {}],
+    ['agent_retired', { by: 'node', cause: 'owner', reason: 'worktree_removed', path: '/work' }],
+    ['agent_retired', { ...instance, by: 'node', cause: 'program', reason: 'exited' }],
+    ['status_changed', { ...instance, ...status }],
+    ['status_changed', { ...instance, old: 'asleep', new: 'missing' }],
+    ['session_recorded', { old: null, new: 's1' }],
+    ['links_changed', { ...instance, old: {}, new: { web: 'https://example.net/work' } }],
+    ['tokens_changed', { ...instance, old: [{ source: 'workspace', name: 'branch', text: 'main' }], new: [] }],
+    ['launched', { ...launch, continued: true }],
+    ['launched', { ...launch, name: null, resume_failed: 's1' }],
+    ['resumed', { ...launch, session_changed: false }],
+    ['launch_failed', { instance_id: null, error: 'launch failed', retry_at: at }],
+    ['launch_refused', { reason: 'unknown_profile', profile: 'other' }],
+    ['renamed', { ...instance, name: 'reviewer-2', wanted: 'reviewer', reason: 'agent_name_taken' }],
+    ['relabeled', { workspace_id: 'w1', label: 'Review' }],
+    ['exited', instance],
+    ['expire_failed', {}],
+    ['adopted', { pane_id: 'w1:p1', agent: { ...agent, launcher: 'herdr' } }],
+    ['status_changed', { pane_id: 'w1:p1', ...status }],
+    ['agent_retired', { by: 'node', reason: 'expired', pane_id: null, expires_at: at }],
+    ['agent_retired', { by: 'node', reason: 'pane_closed', pane_id: 'w1:p1' }],
+    ['launched', { pane_id: 'w1:p1', workspace_id: 'w1', herdr_name: 'reviewer' }],
+    ['inference_changed', { pane_id: 'w1:p1', old: null, new: null }],
+    ['conflict', { agent_id: 'agent', pane_ids: ['w1:p1', 'w1:p2'] }],
+  ]) assert.equal(valid(type, data), true, `${type}: ${JSON.stringify(data)}`);
+
+  for (const [type, data] of [
+    ['adopted', { agent: snapshot }],
+    ['agent_restored', { ...instance, by: 'node', agent: { ...snapshot, reports_to: { id: 'manager' } } }],
+    ['agent_changed', { changes: { enabled: { old: true, new: false } } }],
+    ['agent_changed', { changes: { session_id: { old: null, new: 's1' } } }],
+    ['agent_retired', { by: 'node', reason: 'closed', ...instance }],
+    ['agent_retired', { by: 'node', cause: 'deadline', reason: 'exited', ...instance }],
+    ['status_changed', status],
+    ['status_changed', { ...instance, ...status, pane_id: 'w1:p1' }],
+    ['status_changed', { ...instance, ...status, new: 'retired' }],
+    ['status_changed', { ...instance, ...status, reason: 'unexpected' }],
+    ['session_recorded', { old: 's1', new: null }],
+    ['links_changed', { ...instance, old: {}, new: { web: 'file:///work' } }],
+    ['tokens_changed', { ...instance, old: [], new: ['main'] }],
+    ['launched', { ...launch, continued: 'yes' }],
+    ['launched', { ...launch, session_changed: true }],
+    ['resumed', { ...launch, continued: true }],
+    ['launch_failed', { ...instance, error: 'launch failed', retry_at: 30 }],
+    ['launch_refused', { reason: 'unknown_profile', profile: 3 }],
+    ['renamed', { ...instance, name: null }],
+    ['relabeled', { ...instance, label: 'Review' }],
+    ['exited', launch],
+    ['expire_failed', { ...instance, retry_at: at, error: 'failed' }],
+    ['credential_added', { credential_id: 'c', principal_id: 'p', provider: 'token', scope: null, token: 'secret' }],
+    ['woke', { reason: 'idle 3h' }],
+    ['unknown_event', {}],
+  ]) assert.equal(valid(type, data), false, `${type}: ${JSON.stringify(data)}`);
+
+  const node = { agent_id: null, space_id: null };
+  const connected = { versions: { node: '1.0' }, last_revision: null };
+  assert.equal(valid('node_connected', connected, node), true);
+  assert.equal(valid('node_connected', { ...connected, versions: { node: 1 } }, node), false);
+  assert.equal(valid('node_connected', { ...connected, last_revision: '3' }, node), false);
+  for (const type of ['node_disconnected', 'node_stale', 'node_offline']) {
+    assert.equal(valid(type, {}, node), true);
+    assert.equal(valid(type, connected, node), false);
+  }
+});
+
+test('channel events allow full and reduced data but not partial settings or other transitions', () => {
+  const envelope = { seq: 1, at: '2026-10-06T12:00:00.000Z', space_id: 'work', agent_id: 'agent', node_id: 'node', actor_id: 'node' };
+  const valid = (type, data) => ajv.validate(`${SPEC_ID}${schemaOf('Event')}`, { ...envelope, type, data });
+  const channel = { channel_id: 'c', type: 'chat' };
+  const settings = { type: 'chat', config: { room: 'reviews' }, ord: 0 };
+  const address = { ...channel, label: 'Review' };
+  const state = { ...address, from: 'pending', to: 'failed' };
+  for (const [type, reduced, privateFields] of [
+    ['channel_added', { ...channel, by: 'hand' }, { config: settings.config, ord: 0 }],
+    ['channel_changed', { channel_id: 'c' }, { old: settings, new: { ...settings, ord: 3 } }],
+    ['channel_removed', channel, { config: settings.config }],
+    ['channel_gone', channel, { config: settings.config }],
+    ['address_changed', address, { old: null, new: settings.config }],
+    ['channel_failed', state, { reason: 'unreachable' }],
+    ['channel_attached', { ...state, from: 'failed', to: 'attached' }, { reason: null }],
+    ['channel_detached', { ...state, from: 'attached', to: 'detached', label: null }, { reason: null }],
+  ]) {
+    assert.equal(valid(type, reduced), true, type);
+    assert.equal(valid(type, { ...reduced, ...privateFields }), true, type);
+    assert.equal(valid(type, { ...reduced, display: {} }), false, type);
+  }
+  assert.equal(valid('address_changed', { ...address, new: settings.config }), false);
+  assert.equal(valid('address_changed', { ...address, old: {}, new: null }), false);
+  assert.equal(valid('channel_added', { ...channel, ord: 0 }), false);
+  assert.equal(valid('channel_changed', { channel_id: 'c', old: settings, new: channel }), false);
+  assert.equal(valid('channel_failed', { ...state, to: 'attached' }), false);
+  assert.equal(valid('channel_failed', { ...state, label: 1 }), false);
+  assert.equal(valid('channel_failed', { ...state, reason: {} }), false);
+  assert.equal(valid('channel_gone', { ...channel, agent_id: 'agent', config: settings.config }), true);
+});
+
 test('schedule request and event schemas reject unknown states, executable fields and unsafe event payloads', () => {
   const valid = (schema, body) => ajv.validate(`${SPEC_ID}${schemaOf(schema)}`, body);
   const request = { space: 'work', name: 'Reviews', source: { kind: 'custom-source', key: 'job', location: { kind: 'unknown' } } };
@@ -306,6 +417,17 @@ test('responses conform to openapi.yaml', async (t) => {
   const asCarolTs = { token: null, headers: { 'tailscale-user-login': 'carol@example.net' } };
   const carolMe = await expect(200, 'GET', '/v1/me', { ...asCarolTs, on: tailnetBase });
   assert.deepEqual([carolMe.principal.id, carolMe.tailscale_login], [carol.principal.id, 'carol@example.net']);
+  const prefsPath = '/v1/me/preferences/{app}';
+  const prefs = { params: { app: 'dashboard' }, ...asCarol };
+  await expect(404, 'GET', prefsPath, prefs);
+  await expect(400, 'PUT', prefsPath, { ...prefs, body: { value: null } });
+  const savedPrefs = await expect(200, 'PUT', prefsPath, { ...prefs, body: { value: { badges: ['working'] } } });
+  assert.deepEqual(await expect(200, 'GET', prefsPath, { ...prefs, ...asCarolTs, on: tailnetBase }), savedPrefs);
+  const updatePrefs = { ...prefs, headers: { 'if-match': `"${savedPrefs.revision}"` }, body: { value: {} } };
+  const newPrefs = await expect(200, 'PUT', prefsPath, updatePrefs);
+  const conflictPrefs = await expect(409, 'PUT', prefsPath, updatePrefs);
+  assert.equal(conflictPrefs.revision, newPrefs.revision);
+  assert.deepEqual(conflictPrefs.value, newPrefs.value);
   await expect(401, 'GET', '/v1/me', asCarolTs);                                                           // the main port ignores it
   assert.equal((await expect(200, 'GET', '/v1/me', { on: tailnetBase })).principal.id, boot.principal_id); // a token still wins there
   const formPost = await fetch(`${tailnetBase}/v1/tokens`, { method: 'POST', body: '{}', headers: { 'content-type': 'text/plain', ...asCarolTs.headers } });
@@ -387,6 +509,9 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.deepEqual([detail.links, listed.agents[0].links], [{ web }, { web }]);
   assert.deepEqual([detail.tokens, listed.agents[0].tokens], [tokens, tokens]);
   assert.deepEqual([detail.inference, listed.agents[0].inference], [inference, inference]);
+  assert.deepEqual([detail.current_session, listed.agents[0].current_session], ['S1', 'S1']);
+  assert.equal(detail.status_since, listed.agents[0].status_since);
+  assert.equal(ajv.validate(`${SPEC_ID}${schemaOf('AgentView')}`, { ...detail, status_since: 'yesterday' }), false);
   const twinView = (await expect(200, 'GET', '/v1/agents/{ref}', { params: { ref: twin.id } })).agent;
   assert.deepEqual([twinView.links, twinView.tokens], [{}, []]); // no bound pane
   assert.equal(twinView.inference, null);
@@ -576,7 +701,15 @@ test('responses conform to openapi.yaml', async (t) => {
   const usageFrame = JSON.parse(frameData);
   validate(schemaOf('UsageFrame'), usageFrame, 'GET /v1/stream usage frame');
   assert.deepEqual(usageFrame.agents.map((a) => [a.agent_id, a.input, a.cost]), [[reviewer.id, 2 * 19728, 0.217]]);
-  const usageAll = await expect(200, 'GET', '/v1/usage', { query: `?by=agent,space,node,role,name,model,hour,session&space=work&agent=reviewer&node=workstation&from=${hour}` });
+  const usageQuery = `?by=agent,space,node,role,name,model,hour,session&space=work&agent=reviewer&node=workstation&from=${hour}`;
+  const usageAll = await expect(200, 'GET', '/v1/usage', { query: usageQuery });
+  const usageFirst = await expect(200, 'GET', '/v1/usage', { query: `${usageQuery}&limit=1` });
+  const usageLast = await expect(200, 'GET', '/v1/usage', { query: `${usageQuery}&limit=1&cursor=${usageFirst.next}` });
+  assert.deepEqual([...usageFirst.rows, ...usageLast.rows], usageAll.rows);
+  assert.equal(usageLast.next, null);
+  await expect(400, 'GET', '/v1/usage', { query: '?limit=10001' });
+  await expect(400, 'GET', '/v1/usage', { query: '?limit=1&cursor=invalid' });
+  await expect(401, 'GET', '/v1/usage', { query: `${usageQuery}&limit=1&cursor=${usageFirst.next}`, token: null });
   assert.deepEqual(usageAll.rows.map((r) => [r.role, r.name, r.model, r.cost_complete]), [['main', null, 'claude-sonnet-5-5', true], ['subagent', 'Explore', 'claude-haiku-5', false]]);
   assert.deepEqual((await expect(200, 'GET', '/v1/usage')).rows.map((r) => [r.agent, r.input, r.cost, r.cost_complete]), [['reviewer', 2 * 19728, 0.217, false]]);
   await expect(400, 'GET', '/v1/usage', { query: '?by=colour' });
@@ -589,6 +722,13 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal((await node.next('report_ack')).report_id, 900);
   const tooMany = await expect(400, 'GET', '/v1/usage', { query: `?by=session&from=${earlier}` });
   assert.deepEqual([tooMany.error, tooMany.limit], ['too_many_rows', 10_000]);
+  const singleHour = `?by=session&from=${earlier}&to=${hour}&limit=10000`;
+  const full = await expect(200, 'GET', '/v1/usage', { query: singleHour });
+  assert.equal(full.rows.length, 10_000);
+  const rest = await expect(200, 'GET', '/v1/usage', { query: `${singleHour}&cursor=${full.next}` });
+  assert.deepEqual(rest.rows.map((r) => r.session), ['/s/9999.jsonl']);
+  assert.equal(rest.next, null);
+  assert.equal(new Set([...full.rows.map((r) => r.session), rest.rows[0].session]).size, 10_001);
 
   // -- registered agents: a report registers an untracked worktree pane (reporting to reviewer) and one in a plain folder (no
   // manager), links `other`, then retires the worker (worktree removed) and the other one (pane closed by hand)
@@ -764,6 +904,10 @@ test('responses conform to openapi.yaml', async (t) => {
   const newest = await expect(200, 'GET', '/v1/events', { query: '?order=desc&limit=3' });
   assert.deepEqual(newest.events.map((e) => e.seq), page.events.slice(-3).reverse().map((e) => e.seq));
   assert.equal(newest.next, page.next);
+  assert.equal(newest.prev, newest.events.at(-1).seq);
+  const previous = await expect(200, 'GET', '/v1/events', { query: `?before=${newest.prev}&limit=3` });
+  assert.deepEqual(previous.events.map((e) => e.seq), page.events.slice(-6, -3).reverse().map((e) => e.seq));
+  await expect(400, 'GET', '/v1/events', { query: '?before=nope' });
   assert.equal((await expect(200, 'GET', '/v1/events', { query: '?limit=-1' })).events.length, 1);
   await expect(400, 'GET', '/v1/events', { query: '?order=sideways' });
   await expect(400, 'GET', '/v1/stream', { query: '?since=abc' });

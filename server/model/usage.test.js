@@ -87,6 +87,64 @@ test('listUsage sums buckets by the requested keys, in [from, to); default by ag
   assert.deepEqual(w.model.listUsage(w.alice(), { node: w.laptop.id }).rows, []);
 });
 
+test('usage pages keep the first window and order across tied names, missing labels and changing page sizes', () => {
+  const w = world();
+  const other = w.model.createAgent(w.alice(), { space: 'personal', name: 'CIO', node: w.office.id, cwd: '/other', kind: 'omp', profile: 'omp' }).agent;
+  w.report([w.u({ model: null }), w.u({ agent_id: other.id, model: null }), w.u(), w.u({ hour: hour(-2), cost: null }),
+    w.u({ name: 'Explore' }), w.u({ agent_id: w.scribe.id }), w.u({ hour: hour(0), name: 'later' })]);
+  const query = { by: 'name,model,agent' };
+  const list = (q) => w.model.listUsage(w.alice(), { ...query, ...q });
+  const all = list({});
+  assert.equal(Object.hasOwn(all, 'next'), false);
+  const first = list({ limit: 1 });
+  assert.equal(typeof first.next, 'string');
+  w.clock.ms += 2 * HOUR;
+  const second = list({ limit: 2, cursor: first.next });
+  assert.equal(typeof second.next, 'string');
+  const last = list({ limit: 2, cursor: second.next });
+  assert.equal(last.next, null);
+  assert.deepEqual([last.from, last.to], [all.from, all.to]);
+  const rows = [...first.rows, ...second.rows, ...last.rows];
+  assert.deepEqual(rows, all.rows);
+  assert.deepEqual(rows.slice(0, 2).map((r) => r.agent_id), [other.id, w.cio.id].sort());
+  assert.deepEqual(rows.map((r) => [r.name, r.model, r.input, r.cost_complete]), [
+    [null, null, 100, true], [null, null, 100, true], [null, 'sonnet', 200, false], [null, 'sonnet', 100, true], ['Explore', 'sonnet', 100, true],
+  ]);
+});
+
+test('usage cursors reject malformed values, changed queries and other principals; grants are checked anew', () => {
+  const w = world();
+  w.report([w.u(), w.u({ agent_id: w.scribe.id })]);
+  const bob = w.person('bob', [{ role: 'viewer', object_type: 'space', object: { space: 'work' } }]);
+  const { grant } = w.model.issueGrant(w.alice(), { subject_type: 'principal', subject: { principal: bob.id },
+    role: 'viewer', object_type: 'space', object: { space: 'personal' } });
+  const list = (q) => w.model.listUsage(bob.caller(), q);
+  const { next: cursor } = list({ limit: 1 });
+  assert.deepEqual(list({ limit: 1, cursor }).rows.map((r) => r.agent), ['scribe']);
+  for (const limit of ['', '1.5', 'NaN', '1e3', 0, -1, 10_001]) assert.equal(codeOf(() => list({ limit })), 'bad_request');
+  assert.equal(codeOf(() => list({ cursor })), 'bad_request');
+  for (const change of [{ cursor: '' }, { cursor: 'not-valid' }, { cursor: cursor.slice(1) }, { cursor: `${cursor}!` },
+    { by: 'model' }, { space: 'personal' }, { agent: 'CIO' }, { node: 'laptop' }, { from: hour(-1) }, { to: hour(1) }]) {
+    assert.equal(codeOf(() => list({ limit: 1, cursor, ...change })), 'bad_request');
+  }
+  assert.equal(codeOf(() => w.model.listUsage(w.alice(), { limit: 1, cursor })), 'bad_request');
+  w.model.revokeGrant(w.alice(), grant.id);
+  assert.deepEqual(list({ limit: 1, cursor }).rows, []);
+});
+
+test('usage pages keep space and reporting node filters even when those keys are not in the grouping', () => {
+  const w = world();
+  w.report([w.u({ session: 'a' }), w.u({ session: 'c' }), w.u({ agent_id: w.scribe.id, session: 'b' })]);
+  w.report([w.u({ agent_id: w.rover.id, session: 'd' })], w.laptop.id);
+  for (const [filter, expected] of [[{ space: 'work' }, ['c']], [{ node: 'workstation' }, ['b', 'c']], [{ agent: 'CIO' }, ['c']]]) {
+    const query = { ...filter, by: 'session', limit: 1 };
+    const { next } = w.model.listUsage(w.alice(), query);
+    const page = w.model.listUsage(w.alice(), { ...query, limit: 10, cursor: next });
+    assert.deepEqual(page.rows.map((r) => r.session), expected);
+    assert.equal(page.next, null);
+  }
+});
+
 test('listUsage rejects a bad window or grouping; unknown space and agent are not_found', () => {
   const w = world();
   const a = w.alice();

@@ -18,5 +18,6 @@ online every rule applies to it as usual.
 `rostr_conflicts`, `rostr_untracked`, `rostr_channels`, `rostr_usage_tokens_total{space,agent,role,type}` and
 `rostr_usage_cost_usd_total{space,agent,role}` (over the retained usage buckets; read at most once a minute, so
 up to a minute old) in Prometheus text format. Both endpoints are unauthenticated: expose them only where your
-monitoring needs them. `GET /v1/usage` returns at most 10000 rows (a 400 with the error `too_many_rows` beyond that: narrow the
-window, filter, or group by fewer keys).
+monitoring needs them. `GET /v1/usage` returns at most 10000 rows per page. Without `limit`, a larger
+result gives HTTP 400 `too_many_rows`. Set `limit` and pass `next` back as `cursor` to [page through
+the results](api.md), or narrow the window, filter, or group by fewer keys.

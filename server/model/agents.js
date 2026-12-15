@@ -40,6 +40,22 @@ function agentStatus(row, state, instance) {
   return row.enabled ? 'missing' : 'disabled';
 }
 
+function statusSince(row, node, status) {
+  if (status === 'retired') return row.retired_at;
+  const since = row.status_since ?? row.created_at;
+  // Going offline is a clock threshold, not the time a sweep or a reader happens to notice it.
+  if (status !== 'node_offline' || !node.last_seen_at) return since;
+  const offline = new Date(Date.parse(node.last_seen_at) + STALE_MS).toISOString();
+  return offline > since ? offline : since;
+}
+
+function currentSession(row, instance) {
+  if (row.retired_at || instance?.status === 'exited') return null;
+  if (row.asleep_at && (!instance || instance.status === 'asleep')) return row.session_id;
+  if (instance?.kind !== row.kind) return null;
+  return instance.session_id ?? instance.usage_session ?? row.session_id;
+}
+
 // What an agent's instance says of it on a host that describes its agents (a hello's host.describes 'host').
 const DESCRIBED = ['name', 'kind', 'cwd', 'profile', 'workspace_label'];
 
@@ -47,7 +63,7 @@ const DESCRIBED = ['name', 'kind', 'cwd', 'profile', 'workspace_label'];
 const REQUIRED = ['space', 'name', 'kind', 'node', 'profile', 'cwd'];
 const DEFAULTS = { workspace_label: null, expires_at: null, sleep_after: null, enabled: 1, resume: 1, relaunch_on_exit: 1, tags: '[]', artifacts: '[]', notes: '' };
 const READ_ONLY = new Set(['id', 'space_slug', 'node_name', 'session_id', 'revision', 'principal_id',
-  'created_at', 'retired_at', 'status', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at',
+  'created_at', 'retired_at', 'status', 'status_since', 'current_session', 'node_state', 'channels', 'links', 'tokens', 'inference', 'last_active_at',
   'asleep_at', 'idle_since', 'sleep_reason', 'last_wake_at']);
 const ALIASES = { space_id: 'space', node_id: 'node' };
 
@@ -57,6 +73,8 @@ function agentsModel(ctx) {
   const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id) || null;
   const visible = (caller, row) => m.canDo(caller, 'see', m.agentTarget(row));
   const nextRevision = () => db.prepare('SELECT COALESCE(MAX(revision), 0) + 1 r FROM agents').get().r;
+  const setSince = db.prepare('UPDATE agents SET status_since = ? WHERE id = ?');
+  const markStatus = (id, at) => setSince.run(at, id);
   const boundInstance = (row) => db.prepare('SELECT * FROM instances WHERE agent_id = ? AND node_id = ? ORDER BY observed_at DESC LIMIT 1')
     .get(row.id, row.node_id) || null;
   // A node's host as its last hello described it, and what follows from it. A node whose client never connected
@@ -137,7 +155,8 @@ function agentsModel(ctx) {
     return {
       ...desiredRow(row), reports_to: reportsToView(caller, row.reports_to), node_id: row.node_id, node_name: node.name,
       notes: row.notes, principal_id: row.principal_id, created_at: row.created_at, retired_at: row.retired_at,
-      status, node_state: state, channels, links: parse(instance?.links) ?? {},
+      status, status_since: statusSince(row, node, status), current_session: currentSession(row, instance),
+      node_state: state, channels, links: parse(instance?.links) ?? {},
       tokens: parse(instance?.tokens) ?? [], last_active_at: status === 'working' ? at : worked,
       inference: instance?.session_id && instance.session_id === row.session_id && instance.kind === row.kind
         ? parse(instance.inference) : null,
@@ -371,7 +390,11 @@ function agentsModel(ctx) {
       if (Object.keys(fields).length) {
         const sets = Object.keys(fields).map((k) => `${k} = @${k}`).join(', ');
         db.prepare(`UPDATE agents SET ${sets}, revision = @revision WHERE id = @id`).run({ ...next, revision: nextRevision() });
-        m.append({ type: 'agent_changed', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: row.id, data: { changes: fields } });
+        const event = m.append({ type: 'agent_changed', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: row.id, data: { changes: fields } });
+        if (fields.node_id || fields.enabled) {
+          const statusOf = (a) => agentStatus(a, nodeState(m.nodeRow(a.node_id), clock()), boundInstance(a));
+          if (statusOf(row) !== statusOf(next)) markStatus(row.id, event.at);
+        }
       }
       if (reportsTo) setReportsTo(agentRow(row.id), reportsTo.new, callerId(caller));
       return agentRow(row.id);
@@ -389,7 +412,8 @@ function agentsModel(ctx) {
   function wakeRow(row, actorId, reason) {
     db.prepare(`UPDATE agents SET asleep_at = NULL, idle_since = NULL, sleep_reason = NULL, sleep_uid = NULL,
       last_wake_at = ?, revision = ? WHERE id = ?`).run(now(), nextRevision(), row.id);
-    m.append({ type: 'woke', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { reason } });
+    const event = m.append({ type: 'woke', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id, data: { reason } });
+    if (agentStatus(row, nodeState(m.nodeRow(row.node_id), clock()), boundInstance(row)) === 'asleep') markStatus(row.id, event.at);
     return agentRow(row.id);
   }
 
@@ -425,8 +449,12 @@ function agentsModel(ctx) {
   // An agent that is bound as it is made (adopted, registered, restored) gained its instance like one whose
   // instance turns up in a report, and the report that follows sees no change: its first status is written here,
   // so the log says since when it runs for everyone who reads that there (last_active_at, /health, clients).
-  const appeared = (agent, inst, actorId) => m.append({ type: 'status_changed', actor_id: actorId, space_id: agent.space_id, node_id: agent.node_id,
-    agent_id: agent.id, data: { old: 'missing', new: inst.status || 'unknown', instance_id: inst.id } });
+  function appeared(agent, inst, actorId) {
+    const event = m.append({ type: 'status_changed', actor_id: actorId, space_id: agent.space_id, node_id: agent.node_id,
+      agent_id: agent.id, data: { old: 'missing', new: inst.status || 'unknown', instance_id: inst.id } });
+    markStatus(agent.id, event.at);
+    agent.status_since = event.at;
+  }
 
   // Inside tx(): an agent its host ended, back under the same id because the host shows its instance again.
   function restoreRow(row, inst, actorId) {
@@ -539,7 +567,7 @@ function agentsModel(ctx) {
   }
 
   return {
-    agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, boundInstance, resolveRef, listAgents, getAgent,
+    agentRow, desiredRow, desiredChannels, channelEntries, nextRevision, markStatus, boundInstance, resolveRef, listAgents, getAgent,
     createAgent, updateAgent, retireAgent, wakeAgent, adoptAgent, addChannel, updateChannel, removeChannel,
     normalize, adoptInstance, observedLabel, retireRow, wakeRow, reportsLoop, setReportsTo, describeRow, restoreRow,
     hostOf, launches, describesItself,

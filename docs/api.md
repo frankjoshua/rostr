@@ -6,6 +6,7 @@ The full contract is [`openapi.yaml`](../openapi.yaml) (OpenAPI 3.1), also serve
 | | |
 |---|---|
 | `GET /v1/me`, `GET/POST /v1/spaces` | the caller; spaces |
+| `GET/PUT /v1/me/preferences/:app` | your own settings for one app |
 | `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name); `reports_to` is set on create, PUT or PATCH |
 | `GET/PUT /v1/settings/sleep-after`, `POST /v1/agents/:ref/wake` | read or set the global sleep policy; wake one agent |
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
@@ -13,10 +14,22 @@ The full contract is [`openapi.yaml`](../openapi.yaml) (OpenAPI 3.1), also serve
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers, each with its `host` (what it serves and what rostr can do there, see [Hosts](overview.md#hosts)); enrolment returns the node token once |
 | `GET/POST /v1/schedules`, `GET/PATCH/DELETE /v1/schedules/:id` | independent schedule inventory; registry writes only, never native scheduler control |
 | `POST /v1/principals`, `PUT/DELETE /v1/principals/:id/tailscale`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, Tailscale logins, tokens, grants |
-| `GET /v1/events[?since=&space=&agent=&limit=&order=desc]`, `GET /v1/stream[?since=]` | the event log (oldest first from `since`; `order=desc`: newest first); Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
-| `GET /v1/usage[?from=&to=&space=&agent=&node=&by=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
+| `GET /v1/events[?since=&before=&space=&agent=&limit=&order=desc]`, `GET /v1/stream[?since=]` | the event log (oldest first from `since`; `order=desc`: newest first); Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
+| `GET /v1/usage[?from=&to=&space=&agent=&node=&by=&limit=&cursor=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
 | `GET /v1/node` | the nodes' WebSocket (node tokens only) |
 | `GET /health`, `GET /metrics`, `GET /`, `GET /openapi.yaml` | health, Prometheus metrics, status page, this contract (no token) |
+
+**Your preferences.** `GET /v1/me/preferences/dashboard` returns `{revision, updated_at, value}` or 404
+if you have not saved anything yet. Replace `dashboard` with an app name matching `^[a-z][a-z0-9_-]{0,31}$`.
+Even a viewer can save their own preferences. All sign-ins and tokens for one principal share its settings,
+so use separate principals for separate people. No preference changes appear in the event log.
+
+`PUT` to the same URL with `{"value":{"theme":"dark"}}` saves the whole document. `value` is an opaque
+object, at most 64 KiB as compact UTF-8 JSON. Omit `If-Match` to create it (revision 1). To replace it,
+send the revision you read, e.g. `If-Match: 1` (also accepts `"1"`). Each save returns the document with
+its new revision and UTC update time. If another device saved first, the server returns 409 with the
+current `revision`, `updated_at` and `value` alongside `error` and `detail`. Merge or ask the user before
+writing with that revision. An update with `If-Match` on a document that does not exist returns 404.
 
 **Reports to.** Each agent may name one agent or person it reports to, in any space. It only describes;
 it grants nothing. Setting it needs `operator` on the agent and a target you can see: a live agent that
@@ -159,6 +172,17 @@ the inference payload. `inference_changed` reports semantic changes; timestamps 
 The dashboard refreshes on those events and normal polling. Inference is observed state, not a writable
 agent setting, and never appears in node desired state.
 
+**Usage.** `GET /v1/usage` sums hourly buckets in `[from, to)` for agents you can see, including retired
+ones. Group by any comma list of `agent`, `space`, `node`, `role`, `name`, `model`, `hour` and `session`.
+Without `limit` you get all groups or HTTP 400 `too_many_rows` if more than 10000 match.
+
+To page through even a single busy hour, start with e.g. `GET /v1/usage?by=agent,session&limit=1000`.
+Repeat the query with `cursor` set to the last response's `next` until `next` is null. Keep the same
+filters and grouping; `limit` (1–10000) is required on each page but may change. Pages use the first
+page's time window even when you omit `from` and `to`. This is not a snapshot: usage and access can
+change between reads. A cursor is valid only for that principal and query until the server restarts;
+on an invalid cursor (400 `bad_request`), start again from the first page.
+
 **Artifacts.** Agent views carry `artifacts`: an ordered list of `{url, metadata}` records, default `[]`.
 Each `url` is an absolute http(s) URL of at most 2048 characters. `metadata` is a free-form JSON object;
 omitted metadata becomes `{}`. Nested objects, arrays and any metadata keys are kept as supplied.
@@ -174,6 +198,18 @@ rostr agent edit reviewer --artifacts '[{"url":"https://example.net/artifacts/re
 rostr agent show reviewer --json
 rostr agent edit reviewer --artifacts '[]'
 ```
+
+**Current status.** `status_since` is when the displayed `status` began, in server time. It survives
+event pruning. On upgrade rostr uses retained transitions, falling back to creation when none is known.
+`node_offline` starts at the ten-minute silence threshold, not when the next check happens. Coming back
+starts a new interval; a brief disconnect that never went offline does not.
+
+**Current session.** Match `current_session` and the agent id against `session` and `agent_id` from
+`GET /v1/usage?by=agent,session`. Use the bound instance's session even before it is recorded for resume.
+Without a reference, an updated node can report the session its usage reader located by folder, even
+when no new usage arrived. This never sets `session_id` (the saved resume reference) or inference.
+The saved session is used when the reader uses it or the agent sleeps. The result is last-known while
+the node is away and null for unknown, unbound, exited or retired agents. Don't infer it from billing hours.
 
 **Last active.** Agent views carry `last_active_at`: now while the agent is `working`, else the time of its latest `status_changed` to or from `working`, `null` when none is left in the event log.
 
@@ -197,8 +233,11 @@ is the place an agent runs in on its computer: in herdr a pane and `instance_id`
 and its thread id.
 
 `GET /v1/events` pages forward from `since`, oldest first; repeat with `since=<next>` until `next` stops
-changing. `order=desc` returns the newest first instead (`next` is still the highest seq returned, or `since`
-when nothing matched); `limit` is 1 to 1000 (default 500). `GET /v1/stream?since=` must be a number (400
+changing. To read backwards, start with `order=desc`, then repeat with `before=<prev>` until `prev` is
+null. `before` excludes that seq and implies descending order. Keep any `since`, `agent` and `space` filters.
+`limit` (1–1000, default 500) counts rows scanned before visibility filtering: even an empty page can have
+a cursor. Start a live stream from the **first** descending page's `next` (highest seq scanned, or `since`
+when nothing matched) so new events don't slip through. `GET /v1/stream?since=` must be a number (400
 otherwise); the replay is sent in pages without blocking the server, and a reader that stops reading is
 disconnected (it reconnects with `Last-Event-ID`). A credential's `last_used_at` is refreshed at most once a minute.
 

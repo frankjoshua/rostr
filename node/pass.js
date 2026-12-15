@@ -109,7 +109,7 @@ function dueRefusals(refused, seen, now) {
 // type's plug-in (validate throws only on a bug here: the pass fails loudly) with its display and its label (one
 // line for everyone who may see the agent), then channelItems.
 function buildReport({ observed, bindings, conflicts, pending, host, getType, node, revision, links = null, channelItems = [], channelChanges = [],
-  agentChanges = [], inference = {}, sleepRequests = [], wakeRequests = [] }) {
+  agentChanges = [], inference = {}, usageSessions = {}, sleepRequests = [], wakeRequests = [] }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.instance_id, id]));
   const linksFor = (p) => {
     const values = links ? host.linkValues(p) : null;
@@ -127,6 +127,7 @@ function buildReport({ observed, bindings, conflicts, pending, host, getType, no
     status: p.asleep ? 'asleep' : p.kind ? p.status || 'unknown' : 'exited',
     session_id: p.session_id, workspace_label: p.workspace_label, focused: p.focused, session_mtime: p.session_mtime, tokens: p.tokens,
     agent_id: agentOn.get(p.id) ?? null,
+    ...(usageSessions[agentOn.get(p.id)] && { usage_session: usageSessions[agentOn.get(p.id)] }),
     inference: inferenceFor(p),
     ...((links || p.links) && { links: linksFor(p) }),
   }));

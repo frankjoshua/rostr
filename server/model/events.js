@@ -48,9 +48,10 @@ function eventsModel({ db, now, clock }) {
 
   // Raw page of the log after `since`, oldest first (newest first with `desc`); visibility is applied by the caller
   // (nodes.visibleEvents). Only the filters that are set reach the SQL: `(? IS NULL OR …)` would hide their indexes.
-  function eventsAfter(since = 0, { space_id = null, agent_id = null, limit = 500, desc = false } = {}) {
+  function eventsAfter(since = 0, { before = null, space_id = null, agent_id = null, limit = 500, desc = false } = {}) {
     const where = ['seq > ?'];
     const args = [since];
+    if (before != null) { where.push('seq < ?'); args.push(before); }
     if (space_id != null) { where.push('space_id = ?'); args.push(space_id); }
     if (agent_id != null) { where.push('agent_id = ?'); args.push(agent_id); }
     return db.prepare(`SELECT * FROM events WHERE ${where.join(' AND ')} ORDER BY seq${desc ? ' DESC' : ''} LIMIT ?`)

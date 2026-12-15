@@ -158,12 +158,21 @@ function nodesModel(ctx) {
     });
   }
 
+  // Offline masked every live agent's status. Start a new interval only on recovery, not on brief reconnects.
+  function recover(node, at) {
+    if (nodeState(node, Date.parse(at)) === 'offline') {
+      db.prepare('UPDATE agents SET status_since = ? WHERE node_id = ? AND retired_at IS NULL').run(at, node.id);
+    }
+  }
+
   function nodeConnected(nodeId, hello = {}) {
     const spaceIds = list(hello.accepted_spaces).map((slug) => m.spaceRow(String(slug))?.id).filter(Boolean);
     const versions = storedVersions(hello.versions);
     m.tx(() => {
+      const at = now();
+      recover(m.nodeRow(nodeId), at);
       db.prepare(`UPDATE nodes SET connected = 1, last_seen_at = ?, versions = ?, host = ?, channel_types = ?, profiles = ?, accepted_spaces = ?, may_sleep = ?,
-        ssh_target = COALESCE(?, ssh_target) WHERE id = ?`).run(now(), JSON.stringify(versions), storedHost(hello.host), JSON.stringify(list(hello.channel_types).map(String)),
+        ssh_target = COALESCE(?, ssh_target) WHERE id = ?`).run(at, JSON.stringify(versions), storedHost(hello.host), JSON.stringify(list(hello.channel_types).map(String)),
         JSON.stringify(list(hello.profiles).map(String)), JSON.stringify(spaceIds), hello.may_sleep === true ? 1 : 0, str(hello.ssh_target), nodeId);
       // A hello alone cannot confirm that an instance kept its foreground program across a reconnect.
       db.prepare("UPDATE channels SET verified_at = NULL WHERE node_id = ? AND source = 'observed'").run(nodeId);
@@ -181,7 +190,11 @@ function nodesModel(ctx) {
     });
   }
 
-  const touchNode = (nodeId) => db.prepare('UPDATE nodes SET last_seen_at = ? WHERE id = ?').run(now(), nodeId);
+  const touchNode = (nodeId) => m.tx(() => {
+    const at = now();
+    recover(m.nodeRow(nodeId), at);
+    db.prepare('UPDATE nodes SET last_seen_at = ? WHERE id = ?').run(at, nodeId);
+  });
   // ponytail: after a restart no socket is open; nodes reconnect and say hello again.
   const resetConnections = () => db.prepare('UPDATE nodes SET connected = 0').run();
 
@@ -211,6 +224,7 @@ function nodesModel(ctx) {
       id: i.id, uid: str(i.uid), workspace_label: str(i.workspace_label), profile: cleanName(i.profile),
       cwd: str(i.cwd), kind: str(i.kind), name: str(i.name), status: STATUSES.has(i.status) ? i.status : 'unknown',
       session_id: cleanSession(i.session_id), agent_id: own(i.agent_id), links: storedLinks(i.links), tokens: storedTokens(i.tokens),
+      usage_session: own(i.agent_id) && i.kind === agents.get(i.agent_id).kind ? cleanSession(i.usage_session) : null,
       focused: i.focused, session_mtime: i.session_mtime,
       inference: own(i.agent_id) && cleanSession(i.session_id) && i.kind === agents.get(i.agent_id).kind
         ? storedInference(i.inference) : null,
@@ -226,6 +240,7 @@ function nodesModel(ctx) {
       const event = (type, agentId, data) => m.append({ type, actor_id: nodeId, node_id: nodeId, agent_id: agentId,
         space_id: agentId ? agents.get(agentId).space_id : null, data });
       const node = m.nodeRow(nodeId);
+      recover(node, at);
       db.prepare('UPDATE nodes SET last_seen_at = ?, conflicts = ? WHERE id = ?').run(at, JSON.stringify(conflicts), nodeId);
       recordConflicts(parse(node.conflicts), conflicts, event);
       const { previous, activityChanged } = replaceInstances(nodeId, agents, instances, conflicts, at, event);
@@ -451,8 +466,8 @@ function nodesModel(ctx) {
     const newByAgent = new Map();
     const ambiguous = new Set(conflicts.map((c) => c.agent_id));
     db.prepare('DELETE FROM instances WHERE node_id = ?').run(nodeId);
-    const insert = db.prepare(`INSERT INTO instances (node_id, id, uid, workspace_label, cwd, kind, name, profile, status, session_id, agent_id, observed_at, links, tokens, inference)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const insert = db.prepare(`INSERT INTO instances (node_id, id, uid, workspace_label, cwd, kind, name, profile, status, session_id, usage_session, agent_id, observed_at, links, tokens, inference)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const seen = new Set();
     for (const i of instances) {
       if (seen.has(i.id)) continue;
@@ -461,7 +476,7 @@ function nodesModel(ctx) {
         if (newByAgent.has(i.agent_id)) ambiguous.add(i.agent_id);
         else newByAgent.set(i.agent_id, i);
       }
-      insert.run(nodeId, i.id, i.uid, i.workspace_label, i.cwd, i.kind, i.name, i.profile, i.status, i.session_id, i.agent_id, at, i.links, i.tokens, i.inference);
+      insert.run(nodeId, i.id, i.uid, i.workspace_label, i.cwd, i.kind, i.name, i.profile, i.status, i.session_id, i.usage_session, i.agent_id, at, i.links, i.tokens, i.inference);
       if (i.kind && !i.agent_id && !untrackedBefore.has(i.id)) {
         event('untracked_seen', null, { instance_id: i.id, kind: i.kind, name: i.name, cwd: i.cwd });
       }
@@ -474,7 +489,8 @@ function nodesModel(ctx) {
       const n = after ? after.status : 'missing';
       let latest = agent.sleep_activity_at;
       if (o !== n) {
-        event('status_changed', id, { old: o, new: n, instance_id: (after || before).id });
+        const change = event('status_changed', id, { old: o, new: n, instance_id: (after || before).id });
+        if (agentStatus(agent, 'online', before) !== agentStatus(agent, 'online', after)) m.markStatus(id, change.at);
         if (((LIVE.has(o) && LIVE.has(n)) || o === 'working' || n === 'working') && (!latest || at > latest)) {
           latest = at;
           activityChanged = true;
@@ -657,16 +673,20 @@ function nodesModel(ctx) {
     return Number.isNaN(n) ? 500 : Math.min(Math.max(n, 1), 1000);
   }
 
-  // A page after `since`, oldest first, or newest first with order=desc. `next` is the highest seq scanned, so a
-  // client resumes with since=next even when a page was all hidden.
-  function visibleEvents(caller, { since = 0, space = null, agent = null, limit, order = 'asc' } = {}) {
+  // Both cursors come from the scan, not the projection: even a wholly hidden page must advance.
+  function visibleEvents(caller, { since = 0, before = null, space = null, agent = null, limit, order = before == null ? 'asc' : 'desc' } = {}) {
     if (order !== 'asc' && order !== 'desc') fail('bad_request', 'order must be asc or desc');
+    const desc = order === 'desc';
+    if (before != null && !desc) fail('bad_request', 'before requires descending order');
     const space_id = space ? m.spaceRow(space)?.id ?? fail('not_found', `unknown space ${space}`) : null;
     const agent_id = agent ? m.resolveRef(caller, agent).id : null;
-    const from = Number(since) || 0;
-    const page = m.eventsAfter(from, { space_id, agent_id, limit: pageLimit(limit), desc: order === 'desc' });
-    const newest = order === 'desc' ? page[0] : page[page.length - 1];
-    return { events: page.map((e) => eventFor(caller, e)).filter(Boolean), next: newest ? newest.seq : from };
+    const from = eventSeq(since);
+    const size = pageLimit(limit);
+    const page = m.eventsAfter(from, { before: before == null ? null : eventSeq(before), space_id, agent_id, limit: desc ? size + 1 : size, desc });
+    const more = page.length > size;
+    if (more) page.pop();
+    const newest = desc ? page[0] : page.at(-1);
+    return { events: page.map((e) => eventFor(caller, e)).filter(Boolean), next: newest?.seq ?? from, prev: more ? page.at(-1).seq : null };
   }
 
   function health({ detail = true } = {}) {
@@ -752,4 +772,9 @@ function nodesModel(ctx) {
   };
 }
 
-module.exports = { nodesModel, healthRules };
+function eventSeq(value) {
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) fail('bad_request', 'expected a nonnegative event seq');
+  return Number(value);
+}
+
+module.exports = { nodesModel, healthRules, eventSeq };

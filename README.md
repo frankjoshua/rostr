@@ -115,7 +115,9 @@ docker exec rostr node server/index.js init --owner alice     # prints the owner
 Without Docker: `npm ci`, then `ROSTR_DB=rostr.db ROSTR_SPACES="personal:Personal,work:Work" node server/index.js init --owner alice`
 (`init` refuses to run without at least one space) and `ROSTR_DB=rostr.db node server/index.js`. If computers
 connect from elsewhere, put it behind a TLS proxy with WebSocket support and a read timeout above 25 s, the
-interval of the event stream's keepalive; 120 s is a good value. The compose file publishes the main port on
+interval of the event stream's keepalive; 120 s is a good value. Disable response buffering for `/v1/stream`
+(`proxy_buffering off;` in nginx or OpenResty) if the proxy ignores rostr's `X-Accel-Buffering: no` header.
+The compose file publishes the main port on
 every address of the host: set `ROSTR_BIND=127.0.0.1` when a proxy on the same host fronts it. Check:
 `curl -s https://rostr.example.net/health`.
 

@@ -7,6 +7,7 @@ const { fail } = require('./errors');
 
 const ROLES = ['viewer', 'member', 'operator', 'owner'];
 const SLUG_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const MAX_PREFERENCE_BYTES = 65536;
 const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
 const TAILSCALE_CLAIMS_MS = 24 * 3600_000;
 
@@ -176,6 +177,47 @@ function accessModel(ctx) {
     const grants = caller.subject.grants.filter((g) => g.subject_type === 'principal');
     return { principal: { id: principal.id, type: principal.type, name: principal.name, created_at: principal.created_at },
       tailscale_login: tailscaleRow(principal.id)?.subject ?? null, credentials, grants };
+  }
+
+  function requireApp(app) {
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(app)) fail('bad_request', 'app must match ^[a-z][a-z0-9_-]{0,31}$');
+  }
+
+  const readPreferences = db.prepare('SELECT revision, updated_at, value FROM preferences WHERE principal_id = ? AND app = ?');
+  const createPreferences = db.prepare(`INSERT INTO preferences (principal_id, app, revision, updated_at, value)
+    VALUES (?, ?, 1, ?, ?) ON CONFLICT (principal_id, app) DO NOTHING`);
+  const replacePreferences = db.prepare(`UPDATE preferences SET revision = revision + 1, updated_at = ?, value = ?
+    WHERE principal_id = ? AND app = ? AND revision = ?`);
+
+  function getPreferences(caller, app) {
+    requireApp(app);
+    const row = readPreferences.get(callerId(caller), app);
+    if (!row) fail('not_found', 'no preferences saved for this app');
+    return { revision: row.revision, updated_at: row.updated_at, value: JSON.parse(row.value) };
+  }
+
+  function setPreferences(caller, app, body, expected) {
+    requireApp(app);
+    const { value } = body;
+    if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(body).length !== 1) {
+      fail('bad_request', 'send only value, a JSON object');
+    }
+    let json;
+    try { json = JSON.stringify(value); } catch (e) {
+      if (e instanceof RangeError) fail('bad_request', 'value is nested too deeply');
+      throw e;
+    }
+    if (Buffer.byteLength(json) > MAX_PREFERENCE_BYTES) fail('bad_request', `value must be at most ${MAX_PREFERENCE_BYTES} bytes as JSON`);
+
+    // Keep the conditional write and conflict snapshot together. Private preferences never enter the event log.
+    return m.tx(() => {
+      const updated_at = now();
+      const written = expected === undefined
+        ? createPreferences.run(callerId(caller), app, updated_at, json)
+        : replacePreferences.run(updated_at, json, callerId(caller), app, expected);
+      if (!written.changes) fail('conflict', 'preferences already saved at another revision', getPreferences(caller, app));
+      return { revision: (expected ?? 0) + 1, updated_at, value };
+    });
   }
 
   // A linked login acts as its person, so only the server owner links one: a space owner could otherwise link
@@ -402,6 +444,7 @@ function accessModel(ctx) {
     canDo, scopeAllows, agentTarget, spaceRow, principalRow, nodeRow, isNodeOwner, roleAllows,
     insertPrincipal, insertToken, init, me, createPrincipal, linkTailscale, unlinkTailscale, createToken, revokeToken, credentialValid,
     listSpaces, createSpace, issueGrant, listGrants, revokeGrant,
+    getPreferences, setPreferences,
     getSleepSettings, setSleepSettings,
   };
 }

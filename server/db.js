@@ -23,6 +23,14 @@ CREATE TABLE IF NOT EXISTS credentials (
   UNIQUE (provider, subject)
 );
 CREATE INDEX IF NOT EXISTS credentials_principal ON credentials(principal_id);
+CREATE TABLE IF NOT EXISTS preferences (
+  principal_id TEXT NOT NULL REFERENCES principals(id),
+  app TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (principal_id, app)
+);
 CREATE TABLE IF NOT EXISTS spaces (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -86,6 +94,7 @@ CREATE TABLE IF NOT EXISTS agents (
   sleep_uid TEXT,
   last_wake_at TEXT,
   sleep_activity_at TEXT,
+  status_since TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   principal_id TEXT NOT NULL REFERENCES principals(id),
   created_at TEXT NOT NULL,
@@ -137,6 +146,7 @@ CREATE TABLE IF NOT EXISTS instances (
   session_id TEXT,
   agent_id TEXT REFERENCES agents(id),
   observed_at TEXT NOT NULL,
+  usage_session TEXT,
   links TEXT,
   tokens TEXT,
   inference TEXT,
@@ -214,6 +224,14 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
   ['agents', 'artifacts', "TEXT NOT NULL DEFAULT '[]'"],
   ['agents', 'expires_at', 'TEXT'],
   ['instances', 'inference', 'TEXT'],
+  ['instances', 'usage_session', 'TEXT'],
+  ['agents', 'status_since', 'TEXT', `UPDATE agents SET status_since = (
+    SELECT at FROM events WHERE agent_id = agents.id AND (
+      type IN ('status_changed', 'agent_restored')
+      OR (type = 'agent_changed' AND (json_type(data, '$.changes.node_id') IS NOT NULL
+        OR (json_type(data, '$.changes.enabled') IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM instances WHERE agent_id = agents.id AND node_id = agents.node_id))))
+    ) ORDER BY seq DESC LIMIT 1) WHERE retired_at IS NULL`],
   ['agents', 'sleep_after', 'TEXT'],
   ['agents', 'asleep_at', 'TEXT'],
   ['agents', 'idle_since', 'TEXT'],

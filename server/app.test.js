@@ -51,6 +51,69 @@ test('GET /v1/me and /v1/spaces', async () => {
   assert.deepEqual(spaces.body.spaces.map((s) => s.slug), ['personal', 'work']);
 });
 
+test('preferences belong to one principal and app, even for viewer tokens and conflicts', async () => {
+  const path = '/v1/me/preferences/map_2-dark';
+  const viewer = (await call('POST', '/v1/principals', { type: 'person', name: 'reader', scope: 'viewer' })).body.token;
+  const second = (await call('POST', '/v1/tokens', { scope: 'viewer' }, viewer.token)).body.token;
+  const get = (token, app = path) => call('GET', app, undefined, token);
+  const put = (token, value, headers) => call('PUT', path, { value }, token, headers);
+  assert.equal((await get(null)).status, 401);
+  assert.equal((await put(office.token, {})).status, 403);
+  assert.equal((await get(viewer.token)).status, 404);
+  const match = { 'if-match': '1' };
+  assert.equal((await put(viewer.token, {}, match)).status, 404);
+  const before = (await call('GET', '/v1/events')).body.next;
+  const value = { theme: 'dark', rules: [{ tokens: ['custom', null] }] };
+  const created = await put(viewer.token, value);
+  assert.equal(created.status, 200);
+  assert.equal(created.body.revision, 1);
+  assert.deepEqual(created.body.value, value);
+  assert.deepEqual((await get(second)).body, created.body);
+  assert.equal((await get(second, `${path}-other`)).status, 404);
+  assert.equal((await get(boot.token)).status, 404);
+  assert.equal((await put(boot.token, {}, match)).status, 404);
+  assert.equal((await put(boot.token, {})).status, 200);
+  const duplicate = await put(second, {});
+  assert.equal(duplicate.status, 409);
+  assert.deepEqual(duplicate.body.value, value);
+  assert.equal(duplicate.body.revision, 1);
+
+  const saved = await put(second, { lighter: true }, match);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.revision, 2);
+  assert.deepEqual(saved.body.value, { lighter: true });
+  const stale = await put(viewer.token, value, match);
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.revision, 2);
+  assert.deepEqual(stale.body.value, saved.body.value);
+  assert.deepEqual((await get(viewer.token)).body, saved.body);
+  assert.deepEqual((await get(boot.token)).body.value, {});
+  assert.equal((await call('GET', `/v1/events?since=${before}`)).body.next, before);
+  await call('DELETE', `/v1/tokens/${viewer.id}`, undefined, viewer.token);
+  assert.equal((await get(viewer.token)).status, 401);
+  assert.deepEqual((await get(second)).body, saved.body);
+});
+
+test('preferences validate the app, document, UTF-8 byte limit and a single revision', async () => {
+  const basePath = '/v1/me/preferences/';
+  const path = basePath + 'a'.repeat(32);
+  for (const app of ['App', '_app', '1app', 'a%2Fb', 'a'.repeat(33)]) {
+    assert.equal((await call('GET', basePath + app)).status, 400);
+    assert.equal((await call('PUT', basePath + app, { value: {} })).status, 400);
+  }
+  for (const body of [{}, { value: null }, { value: [] }, { value: 'text' }, { value: {}, principal_id: office.id }]) {
+    assert.equal((await call('PUT', path, body)).status, 400);
+  }
+  const value = { x: 'é'.repeat((65536 - Buffer.byteLength('{"x":""}')) / 2) };
+  assert.equal((await call('PUT', path, { value })).status, 200);
+  const replace = (revision, next) => call('PUT', path, { value: next }, boot.token, { 'if-match': revision });
+  assert.equal((await replace('1', { x: `${value.x}!` })).status, 400);
+  for (const bad of ['', '*', '0', '-1', '1.0', '1, 2', '"1', 'W/"1"', '9007199254740992']) {
+    assert.equal((await replace(bad, {})).status, 400);
+  }
+  assert.deepEqual((await call('GET', path)).body.value, value);
+});
+
 test('global sleep policy is readable by a dashboard and writable only with server-wide operator access', async () => {
   const path = '/v1/settings/sleep-after';
   const put = (sleep_after, token) => call('PUT', path, { sleep_after }, token);
@@ -178,6 +241,7 @@ test('CORS: allowed origin echoed, preflight answered without a credential', asy
   const pre = await call('OPTIONS', '/v1/agents', undefined, null, { origin: 'https://front.example', 'access-control-request-method': 'POST' });
   assert.equal(pre.status, 204);
   assert.equal(pre.headers.get('access-control-allow-origin'), 'https://front.example');
+  assert.match(pre.headers.get('access-control-allow-headers'), /\bif-match\b/i);
   const other = await call('GET', '/v1/me', undefined, boot.token, { origin: 'https://evil.example' });
   assert.equal(other.headers.get('access-control-allow-origin'), null);
 });
@@ -186,6 +250,7 @@ test('SSE /v1/stream delivers agent_created to a caller who can see it, and repl
   const ac = new AbortController();
   const res = await fetch(`${base}/v1/stream`, { headers: { authorization: `Bearer ${boot.token}` }, signal: ac.signal });
   assert.equal(res.headers.get('content-type'), 'text/event-stream');
+  assert.equal(res.headers.get('x-accel-buffering'), 'no');
   const reader = res.body.getReader();
   const created = (await call('POST', '/v1/agents', agentBody({ name: 'streamed' }))).body.agent;
   let text = '';

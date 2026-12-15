@@ -37,6 +37,64 @@ paths:
               schema: { $ref: '#/components/schemas/Me' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/me/preferences/{app}:
+    parameters:
+      - name: app
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$' }
+    get:
+      tags: [access]
+      operationId: getPreferences
+      summary: Read the caller's preferences for one app
+      description: All credentials for the same principal share its preferences. Returns 404 if none saved.
+      responses:
+        '200':
+          description: Current document.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Preferences' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [access]
+      operationId: setPreferences
+      summary: Create or replace the caller's preferences for one app, even with viewer scope
+      description: |
+        Without If-Match, creates revision 1 only. With If-Match, replaces the entire document if the
+        revision matches and increments it; returns 404 if none exists. No change enters the event log.
+      parameters:
+        - name: If-Match
+          in: header
+          description: One positive, safe integer revision, optionally double-quoted.
+          schema: { type: string, pattern: '^([1-9][0-9]*|"[1-9][0-9]*")$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [value]
+              properties:
+                value: { $ref: '#/components/schemas/PreferenceValue' }
+      responses:
+        '200':
+          description: Saved document.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Preferences' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Already saved or revision mismatch. Includes the current document for merging.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PreferenceConflict' }
   /v1/settings/sleep-after:
     get:
       tags: [agents]
@@ -718,6 +776,8 @@ paths:
       description: |
         Resume with `since=next`; `next` advances even when every event of the page was hidden from the caller.
         `order=desc` reads the newest events first (the latest of an agent: `?agent=<ref>&order=desc&limit=20`).
+        To continue backwards, repeat with `before=<prev>` until `prev` is null, even on an empty page.
+        Keep `since`, `space` and `agent` fixed. Use the first page's `next` to start a live stream.
 
         Who gets an event: one about an agent, a space or a node goes to callers who may see it; one about
         none of these to its actor and the principal it names. Narrower than that:
@@ -730,10 +790,11 @@ paths:
           get `data` reduced to `channel_id`, `type`, `label`, `from`, `to` and `by`, whichever the event has.
       parameters:
         - { name: since, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: Events after this seq. }
+        - { name: before, in: query, schema: { type: integer, minimum: 0, maximum: 9007199254740991 }, description: 'Events strictly before this seq, newest first. Implies order=desc; explicit order=asc is 400.' }
         - { name: space, in: query, schema: { type: string }, description: Space id or slug. }
         - { name: agent, in: query, schema: { type: string }, description: Agent id or unique name. }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }, description: 'Events scanned (before visibility filtering). A value below 1 counts as 1, above 1000 as 1000, a fraction is cut to a whole number, anything that is not a number is 500.' }
-        - { name: order, in: query, schema: { type: string, enum: [asc, desc], default: asc }, description: '`asc`: oldest first after `since`. `desc`: newest first, still only events after `since`. Anything else is 400.' }
+        - { name: order, in: query, schema: { type: string, enum: [asc, desc] }, description: '`asc`: oldest first after `since` (default without `before`). `desc`: newest first, still only events after `since`. Anything else is 400.' }
       responses:
         '200':
           description: The page.
@@ -769,6 +830,10 @@ paths:
       responses:
         '200':
           description: The event stream.
+          headers:
+            X-Accel-Buffering:
+              description: Tells nginx and OpenResty to forward each frame immediately. The proxy may consume this header.
+              schema: { type: string, const: 'no' }
           content:
             text/event-stream:
               schema:
@@ -785,9 +850,12 @@ paths:
       description: |
         Nodes report full totals per (agent, session, role, name, model, UTC hour); this sums the buckets
         whose hour starts in [`from`, `to`) per the `by` keys. Retired agents are included. Buckets older
-        than `ROSTR_USAGE_RETENTION_DAYS` (400) are pruned. A page holds at most 10000 rows: a request that
-        would give more is 400 with the error `too_many_rows` (and that `limit`), so a client can tell it from a
-        malformed request; narrow `from` and `to`, filter by `space`, `agent` or `node`, or group by fewer keys.
+        than `ROSTR_USAGE_RETENTION_DAYS` (400) are pruned. Without `limit`, returns all groups or 400
+        `too_many_rows` (with `limit: 10000`) if more than 10000 groups match.
+        To page, supply `limit` and repeat the same query with `cursor` set to the previous `next` until
+        `next` is null. The page size may change. The first page fixes the time window, including defaults,
+        but totals and access are evaluated anew on each request. Cursors belong to one principal and query
+        and expire on server restart. An invalid or mismatched cursor is 400 `bad_request`.
       parameters:
         - { name: from, in: query, schema: { type: string }, description: ISO time; default `to` minus 24 h. }
         - { name: to, in: query, schema: { type: string }, description: ISO time; default now. }
@@ -798,6 +866,14 @@ paths:
           in: query
           schema: { type: string, default: agent }
           description: Comma list of `agent`, `space`, `node`, `role`, `name`, `model`, `hour`, `session`; rows carry those keys.
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 10000 }
+          description: Opt into paging with at most this many groups per page.
+        - name: cursor
+          in: query
+          schema: { type: string, minLength: 1 }
+          description: Opaque `next` from the preceding page. Requires `limit`.
       responses:
         '200':
           description: The summed rows, ordered by the `by` keys.
@@ -1208,6 +1284,28 @@ components:
           description: Live grants naming this principal (claim grants are matched at check time and not listed).
           type: array
           items: { $ref: '#/components/schemas/Grant' }
+    PreferenceValue:
+      description: Opaque app settings, at most 65536 bytes as compact UTF-8 JSON.
+      type: object
+      additionalProperties: true
+    Preferences:
+      type: object
+      additionalProperties: false
+      required: [revision, updated_at, value]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        updated_at: { type: string, format: date-time }
+        value: { $ref: '#/components/schemas/PreferenceValue' }
+    PreferenceConflict:
+      type: object
+      additionalProperties: false
+      required: [error, detail, revision, updated_at, value]
+      properties:
+        error: { const: conflict }
+        detail: { type: string }
+        revision: { type: integer, minimum: 1 }
+        updated_at: { type: string, format: date-time }
+        value: { $ref: '#/components/schemas/PreferenceValue' }
     Role:
       type: string
       enum: [viewer, member, operator, owner]
@@ -1455,7 +1553,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/AgentRecord'
         - type: object
-          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, node_state, channels, links, tokens, inference, artifacts, last_active_at]
+          required: [reports_to, node_id, node_name, notes, principal_id, created_at, retired_at, status, status_since, current_session, node_state, channels, links, tokens, inference, artifacts, last_active_at]
           properties:
             reports_to: { $ref: '#/components/schemas/ReportsTo' }
             node_id: { type: string }
@@ -1466,6 +1564,19 @@ components:
             created_at: { type: string }
             retired_at: { type: [string, 'null'] }
             status: { $ref: '#/components/schemas/AgentStatus' }
+            status_since:
+              type: string
+              format: date-time
+              readOnly: true
+              description: Start of the current displayed status in server time. Falls back to creation if no transition is known.
+            current_session:
+              type: [string, 'null']
+              readOnly: true
+              description: |
+                Session at the last observed binding. Match with `agent_id` and `session` in usage rows.
+                The instance's reference wins, then a session located by the usage reader, then the recorded
+                session. Sleep preserves the recorded session. Null when unknown, unbound, exited or retired.
+                Not a resume instruction. May be last-known while the node is away.
             node_state: { $ref: '#/components/schemas/NodeState' }
             links:
               $ref: '#/components/schemas/Links'
@@ -1876,9 +1987,15 @@ components:
 
     # ---- events
     Event:
+      description: |
+        Narrow on `type` to read `data`. Channel events omit settings, addresses and reasons for readers
+        without contact access (see `GET /v1/events`). Older rows may lack channel labels and use `pane_id`,
+        `pane_ids`, `herdr_name` or `checkout_path` instead of the corresponding instance, name or path fields.
+        Node action results describe the built-in client's reports. A missing or oversized detail becomes `{}`;
+        the server records other nodes' small result objects verbatim.
       type: object
-      additionalProperties: false
-      required: [seq, at, space_id, node_id, agent_id, actor_id, type, data]
+      unevaluatedProperties: false
+      required: [seq, at, space_id, node_id, agent_id, actor_id]
       properties:
         seq: { type: integer }
         at: { type: string }
@@ -1886,126 +2003,683 @@ components:
         node_id: { type: [string, 'null'] }
         agent_id: { type: [string, 'null'] }
         actor_id: { type: string, description: Principal that caused it (a node for report-driven events). }
-        type:
-          type: string
-          enum: [principal_created, credential_added, credential_revoked, grant_issued, grant_revoked,
-            agent_created, adopted, agent_changed, agent_retired, agent_restored, session_recorded, reports_to_changed,
-            channel_added, channel_changed, channel_removed, channel_attached, channel_detached, channel_failed,
-            channel_gone, address_changed, links_changed, tokens_changed, inference_changed, status_changed, conflict, untracked_seen,
-            launched, resumed, launch_failed, launch_refused, renamed, relabeled, exited, expire_failed,
-            node_enrolled, node_connected, node_disconnected, node_stale, node_offline, schedule_created, schedule_changed, schedule_removed,
-            slept, woke, sleep_after_changed]
-        data:
+      oneOf:
+        - required: [type, data]
+          properties:
+            type: { const: principal_created }
+            data:
+              type: object
+              additionalProperties: false
+              required: [principal_id, type, name]
+              properties:
+                principal_id: { type: string }
+                type: { type: string, enum: [person, service, agent, node] }
+                name: { type: string }
+        - required: [type, data]
+          properties:
+            type: { const: credential_added }
+            data:
+              type: object
+              additionalProperties: false
+              required: [credential_id, principal_id, provider, scope]
+              properties:
+                credential_id: { type: string }
+                principal_id: { type: string }
+                provider: { type: string, enum: [token, tailscale] }
+                scope: { $ref: '#/components/schemas/Scope' }
+        - required: [type, data]
+          properties:
+            type: { const: credential_revoked }
+            data:
+              type: object
+              additionalProperties: false
+              required: [credential_id, principal_id]
+              properties:
+                credential_id: { type: string }
+                principal_id: { type: string }
+                provider: { const: tailscale, description: Absent for a token. }
+        - required: [type, data]
+          properties:
+            type: { const: grant_issued }
+            data: { $ref: '#/components/schemas/Grant' }
+        - required: [type, data]
+          properties:
+            type: { const: grant_revoked }
+            data:
+              type: object
+              additionalProperties: false
+              required: [grant_id]
+              properties: { grant_id: { type: string } }
+        - required: [type, data]
+          properties:
+            type: { const: agent_created }
+            data:
+              type: object
+              additionalProperties: false
+              required: [agent]
+              properties: { agent: { $ref: '#/components/schemas/EventAgentSnapshot' } }
+        - required: [type, data]
+          properties:
+            type: { const: adopted }
+            data:
+              type: object
+              unevaluatedProperties: false
+              allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+              required: [agent]
+              dependentRequired: { by: [reason], reason: [by] }
+              properties:
+                agent: { $ref: '#/components/schemas/EventAgentSnapshot' }
+                by: { const: node }
+                reason: { enum: [seen, worktree] }
+        - required: [type, data]
+          properties:
+            type: { const: agent_changed }
+            data:
+              type: object
+              additionalProperties: false
+              required: [changes]
+              properties:
+                by: { const: node, description: The agent followed changes to its instance. }
+                changes: { $ref: '#/components/schemas/AgentEventChanges' }
+        - required: [type, data]
+          properties:
+            type: { const: agent_retired }
+            agent_id: { type: string }
+            node_id: { type: string }
+            space_id: { type: string }
+            data: { $ref: '#/components/schemas/RetirementEventData' }
+        - required: [type, data]
+          properties:
+            type: { const: agent_restored }
+            data:
+              description: A durable host shows the instance again; its agent is live under the same id.
+              type: object
+              additionalProperties: false
+              required: [instance_id, by, agent]
+              properties:
+                instance_id: { type: string }
+                by: { const: node }
+                agent: { $ref: '#/components/schemas/EventAgent' }
+        - required: [type, data]
+          properties:
+            type: { const: session_recorded }
+            data:
+              type: object
+              additionalProperties: false
+              required: [old, new]
+              properties:
+                old: { type: [string, 'null'] }
+                new: { type: string, minLength: 1 }
+        - required: [type, data]
+          properties:
+            type: { const: reports_to_changed }
+            data:
+              description: Old and new principal ids, null for no manager.
+              type: object
+              additionalProperties: false
+              required: [old, new]
+              dependentRequired: { by: [reason], reason: [by] }
+              properties:
+                old: { type: [string, 'null'] }
+                new: { type: [string, 'null'] }
+                by: { const: node }
+                reason: { const: worktree }
+        - required: [type, data]
+          properties:
+            type: { const: channel_added }
+            data:
+              type: object
+              additionalProperties: false
+              required: [channel_id, type]
+              dependentRequired: { config: [ord], ord: [config] }
+              properties:
+                channel_id: { type: string }
+                type: { $ref: '#/components/schemas/ChannelType' }
+                by: { const: hand }
+                config: { $ref: '#/components/schemas/ChannelConfig' }
+                ord: { type: integer }
+        - required: [type, data]
+          properties:
+            type: { const: channel_changed }
+            data:
+              type: object
+              additionalProperties: false
+              required: [channel_id]
+              dependentRequired: { old: [new], new: [old] }
+              properties:
+                channel_id: { type: string }
+                old: { $ref: '#/components/schemas/EventChannelSettings' }
+                new: { $ref: '#/components/schemas/EventChannelSettings' }
+        - required: [type, data]
+          properties:
+            type: { const: channel_removed }
+            data:
+              type: object
+              additionalProperties: false
+              required: [channel_id, type]
+              properties:
+                channel_id: { type: string }
+                type: { $ref: '#/components/schemas/ChannelType' }
+                by: { const: hand }
+                config: { $ref: '#/components/schemas/ChannelConfig' }
+        - required: [type, data]
+          properties:
+            type: { const: channel_attached }
+            data:
+              type: object
+              allOf: [{ $ref: '#/components/schemas/ChannelStateEventData' }]
+              required: [to]
+              properties: { to: { const: attached } }
+        - required: [type, data]
+          properties:
+            type: { const: channel_detached }
+            data:
+              type: object
+              allOf: [{ $ref: '#/components/schemas/ChannelStateEventData' }]
+              required: [to]
+              properties: { to: { const: detached } }
+        - required: [type, data]
+          properties:
+            type: { const: channel_failed }
+            data:
+              type: object
+              allOf: [{ $ref: '#/components/schemas/ChannelStateEventData' }]
+              required: [to]
+              properties: { to: { const: failed } }
+        - required: [type, data]
+          properties:
+            type: { const: channel_gone }
+            data:
+              type: object
+              additionalProperties: false
+              required: [channel_id, type]
+              properties:
+                channel_id: { type: string }
+                type: { $ref: '#/components/schemas/ChannelType' }
+                config: { $ref: '#/components/schemas/ChannelConfig' }
+                agent_id: { type: string, description: Older rows named the agent here. }
+        - required: [type, data]
+          properties:
+            type: { const: address_changed }
+            data:
+              type: object
+              additionalProperties: false
+              required: [channel_id, type]
+              dependentRequired: { old: [new], new: [old] }
+              properties:
+                channel_id: { type: string }
+                type: { $ref: '#/components/schemas/ChannelType' }
+                label: { $ref: '#/components/schemas/ChannelLabel' }
+                old:
+                  description: Null for a first address or a return after the channel was gone.
+                  oneOf: [{ $ref: '#/components/schemas/ChannelConfig' }, { type: 'null' }]
+                new: { $ref: '#/components/schemas/ChannelConfig' }
+        - required: [type, data]
+          properties:
+            type: { const: links_changed }
+            data:
+              type: object
+              unevaluatedProperties: false
+              allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+              required: [old, new]
+              properties:
+                old: { $ref: '#/components/schemas/Links' }
+                new: { $ref: '#/components/schemas/Links' }
+        - required: [type, data]
+          properties:
+            type: { const: tokens_changed }
+            data:
+              type: object
+              unevaluatedProperties: false
+              allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+              required: [old, new]
+              properties:
+                old: { $ref: '#/components/schemas/Tokens' }
+                new: { $ref: '#/components/schemas/Tokens' }
+        - required: [type, data]
+          properties:
+            type: { const: inference_changed }
+            agent_id: { type: string }
+            node_id: { type: string }
+            space_id: { type: string }
+            data:
+              description: Semantic observation changes while bound, including clearing; reported_at-only updates emit nothing.
+              type: object
+              unevaluatedProperties: false
+              allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+              required: [old, new]
+              properties:
+                old: { $ref: '#/components/schemas/Inference' }
+                new: { $ref: '#/components/schemas/Inference' }
+        - required: [type, data]
+          properties:
+            type: { const: status_changed }
+            data:
+              description: |
+                `missing` stands for no instance. Adoption and restoration immediately log the first status
+                with `old: missing`, just like a report that first binds an instance to an agent.
+              type: object
+              unevaluatedProperties: false
+              allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+              required: [old, new]
+              properties:
+                old: { $ref: '#/components/schemas/EventStatus' }
+                new: { $ref: '#/components/schemas/EventStatus' }
+        - required: [type, data]
+          properties:
+            type: { const: conflict }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/Conflict'
+                - type: object
+                  additionalProperties: false
+                  required: [agent_id, pane_ids]
+                  properties:
+                    agent_id: { type: string }
+                    pane_ids: { type: array, items: { type: string } }
+        - required: [type, data]
+          properties:
+            type: { const: untracked_seen }
+            data:
+              type: object
+              unevaluatedProperties: false
+              allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+              required: [kind, cwd]
+              dependentRequired: { instance_id: [name], pane_id: [herdr_name], name: [instance_id], herdr_name: [pane_id] }
+              properties:
+                kind: { type: string }
+                cwd: { type: [string, 'null'] }
+                name: { type: [string, 'null'] }
+                herdr_name: { type: [string, 'null'] }
+        - required: [type, data]
+          properties:
+            type: { const: launched }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  unevaluatedProperties: false
+                  allOf: [{ $ref: '#/components/schemas/LaunchEventData' }]
+                  properties:
+                    continued: { const: true, description: Tried the newest session in the folder without a recorded session id. }
+                    resume_failed: { type: string, description: Resume or continue failed and the node started fresh. }
+        - required: [type, data]
+          properties:
+            type: { const: resumed }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  unevaluatedProperties: false
+                  allOf: [{ $ref: '#/components/schemas/LaunchEventData' }]
+                  properties:
+                    session_changed: { type: boolean }
+        - required: [type, data]
+          properties:
+            type: { const: launch_failed }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  unevaluatedProperties: false
+                  allOf: [{ $ref: '#/components/schemas/ActionFailureEventData' }]
+                  required: [retry_at]
+                  properties: { retry_at: { type: string, format: date-time } }
+        - required: [type, data]
+          properties:
+            type: { const: launch_refused }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  additionalProperties: false
+                  required: [reason]
+                  properties:
+                    reason: { type: string, description: 'For example `space_not_accepted`, `unknown_profile` or `unknown_kind`.' }
+                    space: { type: string }
+                    profile: { type: string }
+                    kind: { type: string }
+        - required: [type, data]
+          properties:
+            type: { const: renamed }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  unevaluatedProperties: false
+                  allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+                  dependentRequired: { instance_id: [name], pane_id: [herdr_name], name: [instance_id], herdr_name: [pane_id] }
+                  properties:
+                    name: { type: string }
+                    herdr_name: { type: string }
+                    wanted: { type: string }
+                    reason: { type: string }
+        - required: [type, data]
+          properties:
+            type: { const: relabeled }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  additionalProperties: false
+                  required: [workspace_id, label]
+                  properties:
+                    workspace_id: { type: string }
+                    label: { type: string }
+        - required: [type, data]
+          properties:
+            type: { const: exited }
+            data:
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  unevaluatedProperties: false
+                  allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+        - required: [type, data]
+          properties:
+            type: { const: expire_failed }
+            data:
+              description: Cleanup failed without retiring the agent; the node retries on later passes.
+              oneOf:
+                - $ref: '#/components/schemas/EmptyEventData'
+                - type: object
+                  unevaluatedProperties: false
+                  allOf: [{ $ref: '#/components/schemas/ActionFailureEventData' }]
+                  required: [expires_at]
+                  properties: { expires_at: { type: string, format: date-time } }
+        - required: [type, data]
+          properties:
+            type: { const: node_enrolled }
+            data:
+              type: object
+              additionalProperties: false
+              required: [name, owner_id]
+              properties:
+                name: { type: string }
+                owner_id: { type: string }
+        - required: [type, data]
+          properties:
+            type: { const: node_connected }
+            data:
+              type: object
+              additionalProperties: false
+              required: [versions, last_revision]
+              properties:
+                versions: { type: object, maxProperties: 16, additionalProperties: { type: string, maxLength: 64 } }
+                last_revision: { type: [integer, 'null'] }
+        - required: [type, data]
+          properties:
+            type: { const: node_disconnected }
+            data: { $ref: '#/components/schemas/EmptyEventData' }
+        - required: [type, data]
+          properties:
+            type: { const: node_stale }
+            data: { $ref: '#/components/schemas/EmptyEventData' }
+        - required: [type, data]
+          properties:
+            type: { const: node_offline }
+            data: { $ref: '#/components/schemas/EmptyEventData' }
+        - required: [type, data]
+          properties:
+            type: { const: schedule_created }
+            space_id: { type: string }
+            agent_id: { type: 'null' }
+            node_id: { type: 'null' }
+            data:
+              type: object
+              $ref: '#/components/schemas/ScheduleEventData'
+              not: { required: [fields] }
+        - required: [type, data]
+          properties:
+            type: { const: schedule_changed }
+            space_id: { type: string }
+            agent_id: { type: 'null' }
+            node_id: { type: 'null' }
+            data:
+              type: object
+              allOf: [{ $ref: '#/components/schemas/ScheduleEventData' }]
+              required: [fields]
+              properties:
+                fields: { type: array, items: { type: string } }
+        - required: [type, data]
+          properties:
+            type: { const: schedule_removed }
+            space_id: { type: string }
+            agent_id: { type: 'null' }
+            node_id: { type: 'null' }
+            data:
+              type: object
+              $ref: '#/components/schemas/ScheduleEventData'
+              not: { required: [fields] }
+        - required: [type, data]
+          properties:
+            type: { const: slept }
+            data:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, pattern: '^idle [1-9][0-9]*[smhd](?![\s\S])' }
+        - required: [type, data]
+          properties:
+            type: { const: woke }
+            data:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason:
+                  oneOf:
+                    - $ref: '#/components/schemas/NodeWakeReason'
+                    - const: operator
+        - required: [type, data]
+          properties:
+            type: { const: sleep_after_changed }
+            data:
+              type: object
+              additionalProperties: false
+              required: [old, new]
+              properties:
+                old: { $ref: '#/components/schemas/GlobalSleepAfter' }
+                new: { $ref: '#/components/schemas/GlobalSleepAfter' }
+
+    EmptyEventData:
+      type: object
+      additionalProperties: false
+    EventStatus:
+      oneOf: [{ $ref: '#/components/schemas/InstanceStatus' }, { const: missing }]
+    EventInstance:
+      type: object
+      oneOf: [{ required: [instance_id] }, { required: [pane_id] }]
+      properties:
+        instance_id: { type: string, minLength: 1 }
+        pane_id: { type: string, minLength: 1 }
+    LaunchEventData:
+      type: object
+      allOf: [{ $ref: '#/components/schemas/EventInstance' }]
+      dependentRequired: { name: [instance_id], herdr_name: [pane_id] }
+      properties:
+        workspace_id: { type: string }
+        name: { type: [string, 'null'] }
+        herdr_name: { type: [string, 'null'] }
+    ActionFailureEventData:
+      type: object
+      required: [error]
+      oneOf: [{ required: [instance_id] }, { required: [pane_id] }]
+      properties:
+        instance_id: { type: [string, 'null'], minLength: 1 }
+        pane_id: { type: [string, 'null'], minLength: 1 }
+        error: { type: string }
+    EventChannelSettings:
+      type: object
+      allOf: [{ $ref: '#/components/schemas/ChannelCreate' }]
+      required: [ord]
+      properties: { ord: { type: integer } }
+    ChannelStateEventData:
+      type: object
+      additionalProperties: false
+      required: [channel_id, type, from, to]
+      properties:
+        channel_id: { type: string }
+        type: { $ref: '#/components/schemas/ChannelType' }
+        label: { $ref: '#/components/schemas/ChannelLabel' }
+        from: { enum: [pending, attached, detached, failed] }
+        to: { enum: [attached, detached, failed] }
+        reason: { type: [string, 'null'], description: Omitted without contact access. }
+    EventAgent:
+      type: object
+      unevaluatedProperties: false
+      allOf: [{ $ref: '#/components/schemas/AgentRecord' }]
+      required: [reports_to]
+      properties:
+        reports_to: { type: [string, 'null'], description: Principal id or null. }
+    EventAgentSnapshot:
+      oneOf:
+        - $ref: '#/components/schemas/EventAgent'
+        - description: Earlier records included a launcher and may predate reports-to, expiration or sleep.
           type: object
-          description: |
-            Type-specific. Reduced for channel events when the caller may not contact the agent: see `GET /v1/events`.
-            `address_changed` carries the channel's `label` (`ChannelLabel`) beside its old and new settings: where the
-            agent lives now, for every reader. `channel_attached`, `channel_detached` and `channel_failed` carry the
-            `label` the node gave with that state (null when it gave none); `channel_added` has none, a configured
-            channel is named by the node that attaches it.
-            A node's retirement writes `agent_retired` with `by: node`, a `cause` and a `reason`, plus `instance_id`
-            and `path` when the node gave them: cause `owner` (its owner ended it in the host: reason `closed`, an
-            instance closed by hand; `worktree_removed`; `settled`, `archived` or `deleted` for a thread), cause
-            `program` (reason `exited`: its program ended and it is not relaunched on exit). A person's has empty
-            data. Expiration cleanup writes it with `by: node`, `cause: deadline`,
-            `reason: expired`, the exact `expires_at` and closed `instance_id` (null when absent, or when the host
-            closes nothing). No separate successful cleanup event is emitted.
-            `expire_failed` records cleanup failure detail without retiring; the node retries on later passes.
-            `agent_restored` (`{instance_id, by: node, agent}`): an agent its host had ended (cause `owner`, on a
-            host with `durable`) is live again under the same id because the host shows its instance again.
-            `agent_changed` carries `by: node` when a node made the agent follow its instance (a host with
-            `describes: host`).
-            `status_changed` (`{old, new, instance_id}`) is written when a report shows an agent's instance in
-            another status, `missing` standing for no instance; and right after `adopted` and `agent_restored`,
-            with `old: missing` and the status the instance has then, because such an agent is bound as it is made
-            and no report will show it gaining its instance. So every agent's time in an instance starts with a
-            `status_changed` whose `old` is `missing`. Events written before hosts keep their older field names (`pane_id`,
-            `herdr_name`, reason `pane_closed`, `checkout_path`).
-      allOf:
-        - if: { properties: { type: { const: slept } }, required: [type] }
-          then:
-            properties:
-              data:
-                type: object
-                additionalProperties: false
-                required: [reason]
-                properties:
-                  reason: { type: string, pattern: '^idle [1-9][0-9]*[smhd](?![\s\S])' }
-        - if: { properties: { type: { const: woke } }, required: [type] }
-          then:
-            properties:
-              data:
-                type: object
-                additionalProperties: false
-                required: [reason]
-                properties:
-                  reason:
-                    oneOf:
-                      - $ref: '#/components/schemas/NodeWakeReason'
-                      - const: operator
-        - if: { properties: { type: { const: sleep_after_changed } }, required: [type] }
-          then:
-            properties:
-              data:
-                type: object
-                additionalProperties: false
-                required: [old, new]
-                properties:
-                  old: { $ref: '#/components/schemas/GlobalSleepAfter' }
-                  new: { $ref: '#/components/schemas/GlobalSleepAfter' }
-        - if:
-            properties:
-              type: { const: agent_retired }
-              data: { type: object, properties: { reason: { const: expired } }, required: [reason] }
-            required: [type, data]
-          then:
-            properties:
-              agent_id: { type: string }
-              node_id: { type: string }
-              space_id: { type: string }
-              data:
-                type: object
-                required: [by, cause, reason, expires_at, instance_id]
-                properties:
-                  by: { const: node }
-                  cause: { const: deadline }
-                  reason: { const: expired }
-                  expires_at: { type: string, format: date-time }
-                  instance_id: { type: [string, 'null'], minLength: 1 }
-        - if: { properties: { type: { const: inference_changed } }, required: [type] }
-          then:
-            properties:
-              agent_id: { type: string }
-              node_id: { type: string }
-              space_id: { type: string }
-              data:
-                type: object
-                additionalProperties: false
-                required: [old, new, instance_id]
-                description: Semantic observation changes while bound, including clearing; reported_at-only updates emit nothing.
-                properties:
-                  old: { $ref: '#/components/schemas/Inference' }
-                  new: { $ref: '#/components/schemas/Inference' }
-                  instance_id: { type: string }
-        - if: { properties: { type: { enum: [schedule_created, schedule_changed, schedule_removed] } }, required: [type] }
-          then:
-            properties:
-              space_id: { type: string }
-              agent_id: { type: 'null' }
-              node_id: { type: 'null' }
-              data: { $ref: '#/components/schemas/ScheduleEventData' }
-        - if: { properties: { type: { const: schedule_changed } }, required: [type] }
-          then:
-            properties:
-              data:
-                type: object
-                required: [fields]
+          additionalProperties: false
+          required: [id, space_id, space_slug, name, kind, launcher, profile, cwd, workspace_label, session_id, resume, relaunch_on_exit, enabled, tags, revision]
+          properties:
+            id: { type: string }
+            space_id: { type: string }
+            space_slug: { type: string }
+            name: { type: string }
+            kind: { $ref: '#/components/schemas/AgentKind' }
+            launcher: { type: string }
+            profile: { type: string }
+            cwd: { type: string }
+            workspace_label: { type: [string, 'null'] }
+            session_id: { type: [string, 'null'] }
+            resume: { type: boolean }
+            relaunch_on_exit: { type: boolean }
+            enabled: { type: boolean }
+            tags: { type: array, items: { type: string } }
+            revision: { type: integer }
+            reports_to: { type: [string, 'null'] }
+            expires_at: { $ref: '#/components/schemas/AgentExpiration' }
+            sleep_after: { $ref: '#/components/schemas/AgentSleepAfter' }
+            asleep_at: { type: [string, 'null'], format: date-time }
+            idle_since: { type: [string, 'null'], format: date-time }
+            sleep_reason: { type: [string, 'null'] }
+            last_wake_at: { type: [string, 'null'], format: date-time }
+    AgentEventChanges:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        space_id: { $ref: '#/components/schemas/TextChange' }
+        node_id: { $ref: '#/components/schemas/TextChange' }
+        name: { $ref: '#/components/schemas/TextChange' }
+        kind: { $ref: '#/components/schemas/TextChange' }
+        profile: { $ref: '#/components/schemas/TextChange' }
+        cwd: { $ref: '#/components/schemas/TextChange' }
+        notes: { $ref: '#/components/schemas/TextChange' }
+        workspace_label:
+          type: object
+          additionalProperties: false
+          required: [old, new]
+          properties:
+            old: { type: [string, 'null'] }
+            new: { type: [string, 'null'] }
+        expires_at:
+          type: object
+          additionalProperties: false
+          required: [old, new]
+          properties:
+            old: { $ref: '#/components/schemas/AgentExpiration' }
+            new: { $ref: '#/components/schemas/AgentExpiration' }
+        sleep_after:
+          type: object
+          additionalProperties: false
+          required: [old, new]
+          properties:
+            old: { $ref: '#/components/schemas/AgentSleepAfter' }
+            new: { $ref: '#/components/schemas/AgentSleepAfter' }
+        enabled: { $ref: '#/components/schemas/FlagChange' }
+        resume: { $ref: '#/components/schemas/FlagChange' }
+        relaunch_on_exit: { $ref: '#/components/schemas/FlagChange' }
+        tags:
+          type: object
+          additionalProperties: false
+          required: [old, new]
+          properties:
+            old: { type: array, items: { type: string } }
+            new: { type: array, items: { type: string } }
+        artifacts:
+          type: object
+          additionalProperties: false
+          required: [old, new]
+          properties:
+            old: { $ref: '#/components/schemas/Artifacts' }
+            new: { $ref: '#/components/schemas/Artifacts' }
+    TextChange:
+      type: object
+      additionalProperties: false
+      required: [old, new]
+      properties:
+        old: { type: string }
+        new: { type: string }
+    FlagChange:
+      description: Changes use the stored 0/1 values, unlike the booleans in an agent snapshot.
+      type: object
+      additionalProperties: false
+      required: [old, new]
+      properties:
+        old: { enum: [0, 1] }
+        new: { enum: [0, 1] }
+    RetirementEventData:
+      description: A person's retirement has empty data. Only deadline cleanup records the exact expiry.
+      oneOf:
+        - $ref: '#/components/schemas/EmptyEventData'
+        - type: object
+          additionalProperties: false
+          required: [by, cause, reason]
+          properties:
+            by: { const: node }
+            cause: { enum: [owner, program] }
+            reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$', not: { const: expired }, description: 'E.g. `closed`, `worktree_removed`, `settled`, `archived`, `deleted` (owner) or `exited` (program).' }
+            instance_id: { type: string, minLength: 1 }
+            path: { type: string, pattern: '^/' }
+        - type: object
+          additionalProperties: false
+          required: [by, cause, reason, expires_at, instance_id]
+          properties:
+            by: { const: node }
+            cause: { const: deadline }
+            reason: { const: expired }
+            expires_at: { type: string, format: date-time }
+            instance_id: { type: [string, 'null'], minLength: 1, description: 'Closed instance, or null when none was closed.' }
+        - type: object
+          additionalProperties: false
+          required: [by, reason, pane_id]
+          properties:
+            by: { const: node }
+            reason: { enum: [pane_closed, exited] }
+            pane_id: { type: string, minLength: 1 }
+        - type: object
+          additionalProperties: false
+          required: [by, reason, checkout_path]
+          properties:
+            by: { const: node }
+            reason: { const: worktree_removed }
+            checkout_path: { type: string }
+        - type: object
+          additionalProperties: false
+          required: [by, reason, expires_at, pane_id]
+          properties:
+            by: { const: node }
+            reason: { const: expired }
+            expires_at: { type: string, format: date-time }
+            pane_id: { type: [string, 'null'], minLength: 1 }
+
     EventPage:
       type: object
       additionalProperties: false
-      required: [events, next]
+      required: [events, next, prev]
       properties:
         events: { type: array, items: { $ref: '#/components/schemas/Event' } }
+        prev: { type: [integer, 'null'], description: 'Lowest seq scanned in descending order if older rows remain, before visibility filtering. Pass as `before`. Null at the end or in ascending order.' }
         next: { type: integer, description: 'Highest seq scanned (`since` when nothing was); pass as `since` for the next page, or with `order=desc` for what came after this one.' }
 
     # ---- usage
@@ -2041,7 +2715,10 @@ components:
         from: { type: string }
         to: { type: string }
         by: { type: array, items: { type: string, enum: [agent, space, node, role, name, model, hour, session] } }
-        rows: { type: array, items: { $ref: '#/components/schemas/UsageRow' } }
+        rows: { type: array, maxItems: 10000, items: { $ref: '#/components/schemas/UsageRow' } }
+        next:
+          type: [string, 'null']
+          description: Opaque `cursor` for the next page, null on the last page. Omitted without `limit`.
     UsageFrame:
       description: '`data` of an ephemeral `event: usage` frame on /v1/stream: per agent, the change since the previous stored values (an unknown cost counts as 0).'
       type: object
@@ -2207,6 +2884,9 @@ components:
               status: { $ref: '#/components/schemas/InstanceStatus' }
               focused: { type: boolean, description: Must be explicitly false in the report for the server to accept a sleep request. }
               session_id: { $ref: '#/components/schemas/ReportedSession' }
+              usage_session:
+                type: string
+                description: Optional usage reader session key when no session reference was available. Only for display, never resume, matching, sleep or inference.
               session_mtime:
                 type: string
                 format: date-time

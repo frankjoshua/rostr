@@ -44,6 +44,12 @@ check() {
   wait_eq "u-claude subagent" 10 "1 1 0 0 0 0 false" row "$C" subagent null fake-haiku   # no price: cost unknown
   wait_eq "u-quiet main, found by folder" 40 "300 50 3000 50 5 0.03 true" row "$Q" main null fake-opus
   wait_eq "u-quiet advisor" 10 "40 4 0 0 2 0.004 true" row "$Q" advisor scribe fake-gpt
+  for id in "$O" "$C" "$Q"; do
+    session=$(api GET "/v1/usage?agent=$id&by=session" | jq -er '.rows[0].session')
+    api GET "/v1/agents/$id" | jq -e --arg s "$session" '.agent.current_session == $s' >/dev/null \
+      || fail "agent $id did not identify its usage session"
+  done
+  api GET "/v1/agents/$Q" | jq -e '.agent.session_id == null' >/dev/null || fail "usage guess became a resume target"
 }
 
 say "1. /v1/usage per role, name and model"

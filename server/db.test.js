@@ -65,6 +65,8 @@ test('migration: older databases gain agent metadata and node columns on open, r
   db.exec('ALTER TABLE agents DROP COLUMN reports_to'); // the agents table as released before the column
   db.exec('ALTER TABLE agents DROP COLUMN artifacts');
   db.exec('ALTER TABLE agents DROP COLUMN expires_at');
+  db.exec('ALTER TABLE agents DROP COLUMN status_since');
+  db.exec('ALTER TABLE instances DROP COLUMN usage_session');
   for (const col of ['sleep_after', 'asleep_at', 'idle_since', 'sleep_reason', 'sleep_uid', 'last_wake_at', 'sleep_activity_at']) {
     db.exec(`ALTER TABLE agents DROP COLUMN ${col}`);
   }
@@ -116,6 +118,8 @@ test('migration: older databases gain agent metadata and node columns on open, r
   assert.equal(db.prepare("SELECT expires_at FROM agents WHERE id = 'a'").get().expires_at, expiresAt);
   assert.equal(db.prepare("SELECT inference FROM instances WHERE agent_id = 'a'").get().inference, inference);
   assert.equal(db.prepare("SELECT sleep_activity_at FROM agents WHERE id = 'a'").get().sleep_activity_at, activityAt);
+  assert.equal(db.prepare("SELECT status_since FROM agents WHERE id = 'a'").get().status_since, activityAt);
+  assert.equal(db.prepare("SELECT usage_session FROM instances WHERE agent_id = 'a'").get().usage_session, null);
   assert.equal(db.prepare("SELECT value FROM settings WHERE key = 'sleep_after'").get().value, '24h');
   db.close();
 });

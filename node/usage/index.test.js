@@ -188,6 +188,9 @@ test('a session file is counted for one agent: the one that names it, else the f
   // across passes: the file moves to the agent that names it, which goes on where the other stopped
   const state = emptyState();
   assert.deepEqual(inputs(collectUsage([guessing(B)], state, { home: h, now: NOW })), { [B]: 10 });
+  const usageSessions = {};
+  assert.deepEqual(collectUsage([guessing(B), guessing(C)], state, { home: h, now: NOW, usageSessions }), []);
+  assert.deepEqual(usageSessions, { [B]: file });
   fs.appendFileSync(file, line(2, 5, 1));
   assert.deepEqual(inputs(collectUsage([guessing(B), named], state, { home: h, now: NOW + 1 })), { [A]: 5 });
   assert.deepEqual(collectUsage([guessing(B), named], state, { home: h, now: NOW + 2 }), []);

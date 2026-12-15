@@ -125,7 +125,7 @@ function upgrade(state) {
 // One pass. agents: usageAgents(); state: usage.json (mutated). Returns report.usage items for the keys
 // that changed, of agents whose files are all read up to date (while one of an agent's files is still
 // being caught up its keys wait, so the server never gets a partial total).
-function collectUsage(agents, state, { prices = {}, now = Date.now(), home = os.homedir(), budget = PASS_BYTES, meter = null, log = () => {} } = {}) {
+function collectUsage(agents, state, { prices = {}, now = Date.now(), home = os.homedir(), budget = PASS_BYTES, meter = null, usageSessions, log = () => {} } = {}) {
   if (state.v !== VERSION) upgrade(state);
   const ctx = readerContext(home, now);
   const dirty = new Set(state.dirty);
@@ -160,6 +160,8 @@ function collectUsage(agents, state, { prices = {}, now = Date.now(), home = os.
       if (!found || taken.has(found.files[0].path)) continue;
       taken.add(found.files[0].path);
       located.set(a, found);
+      // Without a host reference only the reader knows which session it charges, even on a quiet pass.
+      if (!a.session && usageSessions) usageSessions[a.agent_id] = found.session;
     } catch (e) {
       log(`usage: ${a.kind} agent ${a.agent_id}: ${e.message}`);
     }

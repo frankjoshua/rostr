@@ -6,16 +6,27 @@ const { resolvePrincipal } = require('./auth');
 const { subjectFor } = require('./model/access');
 const { STATUS, RostrError, fail } = require('./model/errors');
 const { TOKENS } = require('./model/usage');
+const { eventSeq } = require('./model/nodes');
 
 const MAX_BODY = 1_000_000;
 const SSE_KEEPALIVE_MS = 25_000; // below the proxy read timeout (spec §11: ≥ 120 s)
 const SSE_REPLAY_PAGE = 500;     // events replayed per turn of the event loop
 const SSE_BUFFER_MAX = 4 << 20;  // bytes queued for a reader that is not reading, before it is cut off
 
-// [method, path, handler, success status]. Handlers get {caller, params, query, body} and return the JSON body.
+function preferenceRevision(header) {
+  if (header === undefined) return undefined;
+  const match = /^("?)([1-9]\d*)\1$/.exec(header);
+  const revision = Number(match?.[2]);
+  if (!Number.isSafeInteger(revision)) fail('bad_request', 'If-Match must be one positive integer revision');
+  return revision;
+}
+
+// [method, path, handler, success status]. Handlers get {caller, params, query, body, ifMatch} and return the JSON body.
 function routes(model) {
   return [
     ['GET', '/v1/me', ({ caller }) => model.me(caller)],
+    ['GET', '/v1/me/preferences/:app', ({ caller, params }) => model.getPreferences(caller, params.app)],
+    ['PUT', '/v1/me/preferences/:app', ({ caller, params, body, ifMatch }) => model.setPreferences(caller, params.app, body, preferenceRevision(ifMatch))],
     ['GET', '/v1/spaces', ({ caller }) => model.listSpaces(caller)],
     ['POST', '/v1/spaces', ({ caller, body }) => model.createSpace(caller, body), 201],
     ['GET', '/v1/settings/sleep-after', () => model.getSleepSettings()],
@@ -103,7 +114,7 @@ function createApp({ db, model, opts = {} }) {
 
   const corsHeaders = (req) => (corsOrigins.includes(req.headers.origin) ? {
     'access-control-allow-origin': req.headers.origin, vary: 'Origin',
-    'access-control-allow-headers': 'authorization, content-type', 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'access-control-allow-headers': 'authorization, content-type, if-match', 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   } : {});
 
   function send(req, res, status, body) {
@@ -118,11 +129,11 @@ function createApp({ db, model, opts = {} }) {
   // Usage frames are live only: no id, never stored or replayed.
   function stream(req, res, caller, query) {
     const from = query.since ?? req.headers['last-event-id'];
-    if (from != null && (!/^\d+$/.test(from) || !Number.isSafeInteger(Number(from)))) fail('bad_request', 'since must be an event seq');
-    res.writeHead(200, { ...corsHeaders(req), 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    let since = eventSeq(from ?? 0);
+    res.writeHead(200, { ...corsHeaders(req), 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no', connection: 'keep-alive' });
     res.write(': rostr\n\n');
     let who = caller;
-    let since = Number(from ?? 0);
     let replaying = from != null;
     let open = true;
     const close = () => {
@@ -215,7 +226,7 @@ function createApp({ db, model, opts = {} }) {
       try { params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(match[i + 1])])); } catch { fail('bad_request', 'malformed path'); }
       const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJson(req) : undefined;
       if (body !== undefined && (body === null || typeof body !== 'object' || Array.isArray(body))) fail('bad_request', 'body must be a JSON object');
-      return send(req, res, r.status, r.handler({ caller, params, query, body }));
+      return send(req, res, r.status, r.handler({ caller, params, query, body, ifMatch: req.headers['if-match'] }));
     }
     return fail('not_found', 'no such route');
   }

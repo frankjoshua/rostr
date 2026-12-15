@@ -313,8 +313,9 @@ async function main(file = configArg() ?? configPath()) {
       // usage after the launches, so `after` has a fresh agent's session ref; readers log, never throw
       const meter = { left: PASS_BYTES };
       let inference = {};
+      const usageSessions = {};
       if (readers) {
-        queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log, meter }));
+        queueUsage(pending, collectUsage(usageAgents(input.desired, bindings, after), usage, { prices: cfg.usage.prices, log, meter, usageSessions }));
         inference = collectInference(inferenceAgents(input.desired, bindings, after), usage, { log, meter });
       }
       writeJson('report.json', pending);
@@ -337,7 +338,7 @@ async function main(file = configArg() ?? configPath()) {
       const step = attachStep(after, bindings, new Set([...refused, ...sleeping]));
       const wakeRequests = [...Object.entries(localWakes).map(([agent_id, w]) => ({ agent_id, asleep_at: w.asleep_at, reason: w.reason })), ...applied.wakeRequests];
       const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, host, getType, node, revision, links: cfg.links,
-        inference, ...step, agentChanges: work.changes, sleepRequests, wakeRequests });
+        inference, usageSessions, ...step, agentChanges: work.changes, sleepRequests, wakeRequests });
       link.send(frame, () => { markSent(pending, frame); save('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
       if (failing) { log(`passes work again${failing.more ? ` (${failing.more + 1} failed)` : ''}`); failing = null; }
