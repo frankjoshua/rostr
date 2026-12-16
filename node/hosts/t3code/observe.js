@@ -26,9 +26,9 @@ function statusOf(thread, detail) {
   if ((detail?.pendingRequestCount ?? 0) > 0) return 'blocked'; // an approval or a question waits for a person
   if (['preparing', 'queued', 'starting', 'running', 'waiting'].includes(thread.status)) return 'working';
   if (thread.blockedOnThreadWait === true || (thread.pendingBackgroundTasks ?? []).some(holds)) return 'working';
-  // A finished turn waits for its owner's eyes, unless the owner put the thread off: T3 hides a snoozed thread
-  // until its time, and wakes it by itself when it asks, fails or gets a message.
-  if (thread.status === 'completed') return thread.snoozed ? 'idle' : 'done';
+  // A finished turn waits for its owner's eyes, unless the owner put the thread off: T3 hides a snoozed or settled
+  // thread until its time or next message, and wakes it by itself when it asks, fails or gets input.
+  if (thread.status === 'completed') return thread.snoozed || thread.settled ? 'idle' : 'done';
   if (thread.status === 'failed') return 'blocked'; // as an omp provider error is
   return 'idle'; // idle, interrupted, cancelled, rolled_back
 }
@@ -42,14 +42,16 @@ function tokensOf(thread, detail) {
     detail?.branch && { name: 'branch', text: String(detail.branch).slice(0, 120) },
     thread.runtimeMode && { name: 'mode', text: String(thread.runtimeMode) },
     thread.snoozed && { name: 'snoozed', text: thread.snoozedUntil ? `until ${thread.snoozedUntil}` : 'snoozed' },
+    thread.settled && { name: 'settled', text: 'settled' },
   ].filter(Boolean).map((t) => ({ source: SOURCE, ...t })));
 }
 
-// threads: every unsettled thread (t3_thread_list); details: Map thread id → t3_thread_read `thread`, for those
-// read; projects: Map project id → {title, workspaceRoot}; drivers: Map provider instance id → driver kind.
-// An archived thread is no instance: it left the owner's lists like a settled one.
-function toObserved(threads, { details = new Map(), projects = new Map(), drivers = new Map() } = {}) {
-  return threads.filter((t) => !t.settled && details.get(t.threadId)?.archived !== true).map((t) => {
+// threads: every unsettled thread (t3_thread_list) plus any settled persistent threads read directly; details: Map
+// thread id → t3_thread_read `thread`, for those read; projects: Map project id → {title, workspaceRoot}; drivers:
+// Map provider instance id → driver kind; keepSettled: Set of thread ids that stay observed while settled (archived
+// threads still leave).
+function toObserved(threads, { details = new Map(), projects = new Map(), drivers = new Map(), keepSettled = new Set() } = {}) {
+  return threads.filter((t) => (!t.settled || keepSettled.has(t.threadId)) && details.get(t.threadId)?.archived !== true).map((t) => {
     const detail = details.get(t.threadId);
     const project = projects.get(t.projectId);
     const subagentOf = t.relationshipToParent === 'subagent' && t.parentThreadId ? t.parentThreadId : null;

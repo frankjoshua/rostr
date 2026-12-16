@@ -75,6 +75,24 @@ test('observe: every unsettled thread of every project, described by T3', async 
   assert.deepEqual(instances[1].inference.model, { id: 'claude-example', provider: 'claudeAgent', source: 't3-thread', reported_at: '2026-10-06T12:00:00.000Z' });
 });
 
+test('observe with keep: a settled persistent thread stays observed as idle until archived or deleted', async (t) => {
+  const state = world([
+    t1({ status: 'completed', settled: true, settledAt: '2026-10-06T12:30:00.000Z', worktreePath: '/home/alice/.t3/worktrees/app/fix' }),
+    t2({ status: 'completed', settled: true, archived: true }),
+    thread({ threadId: 't-gone', projectId: 'p1', deleted: true }),
+  ]);
+  const { host } = await hostOn(t, state);
+  assert.deepEqual((await host.observe()).instances, []);
+  const { instances } = await host.observe({ keep: ['t1', 't2', 't-gone', 't1'] });
+  assert.deepEqual(instances.map((p) => [p.id, p.status, p.cwd, p.workspace_label]),
+    [['t1', 'idle', '/home/alice/.t3/worktrees/app/fix', 'app']]);
+  assert.ok(instances[0].tokens.some((tok) => tok.name === 'settled' && tok.text === 'settled'));
+  assert.deepEqual(snapshotProblems({ instances }), []);
+  // once archived or deleted, even keep stops observing it so fate() can retire it
+  state.threads[0] = t1({ status: 'completed', settled: true, archived: true });
+  assert.deepEqual((await host.observe({ keep: ['t1'] })).instances, []);
+});
+
 test('observe reads a thread only when it is new, changed, or waiting in its run', async (t) => {
   const state = world([t1(), t2()]);
   const { host, reads } = await hostOn(t, state);

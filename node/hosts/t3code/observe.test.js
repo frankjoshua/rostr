@@ -43,12 +43,20 @@ test('toObserved: what a thread lacks is absent, never guessed', () => {
   assert.equal(local.cwd, '/home/alice/app');
 });
 
-test('toObserved: a settled or archived thread is no instance; a subagent\'s thread reports to its parent\'s', () => {
+test('toObserved: a settled or archived thread is no instance unless kept while settled; a subagent\'s thread reports to its parent\'s', () => {
   const open = item(), settled = item({ threadId: 't-settled', settled: true, settledAt: '2026-10-06T12:30:00.000Z' }), archived = item({ threadId: 't-archived' });
   const child = item({ threadId: 't-child', parentThreadId: open.threadId, relationshipToParent: 'subagent' });
   const fork = item({ threadId: 't-fork', parentThreadId: open.threadId, relationshipToParent: 'fork' });
-  const out = toObserved([open, settled, archived, child, fork], { ...lookups, details: new Map([['t-archived', detail({ threadId: 't-archived', archived: true })]]) });
+  const details = new Map([['t-archived', detail({ threadId: 't-archived', archived: true })]]);
+  const out = toObserved([open, settled, archived, child, fork], { ...lookups, details });
   assert.deepEqual(out.map((p) => [p.id, p.owner ?? null]), [[open.threadId, null], ['t-child', { instance: open.threadId }], ['t-fork', null]]);
+  // a persistent agent's settled thread stays observed as idle with a settled token; archiving still drops it
+  const archivedSettled = item({ threadId: 't-arch-settled', settled: true });
+  details.set('t-arch-settled', detail({ threadId: 't-arch-settled', settled: true, archived: true }));
+  const kept = toObserved([open, settled, archivedSettled], { ...lookups, details, keepSettled: new Set(['t-settled', 't-arch-settled']) });
+  assert.deepEqual(kept.map((p) => [p.id, p.status]), [[open.threadId, 'done'], ['t-settled', 'idle']]);
+  assert.ok(kept[1].tokens.some((tok) => tok.name === 'settled' && tok.text === 'settled'));
+  assert.deepEqual(snapshotProblems({ instances: kept }), []);
 });
 
 test('statusOf: a pending request blocks; a run under way or held by background work is working; an ended one says how it ended', () => {

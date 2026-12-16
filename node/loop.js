@@ -184,9 +184,17 @@ async function main(file = configArg() ?? configPath()) {
   }
 
   // What the host shows now, with the sleep screens among it told apart and each bound omp session's last write
-  // (bound: the bindings to read those by). → { snapshot, now }; snapshot.instances are what a pass works on.
+  // (bound: the bindings to read those by). On a durable host, persistent agents (relaunch_on_exit true) name their
+  // bound instance so the adapter can keep observing them when the host hides quiet instances. → { snapshot, now }.
   async function look(bound) {
-    const snapshot = await host.observe();
+    const now0 = Date.now();
+    const keep = durable
+      ? desired.agents
+          .filter((a) => a.relaunch_on_exit !== false && !ended[a.id] && !isExpired(a, now0))
+          .map((a) => bound[a.id]?.instance_id ?? (adapter.traits.sessions === 'host' ? a.session_id : null))
+          .filter(Boolean)
+      : [];
+    const snapshot = await host.observe(keep.length ? { keep } : undefined);
     const now = Date.now();
     if (host.screens && anyAsleep(desired)) markAsleep(snapshot.instances, await host.screens(snapshot), bindings, desired);
     if (readers && desired.sleep_after) observeSessionActivity(snapshot.instances, bound, desired.agents, now);

@@ -87,21 +87,37 @@ function hostOver(mcp, { settings: s, environmentId, clock = Date.now }) {
   // Every unsettled thread T3 lists as one, with what only a read of the thread says (its worktree, its branch,
   // whether a request waits for a person): read when the thread is new, changed (its time or its status moved), or
   // waiting in its run. All or nothing.
+  // `keep`: bound thread ids of persistent agents (relaunch_on_exit true) that survive being settled in T3 (PR
+  // merge, idle settle, sidebar tidy); if not in the unsettled list, read directly and kept while not archived or
+  // deleted, so their agent and t3-thread channel stay live for the next prompt.
   // T3 keeps two kinds of thread out of its own lists, and so they are no agents: the threads of an agent's
   // subagents (unless `subagents`), and the agent steps of workflow runs, which this surface marks only by who
   // made them (the environment itself: `system`, on the `server`).
-  async function observe() {
+  async function observe({ keep = [] } = {}) {
     const threads = await pages('t3_thread_list', { allProjects: true, settled: false, includeSubagents: s.subagents }, 'threads');
     const shown = threads.filter((t) => (s.subagents || t.relationshipToParent !== 'subagent') && !(t.createdBy === 'system' && t.creationSource === 'server'));
-    if (!lookups || clock() - lookups.at > LOOKUP_MS
-      || shown.some((t) => !lookups.projects.has(t.projectId) || !lookups.drivers.has(t.providerInstanceId))) lookups = await lookup();
     const listed = new Set(shown.map((t) => t.threadId));
-    for (const id of [...details.keys()]) if (!listed.has(id)) details.delete(id);
+    const extraIds = [...new Set(keep)].filter((id) => typeof id === 'string' && id && !listed.has(id));
+    const kept = (await Promise.all(extraIds.map(async (id) => {
+      try {
+        const thread = await read(id);
+        return thread && !thread.archived ? thread : null;
+      } catch (e) {
+        if (e.failure?.code === 'thread_not_found') return null;
+        throw e;
+      }
+    }))).filter(Boolean);
+    const keptIds = new Set(kept.map((t) => t.threadId));
+    const allShown = [...shown, ...kept];
+    if (!lookups || clock() - lookups.at > LOOKUP_MS
+      || allShown.some((t) => !lookups.projects.has(t.projectId) || !lookups.drivers.has(t.providerInstanceId))) lookups = await lookup();
+    for (const id of [...details.keys()]) if (!listed.has(id) && !keptIds.has(id)) details.delete(id);
     const at = (t) => `${t.updatedAt} ${t.status}`;
+    for (const t of kept) details.set(t.threadId, { at: at(t), thread: t });
     await Promise.all(shown.filter((t) => t.status === 'waiting' || details.get(t.threadId)?.at !== at(t))
       .map(async (t) => details.set(t.threadId, { at: at(t), thread: await read(t.threadId) })));
     const known = new Map([...details].map(([id, d]) => [id, d.thread]));
-    return { instances: toObserved(shown, { details: known, projects: lookups.projects, drivers: lookups.drivers }) };
+    return { instances: toObserved(allShown, { details: known, projects: lookups.projects, drivers: lookups.drivers, keepSettled: keptIds }) };
   }
 
   // What became of bound threads that are no longer listed: settled, archived, deleted, or nothing an owner did.

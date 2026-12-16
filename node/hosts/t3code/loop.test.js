@@ -128,6 +128,56 @@ test('a T3 Code node: threads are registered as agents, follow their titles, and
   assert.equal(box.loop.code, null);
 });
 
+test('a T3 Code node: a persistent agent (relaunch_on_exit true) keeps its binding and channel when its thread is settled, and retires only if archived or deleted', async (t) => {
+  const AGENT_2 = '0192f1c4-0000-7000-8000-0000000000a2';
+  const state = world([
+    thread({ threadId: 't-standing', projectId: 'p1', title: 'Standing agent', status: 'completed', link: 'https://t3.example.net/threads/env-1/t-standing' }),
+    thread({ threadId: 't-worker', projectId: 'p1', title: 'One-off worker', status: 'completed', link: 'https://t3.example.net/threads/env-1/t-worker' }),
+  ]);
+  const box = await sandbox(t, state);
+  await until('the hello', () => box.frames.some((f) => f.type === 'hello'), box.loop);
+  box.send({
+    revision: 2,
+    agents: [
+      agentRow({ id: AGENT_1, name: 'Standing agent', session_id: 't-standing', relaunch_on_exit: true }),
+      agentRow({ id: AGENT_2, name: 'One-off worker', session_id: 't-worker', relaunch_on_exit: false }),
+    ],
+    bindings: {
+      [AGENT_1]: { instance_id: 't-standing', uid: null },
+      [AGENT_2]: { instance_id: 't-worker', uid: null },
+    },
+  });
+  await box.next('both agents bound', (f) => f.instances.filter((i) => i.agent_id).length === 2);
+
+  // both threads settle (e.g. PR merge / idle settle / sidebar tidy):
+  // the worker retires as before; the standing agent stays bound with a live t3-thread channel
+  state.threads[0] = thread({ ...state.threads[0], settled: true, settledAt: '2026-10-06T12:20:00.000Z' });
+  state.threads[1] = thread({ ...state.threads[1], settled: true, settledAt: '2026-10-06T12:20:00.000Z' });
+  const settled = await box.next('worker retired while standing stays bound',
+    (f) => f.agent_changes.some((c) => c.op === 'retire' && c.agent_id === AGENT_2));
+  assert.deepEqual(settled.agent_changes, [{ op: 'retire', agent_id: AGENT_2, cause: 'owner', reason: 'settled', instance_id: 't-worker' }]);
+  assert.deepEqual(settled.instances.map((i) => [i.id, i.agent_id, i.status]), [['t-standing', AGENT_1, 'idle']]);
+  assert.ok(settled.instances[0].tokens.some((tok) => tok.name === 'settled'));
+  assert.equal(settled.channels.length, 1);
+  assert.equal(settled.channels[0].agent_id, AGENT_1);
+  assert.equal(settled.channels[0].type, 't3-thread');
+  assert.equal(settled.channels[0].config.thread_id, 't-standing');
+  assert.equal(box.readState('ended.json')[AGENT_1], undefined);
+
+  // sending a wake reactivates the thread: status moves back to working and settled token clears
+  box.send({ revision: 3, agents: [agentRow({ id: AGENT_1, name: 'Standing agent', session_id: 't-standing', relaunch_on_exit: true })],
+    bindings: { [AGENT_1]: { instance_id: 't-standing', uid: null } } });
+  state.threads[0] = thread({ ...state.threads[0], settled: false, settledAt: null, status: 'running', updatedAt: '2026-10-06T12:25:00.000Z' });
+  const woken = await box.next('standing agent woken', (f) => f.instances[0]?.status === 'working');
+  assert.equal(woken.instances[0].agent_id, AGENT_1);
+  assert.equal(woken.instances[0].tokens.some((tok) => tok.name === 'settled'), false);
+
+  // archiving the standing agent's thread still retires it
+  state.threads[0] = thread({ ...state.threads[0], settled: true, archived: true });
+  const archived = await box.next('standing agent archived', (f) => f.agent_changes.some((c) => c.op === 'retire' && c.agent_id === AGENT_1));
+  assert.deepEqual(archived.agent_changes, [{ op: 'retire', agent_id: AGENT_1, cause: 'owner', reason: 'archived', instance_id: 't-standing' }]);
+});
+
 test('a T3 Code node while T3 is not running: no report says its threads are gone, the failure is logged once, and it carries on when T3 is back', async (t) => {
   const state = world([thread({ threadId: 't1', projectId: 'p1', title: 'Fix the build' })]);
   const box = await sandbox(t, state);

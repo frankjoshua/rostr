@@ -112,13 +112,16 @@ instance, described by T3:
   or a question waits for you or the run failed, `done` after a completed run, else `idle`. A snoozed thread
   whose run completed is `idle` too: you put it off, and T3 wakes it by itself when it needs you.
 - `links.web` is T3's own link to the thread, `inference.model` its model, and its tokens (source `t3-thread`)
-  are `pr`, `branch`, `mode` and `snoozed`.
+  are `pr`, `branch`, `mode`, `snoozed` and (for persistent settled threads) `settled`.
 - The threads of an agent's subagents and the agent steps of workflow runs, which T3 keeps out of its own
   thread lists, are no agents. With `[host] subagents = true` a subagent's thread is one, reporting to the
   agent of its parent thread.
-- Settle, archive or delete a thread and its agent is retired (`agent_retired`, cause `owner`, reason
-  `settled`, `archived` or `deleted`). Open a settled or archived thread again and it is the same agent again,
-  with its id, history and everything rostr kept of it (`agent_restored`). An agent you retire in rostr leaves
+- Settle, archive or delete a thread and an auto-registered agent (`relaunch_on_exit` false) is retired
+  (`agent_retired`, cause `owner`, reason `settled`, `archived` or `deleted`). Open a settled or archived thread
+  again and it is the same agent again, with its id, history and everything rostr kept of it (`agent_restored`).
+  A persistent agent (`relaunch_on_exit` true, such as one adopted or rebound onto a thread) stays live and
+  keeps its `t3-thread` channel when its thread is settled (shown as `idle` with a `settled` token), so future
+  prompts still reach it; archiving or deleting the thread still retires it. An agent you retire in rostr leaves
   its thread alone, and that thread is not registered again while it stays open.
 - rostr starts nothing there: `POST /v1/agents` on such a node, and moving an agent to it with `PATCH`/`PUT`, answer 409
   `host_cannot_launch`. Agents come from `[register]`, `rostr adopt`, or `rostr agent rebind` (to move an existing
