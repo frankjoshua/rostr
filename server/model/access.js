@@ -83,8 +83,9 @@ function accessModel(ctx) {
   const getSleepSettings = () => ({ sleep_after: readSleepAfter.get()?.value ?? null });
 
   function setSleepSettings(caller, body) {
-    if (caller.principal.type === 'node' || (!isServerOwner(caller, 'manage') &&
-      !db.prepare('SELECT id FROM spaces').all().every((s) => canDo(caller, 'manage', { space: s.id })))) {
+    const spaces = db.prepare('SELECT id FROM spaces').all();
+    if (caller.principal.type === 'node' || (!isServerOwner(caller, 'manage')
+      && (!spaces.length || !spaces.every((s) => canDo(caller, 'manage', { space: s.id }))))) {
       fail('forbidden', 'operator on every space required');
     }
     if (!body || !Object.hasOwn(body, 'sleep_after') || Object.keys(body).length !== 1

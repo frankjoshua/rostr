@@ -469,6 +469,14 @@ test('responses conform to openapi.yaml', async (t) => {
   });
   conform('GET', '/v1/node', unauthorized, null, '');
   assert.equal(unauthorized, 401);
+  const viewerNodeToken = (await expect(201, 'POST', '/v1/tokens', { body: { principal: office.id, scope: 'viewer' } })).token;
+  const forbiddenNode = await new Promise((resolve) => {
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/node`, { headers: { authorization: `Bearer ${viewerNodeToken}` } });
+    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.on('error', () => {});
+  });
+  conform('GET', '/v1/node', forbiddenNode, null, '');
+  assert.equal(forbiddenNode, 403);
   const node = connect(office.token);
   await node.opened;
   node.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] }, versions: { node: '0.2.0', herdr: '0.8.2' }, channel_types: ['herdr-pane', 'buzz'], profiles: ['claude', 'omp'],
@@ -912,7 +920,7 @@ test('responses conform to openapi.yaml', async (t) => {
   })).agent;
   assert.deepEqual([reboundThread.id, reboundThread.node_id, reboundThread.name, reboundThread.kind], [reviewer.id, laptop.id, 'Another', 'gemini']);
   await expect(200, 'POST', '/v1/agents/{ref}/rebind', {
-    params: { ref: reviewer.id }, body: { node: laptop.id, instance_id: 'thread-2' },
+    params: { ref: reviewer.id }, body: { node: laptop.id, instance_id: 'thread-2', expect_cwd: thread.cwd, takeover_registered: true, relaunch_on_exit: true },
   });
   const backToHerdr = (await expect(200, 'POST', '/v1/agents/{ref}/rebind', {
     params: { ref: reviewer.id }, body: { node: office.id, instance_id: 'w1:p1', profile: 'claude', name: 'reviewer' },

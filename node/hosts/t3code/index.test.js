@@ -181,6 +181,15 @@ test('observe is all or nothing: a thread that cannot be read, or an answer that
   await assert.rejects(broken.observe(), /T3 Code t3_thread_list: unexpected answer/);
 });
 
+test('a missing or mismatched read is neither a new channel nor evidence of deletion', async () => {
+  for (const reply of [null, t2({ archived: true })]) {
+    const host = adapter.hostOver({ call: async (tool) => tool === 't3_thread_list' ? { threads: [] } : { thread: reply } },
+      { settings: adapter.settings({ url: 'http://localhost:1' }), environmentId: 'env-1' });
+    await assert.rejects(host.observe({ keep: ['t1'] }), /unexpected thread/);
+    await assert.rejects(host.fate(['t1']), /unexpected thread/);
+  }
+});
+
 test('fate: what the record says became of threads no longer listed', async (t) => {
   const { host } = await hostOn(t, world([
     t1({ settled: true, settledAt: '2026-10-06T13:00:00.000Z' }), t2({ archived: true }),

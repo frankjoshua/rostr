@@ -1572,6 +1572,79 @@ function threads() {
   return w;
 }
 
+test('moving back to an existing pane holds the old thread for rollback without registering a duplicate', () => {
+  const w = threads();
+  w.grant();
+  w.hello();
+  const ch = w.buzz();
+  const pane = w.inst({ session_id: 'native', status: 'idle' });
+  w.report({ instances: [pane], channels: [w.chan(), w.att(ch.id, 'attached', { display: { text: 'old bridge' } })] });
+  w.send();
+  const move = (node, instance_id, expect_cwd, profile) => w.model.rebindAgent(w.alice(), w.cio.id,
+    { node, instance_id, expect_cwd, profile, takeover_registered: true, relaunch_on_exit: true }).agent;
+  const there = move(w.laptop.id, 'thread-1', '/home/alice/app');
+  assert.deepEqual([there.id, there.session_id, there.current_session], [w.cio.id, 'thread-1', 'thread-1']);
+  assert.deepEqual(there.channels.map((c) => [c.type, c.state, c.display]), [['buzz', 'pending', null]]);
+  const left = w.model.desiredFor(w.office.id);
+  assert.deepEqual(left.released, { 'w1:p1': 't1' });
+  assert.ok(left.revision > w.cio.revision);
+  const reg = { op: 'register', instance_id: pane.id, space: 'work', name: 'CIO', kind: 'omp', profile: 'omp', cwd: pane.cwd, session_id: pane.session_id };
+  w.model.issueGrant(w.alice(), { subject_type: 'principal', subject: { principal: w.office.id }, role: 'operator', object_type: 'space', object: { space: 'work' } });
+  w.report({ revision: left.revision, instances: [{ ...pane, agent_id: null }], channels: [], agent_changes: [reg] });
+  assert.deepEqual(w.model.desiredFor(w.office.id).agents, []);
+  const back = move(w.office.id, pane.id, pane.cwd, 'omp');
+  assert.deepEqual([back.id, back.node_id, back.kind, back.session_id], [w.cio.id, w.office.id, 'omp', 'native']);
+  assert.deepEqual(w.model.desiredFor(w.office.id).bindings, { [w.cio.id]: { instance_id: pane.id, uid: pane.uid } });
+  assert.deepEqual(w.model.desiredFor(w.laptop.id).released, { 'thread-1': null });
+  w.send({ agent_changes: [w.reg()] });
+  assert.deepEqual(w.agents(), []);
+  assert.equal(w.model.getNode(w.alice(), w.laptop.id).node.untracked[0].instance_id, 'thread-1');
+  assert.equal(move(w.laptop.id, 'thread-1', '/home/alice/app').id, w.cio.id);
+  assert.equal(w.model.desiredFor(w.laptop.id).released, undefined);
+});
+
+test('guarded moves require a report on this connection and never replace a manual or temporarily unbound agent', () => {
+  const w = threads();
+  const params = { node: w.laptop.id, instance_id: 'thread-1', takeover_registered: true, expect_cwd: '/home/alice/app' };
+  const move = () => w.model.rebindAgent(w.alice(), w.cio.id, params);
+  w.send();
+  w.hello(w.laptop.id, { host: T3 });
+  assert.equal(codeOf(move), 'conflict', 'a new hello is not evidence the old instance is still there');
+  w.send();
+  const revision = w.revision();
+  const a = w.model.adoptAgent(w.alice(), { node: w.laptop.id, instance_id: 'thread-1', space: 'work' }).agent;
+  w.model.updateAgent(w.alice(), a.id, { relaunch_on_exit: false });
+  assert.equal(codeOf(move), 'conflict', 'opting out of relaunch does not make an adoption automatic');
+  w.send({ revision });
+  assert.equal(codeOf(move), 'conflict', 'a stale report cannot free an assigned session');
+  assert.equal(w.model.agentRow(a.id).retired_at, null);
+  assert.equal(w.model.agentRow(w.cio.id).node_id, w.office.id);
+});
+
+test('a delayed same-node report cannot revert a move, replace the address, or retire the survivor', () => {
+  const w = threads();
+  const a = w.cio.id;
+  const first = w.thread({ agent_id: a });
+  const other = w.thread({ id: 'thread-2', name: 'Second', session_id: 'thread-2' });
+  const channel = (id) => ({ source: 'observed', type: 't3-thread', agent_id: a, config: { thread_id: id } });
+  const move = (id) => w.model.rebindAgent(w.alice(), a, { node: w.laptop.id, instance_id: id, relaunch_on_exit: true });
+  w.send();
+  move(first.id);
+  const before = { revision: w.revision(), instances: [first, other], channels: [channel(first.id)] };
+  w.send(before);
+  move(other.id);
+  const latest = { instances: [{ ...first, agent_id: null }, { ...other, agent_id: a }], channels: [channel(other.id)] };
+  w.send(latest);
+  w.send({ ...before, sessions: [{ agent_id: a, session_id: first.id }],
+    agent_changes: [{ op: 'describe', agent_id: a, name: 'Old title' }, { op: 'retire', cause: 'owner', reason: 'closed', agent_id: a, instance_id: first.id }] });
+  assert.deepEqual(w.model.desiredFor(w.laptop.id).bindings, { [a]: { instance_id: other.id } });
+  const current = w.model.getAgent(w.alice(), a).agent;
+  assert.deepEqual([current.session_id, current.name, current.retired_at], [other.id, 'Second', null]);
+  assert.deepEqual(current.channels.map((c) => [c.config.thread_id, c.state]), [['thread-2', 'ok']]);
+  w.send({ ...latest, agent_changes: [{ op: 'retire', cause: 'owner', reason: 'settled', agent_id: a, instance_id: other.id }] });
+  assert.equal(w.model.agentRow(a).retired_at, null);
+});
+
 test('hello: the host a node serves is shown on the node; one that says none, or nonsense, has none', () => {
   const w = threads();
   assert.deepEqual(w.model.getNode(w.alice(), w.laptop.id).node.host, T3);

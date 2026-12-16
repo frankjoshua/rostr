@@ -339,3 +339,74 @@ test('server-pushed rebind on the same node updates local binding and holds the 
   assert.equal(JSON.parse(fs.readFileSync(path.join(box.state, 'bindings.json'), 'utf8'))[AGENT.id].instance_id, 'w1:p2');
   assert.equal(JSON.parse(fs.readFileSync(path.join(box.state, 'released.json'), 'utf8'))['w1:p1'], 't1');
 });
+
+test('restart mid-rebind uses the new pane, not the previous local binding, queued session or close', async (t) => {
+  const next = { ...AGENT, session_id: 'S2' };
+  const bindings = { [AGENT.id]: { instance_id: 'w1:p2', uid: 't2' } };
+  const box = await sandbox(t, {
+    cached: [next], toml: '\n[register]\nspace = "personal"\nprofiles = { claude = "cl" }\n',
+    replies: {
+      'workspace list': { workspaces: [{ workspace_id: 'w1', label: 'cio' }] },
+      'pane list': { panes: [1, 2].map((n) => ({ pane_id: `w1:p${n}`, workspace_id: 'w1', terminal_id: `t${n}`, cwd: '/a', agent: 'claude' })) },
+      'agent list': { agents: [1, 2].map((n) => ({ pane_id: `w1:p${n}`, workspace_id: 'w1', name: n === 2 ? 'cio' : 'old',
+        agent: 'claude', agent_status: 'idle', cwd: '/a', agent_session: { value: `S${n}` } })) },
+    },
+    onHello: (send) => send([next], bindings, 3),
+  });
+  const save = (name, data) => fs.writeFileSync(path.join(box.state, name), JSON.stringify(data));
+  save('desired.json', { revision: 3, agents: [next], bindings });
+  save('bindings.json', { [AGENT.id]: { instance_id: 'w1:p1', uid: 't1' } });
+  save('report.json', { sessions: { [AGENT.id]: 'S1' }, results: [], usage: {} });
+  save('ended.json', { [AGENT.id]: { instance_id: 'w1:p1', cause: 'owner', reason: 'closed' } });
+  const loop = box.run('node/loop.js');
+  await until('report', () => box.frames.some((f) => f.type === 'report'), 8000, loop);
+  const frame = box.frames.find((f) => f.type === 'report');
+  assert.deepEqual(frame.instances.map((i) => [i.id, i.agent_id]), [['w1:p1', null], ['w1:p2', AGENT.id]]);
+  assert.deepEqual(frame.sessions, []);
+  assert.deepEqual(frame.agent_changes, []);
+  assert.deepEqual(launches(box), []);
+});
+
+test('server-pushed rebind on the same node clears watched end state so closing the old pane never retires the rebound agent', async (t) => {
+  let push;
+  const box = await sandbox(t, {
+    cached: [AGENT],
+    env: { ROSTR_IDLE_PASS_MS: '150' },
+    replies: {
+      'workspace list': { workspaces: [{ workspace_id: 'w1', label: 'cio' }] },
+      'pane list': { panes: [
+        { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 't1', cwd: '/a', agent: 'claude' },
+        { pane_id: 'w1:p2', workspace_id: 'w1', terminal_id: 't2', cwd: '/a', agent: 'claude' },
+      ] },
+      'agent list': { agents: [
+        { pane_id: 'w1:p1', workspace_id: 'w1', name: 'cio', agent: 'claude', agent_status: 'idle', cwd: '/a', agent_session: { value: 'S1' } },
+        { pane_id: 'w1:p2', workspace_id: 'w1', name: 'cio-2', agent: 'claude', agent_status: 'idle', cwd: '/a', agent_session: { value: 'S2' } },
+      ] },
+    },
+    onHello: (send) => {
+      push = send;
+      send([{ ...AGENT, session_id: 'S1' }], { [AGENT.id]: { instance_id: 'w1:p1', uid: 't1' } }, 2);
+    },
+  });
+  fs.writeFileSync(path.join(box.state, 'bindings.json'), JSON.stringify({ [AGENT.id]: { instance_id: 'w1:p1', uid: 't1' } }));
+  const loop = box.run('node/loop.js');
+  await until('initial report watching w1:p1', () => box.frames.some((f) => f.type === 'report'
+    && f.instances.some((i) => i.id === 'w1:p1' && i.agent_id === AGENT.id)), 8000, loop);
+
+  // Close the old pane w1:p1 at the same moment the server rebinds AGENT onto w1:p2
+  fs.writeFileSync(path.join(box.dir, 'replies.json'), JSON.stringify({
+    'workspace list': { workspaces: [{ workspace_id: 'w1', label: 'cio' }] },
+    'pane list': { panes: [{ pane_id: 'w1:p2', workspace_id: 'w1', terminal_id: 't2', cwd: '/a', agent: 'claude' }] },
+    'agent list': { agents: [{ pane_id: 'w1:p2', workspace_id: 'w1', name: 'cio-2', agent: 'claude', agent_status: 'idle', cwd: '/a', agent_session: { value: 'S2' } }] },
+  }));
+  push([{ ...AGENT, revision: 3, session_id: 'S2' }], { [AGENT.id]: { instance_id: 'w1:p2', uid: 't2' } }, 3);
+  await until('report switches binding to w1:p2 after w1:p1 disappears', () => box.frames.some((f) => f.type === 'report'
+    && f.revision === 3
+    && f.instances.some((i) => i.id === 'w1:p2' && i.agent_id === AGENT.id)), 8000, loop);
+  // Wait briefly for a subsequent pass to verify no hand-close retirement was armed for w1:p1
+  const before = box.frames.filter((f) => f.type === 'report' && f.revision === 3).length;
+  await until('a follow-up pass on w1:p2', () => box.frames.filter((f) => f.type === 'report' && f.revision === 3).length >= before + 2, 8000, loop);
+  assert.deepEqual(box.frames.filter((f) => f.type === 'report' && f.revision === 3).flatMap((f) => f.agent_changes), []);
+  assert.doesNotMatch(loop.out(), /closed by hand/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(box.state, 'bindings.json'), 'utf8'))[AGENT.id].instance_id, 'w1:p2');
+});

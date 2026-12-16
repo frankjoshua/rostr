@@ -212,3 +212,24 @@ test('me: principal, its Tailscale login, live credentials, principal grants', (
   assert.deepEqual(out.credentials.map((c) => c.provider), ['token']);
   assert.equal(out.grants.length, 2);
 });
+
+test('setSleepSettings with zero spaces requires server owner with manage scope (never vacuous every())', () => {
+  const { openDb } = require('../db');
+  const { createModel } = require('./index');
+  const { resolvePrincipal } = require('../auth');
+  const db = openDb(':memory:');
+  const model = createModel(db);
+  const boot = model.init({ owner: 'alice', spaces: [] });
+  const as = (token) => resolvePrincipal({ headers: { authorization: `Bearer ${token}` } }, db);
+  const viewer = as(model.createToken(as(boot.token), { scope: 'viewer' }).token);
+  const operator = as(model.createToken(as(boot.token), { scope: 'operator' }).token);
+  // Create a second person directly with a token and zero grants
+  const other = model.tx(() => {
+    const p = model.insertPrincipal('person', 'stranger', boot.principal_id);
+    return model.insertToken(p.id, null, boot.principal_id);
+  });
+  assert.equal(codeOf(() => model.setSleepSettings(viewer, { sleep_after: '1h' })), 'forbidden');
+  assert.equal(codeOf(() => model.setSleepSettings(as(other.token), { sleep_after: '1h' })), 'forbidden');
+  assert.deepEqual(model.setSleepSettings(operator, { sleep_after: '1h' }), { sleep_after: '1h' });
+  assert.deepEqual(model.setSleepSettings(as(boot.token), { sleep_after: null }), { sleep_after: null });
+});

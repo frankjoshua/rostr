@@ -13,6 +13,8 @@ test('ended: kept while its agent is desired; a program\'s end only while that s
   assert.deepEqual(keepEnded(exited, [CTO], new Set(['a-cto'])), exited);
   assert.deepEqual(keepEnded(exited, [CTO], new Set()), {}); // someone turned relaunch_on_exit back on
   assert.deepEqual(keepEnded(exited, [], new Set(['a-cto'])), {});
+  const settled = { 'a-cto': { instance_id: 't1', cause: 'owner', reason: 'settled', at: 5 } };
+  assert.deepEqual(keepEnded(settled, [row({ relaunch_on_exit: true })], new Set()), {});
 });
 
 test('released: an instance whose agent left desired while running there is held until that agent exits', () => {
@@ -43,12 +45,13 @@ test('released: an instance whose agent left desired while running there is held
   }), {});
   // same-node rebind: old instance detached by server rebind is placed in released while new instance stays active
   const thread2 = inst({ id: 'T2', uid: null });
-  assert.deepEqual(released({}, {
+  assert.deepEqual(released({ T1: null }, {
     bindings: { 'a-cto': { instance_id: 'T2' } },
     agents: [CTO],
     observed: [thread, thread2],
-    detached: ['T1'],
   }), { T1: null });
+  // A pane moved to another workspace keeps its terminal uid. The reused pane id is a different instance.
+  assert.deepEqual(released(let_go, { bindings: {}, agents: [], observed: [running({ id: 'w3:p1' }), running({ uid: 't2' })] }), { 'w3:p1': 't1' });
 });
 
 test('removed paths: kept while a desired agent is in them, for at most 7 days', () => {

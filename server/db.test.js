@@ -74,6 +74,10 @@ test('migration: older databases gain agent metadata and node columns on open, r
   db.exec('ALTER TABLE instances DROP COLUMN links');
   db.exec('ALTER TABLE instances DROP COLUMN inference');
   db.exec('ALTER TABLE nodes DROP COLUMN may_sleep');
+  db.exec('ALTER TABLE nodes DROP COLUMN binding_revision');
+  db.exec('ALTER TABLE nodes DROP COLUMN reported');
+  db.exec('ALTER TABLE instances DROP COLUMN released');
+  db.exec('ALTER TABLE spaces DROP COLUMN sleep_after');
   db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('p', 'person', 'alice', 'now')").run();
   db.prepare("INSERT INTO spaces (id, name, slug, created_at) VALUES ('s', 'S', 's', 'now')").run();
   db.prepare("INSERT INTO principals (id, type, name, created_at) VALUES ('n', 'node', 'office', 'now')").run();
@@ -100,7 +104,10 @@ test('migration: older databases gain agent metadata and node columns on open, r
   db.prepare("INSERT INTO settings (key, value) VALUES ('sleep_after', '24h')").run();
   db.prepare('DELETE FROM events').run();
   assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_table_info('instances') WHERE name = 'links'").get().n, 1);
-  assert.equal(db.prepare("SELECT may_sleep FROM nodes WHERE id = 'n'").get().may_sleep, 0);
+  assert.deepEqual(db.prepare("SELECT may_sleep, binding_revision, reported FROM nodes WHERE id = 'n'").get(),
+    { may_sleep: 0, binding_revision: 0, reported: 0 });
+  assert.equal(db.prepare("SELECT released FROM instances WHERE agent_id = 'a'").get().released, 0);
+  assert.equal(db.prepare("SELECT sleep_after FROM spaces WHERE id = 's'").get().sleep_after, null);
   assert.deepEqual(db.prepare("SELECT id, session_id, inference FROM instances WHERE agent_id = 'a'").get(),
     { id: 'w1:p1', session_id: 'S1', inference: null });
   db.prepare("UPDATE agents SET reports_to = 'p' WHERE id = 'a'").run();

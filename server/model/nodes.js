@@ -171,7 +171,7 @@ function nodesModel(ctx) {
     m.tx(() => {
       const at = now();
       recover(m.nodeRow(nodeId), at);
-      db.prepare(`UPDATE nodes SET connected = 1, last_seen_at = ?, versions = ?, host = ?, channel_types = ?, profiles = ?, accepted_spaces = ?, may_sleep = ?,
+      db.prepare(`UPDATE nodes SET connected = 1, reported = 0, last_seen_at = ?, versions = ?, host = ?, channel_types = ?, profiles = ?, accepted_spaces = ?, may_sleep = ?,
         ssh_target = COALESCE(?, ssh_target) WHERE id = ?`).run(at, JSON.stringify(versions), storedHost(hello.host), JSON.stringify(list(hello.channel_types).map(String)),
         JSON.stringify(list(hello.profiles).map(String)), JSON.stringify(spaceIds), hello.may_sleep === true ? 1 : 0, str(hello.ssh_target), nodeId);
       // A hello alone cannot confirm that an instance kept its foreground program across a reconnect.
@@ -198,21 +198,22 @@ function nodesModel(ctx) {
   // ponytail: after a restart no socket is open; nodes reconnect and say hello again.
   const resetConnections = () => db.prepare('UPDATE nodes SET connected = 0').run();
 
-  // The full desired state for one node (never a diff). Revision counts retired agents too so a
-  // retire raises it; it can drop when an agent moves away, so nodes never skip on revision.
-  const desiredRevision = (nodeId) => db.prepare('SELECT COALESCE(MAX(revision), 0) r FROM agents WHERE node_id = ?').get(nodeId).r;
+  // Include the last move even when the highest-revision agent left this node.
+  const desiredRevision = (nodeId) => db.prepare(`SELECT MAX(binding_revision,
+    COALESCE((SELECT MAX(revision) FROM agents WHERE node_id = nodes.id), 0)) r FROM nodes WHERE id = ?`).get(nodeId).r;
   function desiredFor(nodeId) {
     const rows = liveAgentsOn(nodeId);
     const ids = new Set(rows.map((r) => r.id));
-    const bindings = {};
-    for (const i of db.prepare('SELECT agent_id, id, uid FROM instances WHERE node_id = ? AND agent_id IS NOT NULL ORDER BY id').all(nodeId)) {
-      if (ids.has(i.agent_id) && !bindings[i.agent_id]) {
+    const bindings = {}, released = {};
+    for (const i of db.prepare('SELECT agent_id, id, uid, released FROM instances WHERE node_id = ? AND (agent_id IS NOT NULL OR released) ORDER BY id').all(nodeId)) {
+      if (i.released) released[i.id] = i.uid;
+      else if (ids.has(i.agent_id) && !bindings[i.agent_id]) {
         bindings[i.agent_id] = { instance_id: i.id, ...(str(i.uid) && { uid: i.uid }) };
       }
     }
     const revision = desiredRevision(nodeId);
     const spaceSleep = new Map(db.prepare('SELECT id, sleep_after FROM spaces').all().map((s) => [s.id, s.sleep_after]));
-    return { revision, ...m.getSleepSettings(), bindings, agents: rows.map((r) => ({
+    return { revision, ...m.getSleepSettings(), bindings, ...(Object.keys(released).length && { released }), agents: rows.map((r) => ({
       ...m.desiredRow(r), sleep_after: r.sleep_after ?? spaceSleep.get(r.space_id) ?? null,
       sleep_uid: r.sleep_uid, last_active_at: r.sleep_activity_at,
       created_at: r.created_at, channels: m.desiredChannels(r.id),
@@ -220,6 +221,10 @@ function nodesModel(ctx) {
   }
 
   function applyReport(nodeId, report = {}) {
+    // A delayed snapshot can overwrite a new binding, its session and channel, or retire it. Ask for a
+    // fresh pass without acknowledging the outbox: the node will carry its unsent results and usage forward.
+    const node = m.nodeRow(nodeId);
+    if (node.binding_revision && (!Number.isSafeInteger(report.revision) || report.revision < node.binding_revision)) return null;
     const agents = new Map(liveAgentsOn(nodeId).map((a) => [a.id, a]));
     const own = (id) => (agents.has(id) ? id : null); // a node writes only its own agents
     const instances = list(report.instances).filter((i) => str(i?.id)).map((i) => ({
@@ -237,13 +242,12 @@ function nodesModel(ctx) {
       // Registers only from a report built on the node's current desired state (before this report's own writes):
       // one built before the node received an agent registered from an earlier report still shows its instance unbound.
       const revision = desiredRevision(nodeId);
-      const current = Number.isInteger(report.revision) && report.revision >= revision;
+      const current = report.revision === revision;
       const at = now();
       const event = (type, agentId, data) => m.append({ type, actor_id: nodeId, node_id: nodeId, agent_id: agentId,
         space_id: agentId ? agents.get(agentId).space_id : null, data });
-      const node = m.nodeRow(nodeId);
       recover(node, at);
-      db.prepare('UPDATE nodes SET last_seen_at = ?, conflicts = ? WHERE id = ?').run(at, JSON.stringify(conflicts), nodeId);
+      db.prepare('UPDATE nodes SET last_seen_at = ?, reported = 1, conflicts = ? WHERE id = ?').run(at, JSON.stringify(conflicts), nodeId);
       recordConflicts(parse(node.conflicts), conflicts, event);
       const { previous, activityChanged } = replaceInstances(nodeId, agents, instances, conflicts, at, event);
       const channels = list(report.channels).filter(isObject);
@@ -350,6 +354,7 @@ function nodesModel(ctx) {
         const agent = liveOwn(c.agent_id);
         if (!agent || typeof c.reason !== 'string' || !RETIRE_REASON_RE.test(c.reason) || c.reason === 'expired') continue;
         if (c.cause !== 'owner' && !(c.cause === 'program' && !agent.relaunch_on_exit && !agent.asleep_at)) continue;
+        if (host?.durable && agent.relaunch_on_exit && c.reason === 'settled') continue;
         const path = cleanCwd(c.path);
         m.retireRow(agent, nodeId, { by: 'node', cause: c.cause, reason: c.reason,
           ...(str(c.instance_id) && { instance_id: c.instance_id }), ...(path && { path }) });
@@ -386,7 +391,7 @@ function nodesModel(ctx) {
   // An agent a person retired, or one that expired, stays retired.
   function registerAgent(nodeId, c, { actor, accepted, profiles, liveOwn, host }) {
     const inst = typeof c.instance_id === 'string' ? db.prepare('SELECT * FROM instances WHERE node_id = ? AND id = ?').get(nodeId, c.instance_id) : null;
-    if (!inst || !inst.kind || inst.agent_id || c.kind !== inst.kind) return;
+    if (!inst || !inst.kind || inst.agent_id || inst.released || c.kind !== inst.kind) return;
     if (m.launches(host) ? !profiles.has(c.profile) || !isKind(c.kind) : !cleanName(c.profile)) return;
     const session = cleanSession(c.session_id);
     if (session && db.prepare('SELECT 1 FROM agents WHERE node_id = ? AND session_id = ? AND retired_at IS NULL').get(nodeId, session)) return;
@@ -469,8 +474,9 @@ function nodesModel(ctx) {
     const newByAgent = new Map();
     const ambiguous = new Set(conflicts.map((c) => c.agent_id));
     db.prepare('DELETE FROM instances WHERE node_id = ?').run(nodeId);
-    const insert = db.prepare(`INSERT INTO instances (node_id, id, uid, workspace_label, cwd, kind, name, profile, status, session_id, usage_session, agent_id, observed_at, links, tokens, inference)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const released = new Set(old.filter((i) => i.released).map((i) => i.uid ?? i.id));
+    const insert = db.prepare(`INSERT INTO instances (node_id, id, uid, workspace_label, cwd, kind, name, profile, status, session_id, usage_session, agent_id, observed_at, links, tokens, inference, released)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const seen = new Set();
     for (const i of instances) {
       if (seen.has(i.id)) continue;
@@ -479,7 +485,8 @@ function nodesModel(ctx) {
         if (newByAgent.has(i.agent_id)) ambiguous.add(i.agent_id);
         else newByAgent.set(i.agent_id, i);
       }
-      insert.run(nodeId, i.id, i.uid, i.workspace_label, i.cwd, i.kind, i.name, i.profile, i.status, i.session_id, i.usage_session, i.agent_id, at, i.links, i.tokens, i.inference);
+      const held = !i.agent_id && i.kind && released.has(i.uid ?? i.id);
+      insert.run(nodeId, i.id, i.uid, i.workspace_label, i.cwd, i.kind, i.name, i.profile, i.status, i.session_id, i.usage_session, i.agent_id, at, i.links, i.tokens, i.inference, held ? 1 : 0);
       if (i.kind && !i.agent_id && !untrackedBefore.has(i.id)) {
         event('untracked_seen', null, { instance_id: i.id, kind: i.kind, name: i.name, cwd: i.cwd });
       }

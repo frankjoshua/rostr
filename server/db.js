@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   profiles TEXT NOT NULL DEFAULT '[]',
   accepted_spaces TEXT NOT NULL DEFAULT '[]',
   conflicts TEXT NOT NULL DEFAULT '[]',
+  binding_revision INTEGER NOT NULL DEFAULT 0,
+  reported INTEGER NOT NULL DEFAULT 0,
   connected INTEGER NOT NULL DEFAULT 0,
   last_seen_at TEXT,
   may_sleep INTEGER NOT NULL DEFAULT 0
@@ -146,6 +148,7 @@ CREATE TABLE IF NOT EXISTS instances (
   status TEXT NOT NULL DEFAULT 'unknown',
   session_id TEXT,
   agent_id TEXT REFERENCES agents(id),
+  released INTEGER NOT NULL DEFAULT 0,
   observed_at TEXT NOT NULL,
   usage_session TEXT,
   links TEXT,
@@ -251,7 +254,10 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
   ['instances', 'profile', 'TEXT'],
   // Only a table from before protocol 2 lacks uid, and it still has address here.
   ['instances', 'uid', 'TEXT', "UPDATE instances SET uid = json_extract(address, '$.terminal_id') WHERE json_type(address, '$.terminal_id') = 'text'"],
-  ['spaces', 'sleep_after', 'TEXT']];
+  ['spaces', 'sleep_after', 'TEXT'],
+  ['nodes', 'binding_revision', 'INTEGER NOT NULL DEFAULT 0'],
+  ['nodes', 'reported', 'INTEGER NOT NULL DEFAULT 0'],
+  ['instances', 'released', 'INTEGER NOT NULL DEFAULT 0']];
 
 function openDb(path = ':memory:') {
   const db = new Database(path);

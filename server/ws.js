@@ -24,7 +24,8 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
 
   function push(nodeId) {
     const ws = conns.get(nodeId);
-    if (ws && ws.helloDone && ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'desired', ...model.desiredFor(nodeId) }));
+    if (!ws || !ws.helloDone || ws.readyState !== ws.OPEN) return;
+    try { ws.send(JSON.stringify({ type: 'desired', ...model.desiredFor(nodeId) })); } catch (e) { console.error('node push failed', e); }
   }
 
   // Coalesce: several events from one commit push once per node, after the commit.
@@ -50,8 +51,8 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
   });
 
   function closeWith(ws, error, detail) {
-    ws.send(JSON.stringify({ type: 'error', error, detail }));
-    ws.close(CLOSE_POLICY, error);
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'error', error, detail }));
+    if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(CLOSE_POLICY, error);
   }
 
   function onFrame(ws, nodeId, credentialId, raw) {
@@ -69,8 +70,10 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
         return push(nodeId);
       case 'report':
         if (frame.report_id != null && (!Number.isSafeInteger(frame.report_id) || frame.report_id < 1)) return closeWith(ws, 'bad_frame', 'invalid report_id');
-        if (model.applyReport(nodeId, frame)) schedule(nodeId);
-        if (frame.report_id != null) ws.send(JSON.stringify({ type: 'report_ack', report_id: frame.report_id }));
+        const activityChanged = model.applyReport(nodeId, frame);
+        if (activityChanged === null) return schedule(nodeId);
+        if (activityChanged) schedule(nodeId);
+        if (frame.report_id != null && ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'report_ack', report_id: frame.report_id }));
         return undefined;
       case 'ack': return model.touchNode(nodeId);
       default: return closeWith(ws, 'bad_frame', `unknown frame type ${frame?.type}`);
@@ -120,7 +123,7 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
   const timer = setInterval(() => {
     for (const ws of conns.values()) {
       if (Date.now() - ws.lastPong > 2 * pingMs) ws.terminate();
-      else ws.ping();
+      else if (ws.readyState === ws.OPEN) ws.ping();
     }
   }, pingMs);
   timer.unref();

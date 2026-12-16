@@ -496,9 +496,10 @@ paths:
         lacks `launch`), keeping its id, space, reports_to, tags, notes, artifacts, expiration, flags, grants
         and event history. Retired or asleep agents answer 409. Placement on `(agent.space_id, node)` is checked
         before looking at the node's instances (403). If the instance is already bound to this agent on that node,
-        answers 200 without changes. If it is bound to a different live agent, answers 409 unless `takeover: true`
-        (which requires operator on that agent, refuses if it is asleep, retires it with `cause: rebound`,
-        `reason: taken_over`, `into: <agent id>`, and transfers its live observed channels on that node).
+        answers 200, changing only an explicit `relaunch_on_exit`. A different live occupant requires either
+        `takeover: true` or `takeover_registered: true`, and operator on that awake agent. This retires it
+        with `cause: rebound`, `reason: taken_over`, `into: <agent id>` and transfers its freshly verified
+        observed channels. An instance in conflict cannot be taken over.
       requestBody:
         required: true
         content:
@@ -663,14 +664,16 @@ paths:
       operationId: nodeSocket
       summary: The nodes' WebSocket (node tokens only)
       description: |
-        A WebSocket upgrade with a node token as `Authorization: Bearer`. Any other credential is refused
-        with HTTP 401 and no body. JSON text frames, one object each, keyed by `type`:
+        A WebSocket upgrade with a node token as `Authorization: Bearer`. Missing or non-node credentials
+        are refused with HTTP 401 and no body; a node token scoped below `operator` is refused with HTTP 403
+        and no body. JSON text frames, one object each, keyed by `type`:
 
         - node → server: `NodeHello` first (anything else first gets `hello_required`), carrying `protocol: 2`
           (a hello in another protocol gets `NodeError` `protocol` and a close: update rostr on that computer), then
           `NodeReport` after every pass and `NodeAck` once a `NodeDesired` is applied.
         - server → node: `NodeDesired` (the full desired state, never a diff) after hello and after
-          every change that affects the node; `NodeError` before the server closes with 1008.
+          every change that affects the node; `NodeReportAck` after a report with `report_id` commits;
+          `NodeError` before the server closes with 1008.
 
         A second connection for the same node replaces the first (close code 4000). The server pings
         every 20 s and drops a connection silent for two intervals. A frame larger than 8 MiB closes the
@@ -678,6 +681,7 @@ paths:
       responses:
         '101': { description: Switching Protocols. }
         '401': { description: Not a valid node token (no body). }
+        '403': { description: Node token scope is below operator (no body). }
   /v1/tokens:
     post:
       tags: [access]
@@ -1543,7 +1547,7 @@ components:
         - $ref: '#/components/schemas/SleepDuration'
         - const: never
         - type: 'null'
-      description: Null inherits the global setting; `never` opts out. A disabled global setting overrides every agent. Omission preserves on PATCH and resets to null on PUT.
+      description: Null inherits the space override or server-wide setting; `never` opts out. A disabled global setting overrides every space and agent. Omission preserves on PATCH and resets to null on PUT.
     NodeWakeReason:
       type: string
       enum: [input, activity, policy_changed]
@@ -1865,6 +1869,9 @@ components:
         profile: { type: string, minLength: 1, maxLength: 64, description: 'Default: the instance''s profile, else the agent''s existing profile if valid on the target node; ignored when the target host describes its agents and reports a profile.' }
         name: { type: string, minLength: 1, maxLength: 64, description: 'Default: the agent''s existing name; ignored when the target host describes its agents (the instance''s name is used).' }
         takeover: { type: boolean, default: false, description: 'Retire a different live agent bound to the instance (requires operator on it) and transfer its live observed channels on that node.' }
+        takeover_registered: { type: boolean, default: false, description: 'Like takeover, but only a nonpersistent agent the node registered for this instance in the same space. Mutually exclusive with takeover.' }
+        expect_cwd: { type: string, pattern: '^/', maxLength: 4096, description: 'Require a recent live instance in this folder on an online node accepting the space and launch profile.' }
+        relaunch_on_exit: { type: boolean, description: 'Set persistence atomically with the move. Omit to preserve it.' }
 
     # ---- channels
     ChannelType:
@@ -2974,7 +2981,10 @@ components:
           description: When supplied, echoed in a report_ack only after the report commits. Resend unacknowledged absolute totals after reconnect.
         revision:
           type: integer
-          description: The `revision` of the desired state this report was built from. `register` items apply only when it is the node's current one.
+          description: |
+            The `revision` of the desired state this report was built from. `register` items apply only when it
+            is the node's current one. Following a move, reports missing this field or predating the move are
+            rejected without acknowledgement; the server sends fresh desired state for the next pass.
         instances:
           description: Every instance with an agent, plus bound instances whose agent exited or is asleep.
           type: array
@@ -3238,7 +3248,11 @@ components:
       required: [type, revision, agents, bindings, sleep_after]
       properties:
         type: { const: desired }
-        revision: { type: integer, description: Highest agent revision on the node; may drop when an agent moves away. }
+        revision: { type: integer, description: 'Highest agent revision on the node or latest move involving the node, whichever is newer.' }
+        released:
+          description: Previously bound instances left running after a move. Observe for rollback without registering them.
+          type: object
+          additionalProperties: { type: [string, 'null'], description: 'Instance uid, or null on a host where the id is stable.' }
         sleep_after: { $ref: '#/components/schemas/GlobalSleepAfter' }
         agents: { type: array, items: { $ref: '#/components/schemas/DesiredAgent' } }
         bindings:

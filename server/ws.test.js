@@ -548,6 +548,12 @@ test('rebinding an agent pushes updated desired frames to both old and new nodes
   assert.deepEqual(oldDesired.agents, []);
   assert.deepEqual(newDesired.agents.map((x) => x.id), [a.id]);
   assert.deepEqual(newDesired.bindings, { [a.id]: { instance_id: 'thread-1' } });
+  // A cached report on reconnect sees the previous owner. It needs a fresh pass, not an ack that
+  // would discard the node's buffered results before a report commits.
+  laptop.send({ type: 'report', report_id: 3, revision: dup.revision, instances: [], channels: [] });
+  const refreshed = await laptop.next('desired');
+  assert.deepEqual(refreshed.bindings, newDesired.bindings);
+  assert.equal(laptop.frames.some((f) => f.type === 'report_ack' && f.report_id === 3), false);
   const contact = await s.call('GET', `/v1/agents/${a.id}/contact`);
   assert.equal(contact.status, 200);
   assert.equal(contact.body.channels[0].type, 't3-thread');
@@ -598,5 +604,26 @@ test('per-space sleep_after pushes only to nodes in that space and validates sle
   const asleep = (await office.next('desired')).agents.find((a) => a.id === workAgent.id);
   assert.ok(asleep.asleep_at);
   assert.equal(asleep.sleep_reason, 'idle 2s');
+
+  // Space set to `never` blocks sleep for agents without an explicit duration, while an agent override wins over space `never`.
+  await s.call('POST', `/v1/agents/${workAgent.id}/wake`);
+  await office.next('desired');
+  await s.call('PUT', '/v1/spaces/work/sleep-after', { sleep_after: 'never' });
+  const optedOut = await office.next('desired');
+  assert.equal(optedOut.agents.find((a) => a.id === workAgent.id).sleep_after, 'never');
+  now += 10_000;
+  const blockedReq = { agent_id: workAgent.id, instance_id: pane.id, uid: pane.uid, sleep_after: '24h', revision: optedOut.agents.find((a) => a.id === workAgent.id).revision };
+  office.send({ type: 'report', report_id: 3, revision: optedOut.revision, instances: [pane], sleep_requests: [blockedReq] });
+  assert.deepEqual(await office.next('report_ack'), { type: 'report_ack', report_id: 3 });
+  assert.equal((await s.call('GET', `/v1/agents/${workAgent.id}`)).body.agent.asleep_at, null);
+
+  await s.call('PATCH', `/v1/agents/${workAgent.id}`, { sleep_after: '2s' });
+  const agentOverride = await office.next('desired');
+  assert.equal(agentOverride.agents.find((a) => a.id === workAgent.id).sleep_after, '2s');
+  const overrideReq = { agent_id: workAgent.id, instance_id: pane.id, uid: pane.uid, sleep_after: '2s', revision: agentOverride.agents.find((a) => a.id === workAgent.id).revision };
+  office.send({ type: 'report', report_id: 4, revision: agentOverride.revision, instances: [pane], sleep_requests: [overrideReq] });
+  assert.deepEqual(await office.next('report_ack'), { type: 'report_ack', report_id: 4 });
+  const sleptOverride = (await office.next('desired')).agents.find((a) => a.id === workAgent.id);
+  assert.equal(sleptOverride.sleep_reason, 'idle 2s');
   office.ws.close(); laptop.ws.close();
 });

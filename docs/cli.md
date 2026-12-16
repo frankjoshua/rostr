@@ -23,6 +23,9 @@ agent wake <ref>` wakes one without sending a message.
 `rostr agent rebind <ref> --node <id> --instance <instance id> [--profile <p>] [--name <n>] [--takeover]` moves an
 existing agent onto an observed instance on any host (keeping its id, reports-to, tags, notes, artifacts, grants and
 history); `--takeover` retires another live agent bound to that instance and transfers its observed contact channels.
+For automated moves, use `--takeover-registered` instead to replace only a temporary auto-registration in the same
+space. `--expect-cwd /absolute/path` requires a recently observed live instance in that folder. `--relaunch`
+makes the agent persistent as part of the move, so settling a thread will not retire it.
 `rostr schedules` lists inventory; `rostr schedule show <id>` shows one record. `schedule add|edit --config '<json object>'`
 registers or updates rostr's record only, not a cron entry or timer, and `schedule rm <id>` removes only that
 record. See [Schedules](api.md#schedules).

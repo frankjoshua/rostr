@@ -83,26 +83,26 @@ function unobserved({ bindings, agents, observed, skip = new Set() }) {
 // has its agent; a program's end only while that still retires the agent (`ends`: someone may turn relaunch_on_exit
 // back on meanwhile).
 const keepEnded = (ended, agents, ends) => Object.fromEntries(Object.entries(ended)
-  .filter(([id, e]) => agents.some((a) => a.id === id) && (e.cause !== 'program' || ends.has(id))));
+  .filter(([id, e]) => agents.some((a) => a.id === id && !(e.reason === 'settled' && a.relaunch_on_exit))
+    && (e.cause !== 'program' || ends.has(id))));
 
 // Instances let go: an agent that left desired while bound (retired through the API, moved to another computer,
 // expired on a host that closes nothing) leaves its program in its instance; that instance is not registered again
 // while the same one (by uid) still runs an agent (released.json: {instance_id: uid}). Once that agent exits, a new
 // one started there registers. An instance actively bound to a surviving desired agent (e.g. after rebind --takeover)
 // is never placed in or kept in released. bindings: bindings.json merged with desired.bindings; agents: desired rows.
-function released(prev, { bindings, agents, observed, detached = [] }) {
+function released(prev, { bindings, agents, observed }) {
   const ids = new Set(agents.map((a) => a.id));
   const active = new Set(Object.entries(bindings).filter(([id]) => ids.has(id)).map(([, b]) => b.instance_id));
-  const byId = new Map(observed.map((p) => [p.id, p]));
+  const byId = new Map();
+  for (const p of observed) { byId.set(p.id, p); if (p.uid) byId.set(p.uid, p); }
   const next = {};
   const keep = (instanceId, uid) => {
-    if (active.has(instanceId)) return;
-    const p = byId.get(instanceId);
-    if (p?.kind && (p.uid ?? null) === uid) next[instanceId] = uid;
+    const p = byId.get(uid ?? instanceId);
+    if (p?.kind && !active.has(p.id) && (uid === undefined || (p.uid ?? null) === uid)) next[p.id] = p.uid ?? null;
   };
   for (const [instanceId, uid] of Object.entries(prev)) keep(instanceId, uid);
-  for (const [id, b] of Object.entries(bindings)) if (!ids.has(id)) keep(b.instance_id, byId.get(b.instance_id)?.uid ?? null);
-  for (const instanceId of detached) keep(instanceId, byId.get(instanceId)?.uid ?? null);
+  for (const [id, b] of Object.entries(bindings)) if (!ids.has(id)) keep(b.instance_id, b.uid);
   return next;
 }
 

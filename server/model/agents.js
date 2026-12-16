@@ -389,11 +389,19 @@ function agentsModel(ctx) {
     const updated = m.tx(() => {
       if (Object.keys(fields).length) {
         const sets = Object.keys(fields).map((k) => `${k} = @${k}`).join(', ');
-        db.prepare(`UPDATE agents SET ${sets}, revision = @revision WHERE id = @id`).run({ ...next, revision: nextRevision() });
+        const revision = nextRevision();
+        db.prepare(`UPDATE agents SET ${sets}, revision = @revision WHERE id = @id`).run({ ...next, revision });
         const event = m.append({ type: 'agent_changed', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: row.id, data: { changes: fields } });
         if (fields.node_id || fields.enabled) {
           const statusOf = (a) => agentStatus(a, nodeState(m.nodeRow(a.node_id), clock()), boundInstance(a));
           if (statusOf(row) !== statusOf(next)) markStatus(row.id, event.at);
+        }
+        if (fields.node_id) {
+          releaseBinding(row, next.node_id, revision, callerId(caller));
+          // An instance id on a durable host is not a native session to resume on a launching host.
+          if (hostOf(row.node_id)?.durable && launches(hostOf(next.node_id))) {
+            db.prepare('UPDATE agents SET session_id = NULL WHERE id = ?').run(row.id);
+          }
         }
       }
       if (reportsTo) setReportsTo(agentRow(row.id), reportsTo.new, callerId(caller));
@@ -459,7 +467,7 @@ function agentsModel(ctx) {
   // Inside tx(): an agent its host ended, back under the same id because the host shows its instance again.
   function restoreRow(row, inst, actorId) {
     db.prepare('UPDATE agents SET retired_at = NULL, retired_cause = NULL, revision = ? WHERE id = ?').run(nextRevision(), row.id);
-    db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(row.id, inst.node_id, inst.id);
+    db.prepare('UPDATE instances SET agent_id = ?, released = 0 WHERE node_id = ? AND id = ?').run(row.id, inst.node_id, inst.id);
     const restored = agentRow(row.id);
     m.append({ type: 'agent_restored', actor_id: actorId, space_id: row.space_id, node_id: row.node_id, agent_id: row.id,
       data: { instance_id: inst.id, by: 'node', agent: desiredRow(restored) } });
@@ -492,9 +500,25 @@ function agentsModel(ctx) {
   // bound to that instance. API adoption and a node's worktree registration both create agents this way.
   function adoptInstance(caller, inst, cols, eventData = {}, reportsToData = {}) {
     const agent = insertAgent(caller, cols, 'adopted', { instance_id: inst.id, ...eventData }, reportsToData);
-    db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(agent.id, inst.node_id, inst.id);
+    db.prepare('UPDATE instances SET agent_id = ?, released = 0 WHERE node_id = ? AND id = ?').run(agent.id, inst.node_id, inst.id);
     appeared(agent, inst, callerId(caller));
     return agent;
+  }
+
+  // A report from before the move must not undo it on either node. Keep the old instance visible for a
+  // deliberate move back, not for registration as a new agent. Attachments describe the old binding only.
+  function releaseBinding(row, targetNodeId, revision, actorId) {
+    db.prepare('UPDATE nodes SET binding_revision = ? WHERE id IN (?, ?)').run(revision, row.node_id, targetNodeId);
+    db.prepare('UPDATE instances SET agent_id = NULL, released = 1 WHERE agent_id = ?').run(row.id);
+    const gone = db.prepare(`UPDATE channels SET state = 'gone', changed_at = ? WHERE agent_id = ?
+      AND source = 'observed' AND state = 'ok' RETURNING id, node_id, type, config`).all(now(), row.id);
+    for (const c of gone) {
+      m.append({ type: 'channel_gone', actor_id: actorId, node_id: c.node_id, agent_id: row.id, space_id: row.space_id,
+        data: { channel_id: c.id, type: c.type, config: parse(c.config) } });
+    }
+    db.prepare(`UPDATE channels SET state = 'pending', node_id = NULL, verified_at = NULL, detail = '{}', changed_at = ?
+      WHERE agent_id = ? AND source = 'configured'`).run(now(), row.id);
+    db.prepare('UPDATE agents SET sleep_activity_at = ? WHERE id = ?').run(now(), row.id);
   }
 
   // Rebind an existing live, awake agent to an observed instance on any node (launching or not), keeping its
@@ -505,10 +529,15 @@ function agentsModel(ctx) {
     if (row.retired_at) fail('conflict', 'agent is retired');
     if (row.asleep_at) fail('conflict', 'wake the agent before rebinding it');
     if (!isObject(body)) fail('bad_request', 'body must be an object');
-    for (const k of Object.keys(body)) if (!['node', 'instance_id', 'profile', 'name', 'takeover'].includes(k)) fail('bad_request', `unknown field ${k}`);
+    const allowed = ['node', 'instance_id', 'profile', 'name', 'takeover', 'takeover_registered', 'expect_cwd', 'relaunch_on_exit'];
+    for (const k of Object.keys(body)) if (!allowed.includes(k)) fail('bad_request', `unknown field ${k}`);
     for (const k of ['node', 'instance_id']) if (body[k] == null) fail('bad_request', `missing ${k}`);
     if (typeof body.instance_id !== 'string' || !body.instance_id) fail('bad_request', 'instance_id must be a string');
-    if (body.takeover !== undefined && typeof body.takeover !== 'boolean') fail('bad_request', 'takeover must be true or false');
+    for (const k of ['takeover', 'takeover_registered', 'relaunch_on_exit']) {
+      if (body[k] !== undefined && typeof body[k] !== 'boolean') fail('bad_request', `${k} must be true or false`);
+    }
+    if (body.takeover && body.takeover_registered) fail('bad_request', 'choose one takeover mode');
+    const expected = body.expect_cwd === undefined ? null : normalize({ cwd: body.expect_cwd }).cwd;
     if (body.name !== undefined) requireName(body.name);
     if (body.profile !== undefined) normalize({ profile: body.profile });
     const { node_id: targetNodeId } = normalize({ node: body.node });
@@ -517,20 +546,53 @@ function agentsModel(ctx) {
     const inst = db.prepare('SELECT * FROM instances WHERE node_id = ? AND id = ?').get(targetNodeId, body.instance_id);
     if (!inst || !inst.kind) fail('not_found', `no observed agent in instance ${body.instance_id}`);
     if (!cleanCwd(inst.cwd)) fail('invalid', 'observed instance has no absolute cwd');
-    if (inst.agent_id === row.id && row.node_id === targetNodeId) return { agent: view(caller, row, { detail: true }) };
+    const target = m.nodeRow(targetNodeId);
+    const targetHost = parse(target.host);
+    const targetProfiles = parse(target.profiles);
+    const nowMs = clock();
+    const fresh = target.reported && nodeState(target, nowMs) === 'online' && nowMs - Date.parse(inst.observed_at) < ONLINE_MS;
+    const guarded = expected || body.takeover_registered;
+    if (guarded) {
+      if (!fresh || inst.status === 'exited' || inst.status === 'asleep') fail('conflict', 'target instance is not live and recently observed');
+      if (expected && cleanCwd(inst.cwd) !== expected) fail('conflict', 'target instance is in a different folder');
+      if (!parse(target.accepted_spaces).includes(row.space_id)) fail('conflict', 'target node does not accept this space');
+    }
+    if (parse(target.conflicts).some((c) => c.instance_ids.includes(inst.id))) fail('conflict', 'target instance is in a conflict');
+    if (inst.agent_id === row.id && row.node_id === targetNodeId) {
+      if (body.relaunch_on_exit !== undefined && body.relaunch_on_exit !== !!row.relaunch_on_exit) {
+        return updateAgent(caller, row.id, { relaunch_on_exit: body.relaunch_on_exit });
+      }
+      return { agent: view(caller, row, { detail: true }) };
+    }
     const bound = inst.agent_id && inst.agent_id !== row.id ? agentRow(inst.agent_id) : null;
-    const other = bound && !bound.retired_at ? bound : null;
+    const other = bound && !bound.retired_at && bound.node_id === targetNodeId ? bound : null;
     if (other) {
-      if (!body.takeover) fail('conflict', `instance ${body.instance_id} is already bound to ${other.id}`);
+      if (!body.takeover && !body.takeover_registered) fail('conflict', `instance ${body.instance_id} is already bound to ${other.id}`);
       if (!m.canDo(caller, 'manage', m.agentTarget(other))) fail('forbidden', 'operator on the bound agent required');
       if (other.asleep_at) fail('conflict', 'wake the bound agent before taking over its instance');
+      if (db.prepare('SELECT 1 FROM instances WHERE node_id = ? AND agent_id = ? AND id <> ?').get(targetNodeId, other.id, inst.id)) {
+        fail('conflict', 'the bound agent has multiple instances');
+      }
+      if (body.takeover_registered) {
+        // A person can turn off relaunch for any agent. Only the node's adoption of *this* instance is proof.
+        const registered = db.prepare(`SELECT 1 FROM events WHERE agent_id = ? AND type = 'adopted' AND actor_id = ?
+          AND json_extract(data, '$.by') = 'node' AND json_extract(data, '$.instance_id') = ?`).get(other.id, targetNodeId, inst.id);
+        if (!registered || other.relaunch_on_exit || other.space_id !== row.space_id) {
+          fail('conflict', 'target is not a temporary auto-registration in this space');
+        }
+      }
     }
-    const targetHost = hostOf(targetNodeId);
-    const targetProfiles = parse(m.nodeRow(targetNodeId).profiles) || [];
+    // A report sent before an adoption can temporarily show its instance unbound. An existing
+    // session on the node is not a free target, even if the next binding has not arrived yet.
+    if (inst.session_id && db.prepare(`SELECT 1 FROM agents WHERE node_id = ? AND retired_at IS NULL
+      AND session_id = ? AND id NOT IN (?, ?)`).get(targetNodeId, inst.session_id, row.id, other?.id ?? row.id)) {
+      fail('conflict', 'target session is already assigned to another agent');
+    }
     const instProfile = cleanName(inst.profile);
     const fallbackProfile = !targetProfiles.length || targetProfiles.includes(row.profile) ? row.profile : null;
     const profile = describesItself(targetHost) ? (instProfile ?? body.profile ?? fallbackProfile) : (body.profile ?? instProfile ?? fallbackProfile);
     if (profile == null) fail('bad_request', 'missing profile');
+    if (guarded && launches(targetHost) && !targetProfiles.includes(profile)) fail('conflict', 'target node lacks this profile');
     const name = describesItself(targetHost) ? (cleanName(inst.name) ?? body.name ?? row.name) : (body.name ?? row.name);
     const cols = normalize({ name, kind: inst.kind, profile, cwd: inst.cwd, workspace_label: observedLabel(inst.workspace_label) });
     requireRunnable({ node_id: targetNodeId, ...cols }, { placing: false });
@@ -540,22 +602,22 @@ function agentsModel(ctx) {
       const oldStatus = agentStatus(row, nodeState(m.nodeRow(row.node_id), clock()), oldInst);
       if (other) {
         retireRow(other, callerId(caller), { cause: 'rebound', reason: 'taken_over', into: row.id });
-        db.prepare('UPDATE instances SET agent_id = NULL WHERE agent_id = ?').run(other.id);
       }
-      db.prepare('UPDATE instances SET agent_id = NULL WHERE agent_id = ?').run(row.id);
-      db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(row.id, targetNodeId, inst.id);
-      db.prepare("UPDATE channels SET state = 'gone' WHERE agent_id = ? AND node_id IN (?, ?) AND source = 'observed' AND state = 'ok'")
-        .run(row.id, row.node_id, targetNodeId);
-      if (other) {
-        const liveObserved = db.prepare("SELECT id, type FROM channels WHERE agent_id = ? AND node_id = ? AND source = 'observed' AND state = 'ok'").all(other.id, targetNodeId);
+      const revision = nextRevision();
+      releaseBinding(row, targetNodeId, revision, callerId(caller));
+      db.prepare('UPDATE instances SET agent_id = ?, released = 0 WHERE node_id = ? AND id = ?').run(row.id, targetNodeId, inst.id);
+      if (other && fresh) {
+        const liveObserved = db.prepare(`SELECT id, type FROM channels WHERE agent_id = ? AND node_id = ?
+          AND source = 'observed' AND state = 'ok' AND verified_at = ?`).all(other.id, targetNodeId, inst.observed_at);
         for (const ch of liveObserved) {
           db.prepare("DELETE FROM channels WHERE agent_id = ? AND node_id = ? AND source = 'observed' AND type = ?").run(row.id, targetNodeId, ch.type);
           db.prepare('UPDATE channels SET agent_id = ? WHERE id = ?').run(row.id, ch.id);
         }
       }
       db.prepare(`UPDATE agents SET node_id = @node_id, kind = @kind, profile = @profile, cwd = @cwd,
-        workspace_label = @workspace_label, name = @name, session_id = @session_id, revision = @revision WHERE id = @id`)
-        .run({ ...cols, node_id: targetNodeId, session_id: sessionId, revision: nextRevision(), id: row.id });
+        workspace_label = @workspace_label, name = @name, session_id = @session_id, relaunch_on_exit = @relaunch,
+        revision = @revision WHERE id = @id`)
+        .run({ ...cols, node_id: targetNodeId, session_id: sessionId, relaunch: Number(body.relaunch_on_exit ?? row.relaunch_on_exit), revision, id: row.id });
       const next = agentRow(row.id);
       const event = m.append({
         type: 'agent_rebound', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: next.id,

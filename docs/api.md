@@ -8,7 +8,7 @@ The full contract is [`openapi.yaml`](../openapi.yaml) (OpenAPI 3.1), also serve
 | `GET /v1/me`, `GET/POST /v1/spaces` | the caller; spaces |
 | `GET/PUT /v1/me/preferences/:app` | your own settings for one app |
 | `GET/POST /v1/agents`, `GET/PUT/PATCH /v1/agents/:ref`, `POST /v1/agents/:ref/retire`, `POST /v1/agents/:ref/rebind`, `POST /v1/agents/adopt` | agents (`:ref` is an id or a unique name); `reports_to` is set on create, PUT or PATCH; `rebind` moves an existing agent onto an observed instance |
-| `GET/PUT /v1/settings/sleep-after`, `POST /v1/agents/:ref/wake` | read or set the global sleep policy; wake one agent |
+| `GET/PUT /v1/settings/sleep-after`, `GET/PUT /v1/spaces/:ref/sleep-after`, `POST /v1/agents/:ref/wake` | read or set the global or per-space sleep policy; wake one agent |
 | `GET /v1/agents/:ref/contact[?type=]` | how to reach an agent |
 | `POST /v1/agents/:ref/channels`, `PUT/DELETE /v1/agents/:ref/channels/:id` | configured channels |
 | `GET/POST /v1/nodes`, `GET /v1/nodes/:id` | computers, each with its `host` (what it serves and what rostr can do there, see [Hosts](overview.md#hosts)); enrolment returns the node token once |
@@ -78,10 +78,11 @@ nodes by the next pass without a restart. A signed-in caller can read the policy
 bootstrap server owner with manage scope or operator access on every space. Agent-only and node-only grants
 do not qualify.
 
-The default is `off`: it stops new sleeps everywhere, including agents with their own durations. When the global
-setting is on, an agent may use its own duration, `never` to opt out, or `default` to inherit. Changes to the
+The default is `off`: it stops new sleeps everywhere, including spaces and agents with their own durations. When the global
+setting is on, a space (`rostr sleep-after --space <slug>`) or an agent may use its own duration, `never` to opt out, or
+`default` to inherit (precedence: global off > agent override > space override > global default). Changes to the
 policy do not automatically wake agents already asleep. In the API use `{"sleep_after":null}` for global `off`
-or agent `default`. Agent create, PUT and PATCH accept the per-agent field; PATCH omission leaves it alone and
+or space/agent `default`. Agent create, PUT and PATCH accept the per-agent field; PATCH omission leaves it alone and
 PUT omission resets it to the default.
 
 Only enabled, unexpired **omp** agents in verified, unfocused panes can sleep. They need resume enabled and a
@@ -103,7 +104,7 @@ sleep screen. Wake the agent before changing its node, kind or folder, disabling
 Expiry still closes the verified pane and retires the agent; disabling still means do not launch.
 Conflicts are not resolved automatically. Agent views include `sleep_after`, `asleep_at`, `idle_since`,
 `sleep_reason` and `last_wake_at`. The event log records `slept` (`idle <duration>`), `woke` (`input`,
-`operator`, `activity` or `policy_changed`) and `sleep_after_changed` (old and new global policy).
+`operator`, `activity` or `policy_changed`) and `sleep_after_changed` (old and new global or space policy).
 
 **Links.** Agent views carry `links`: name → URL, the `[links]` templates of the agent's node filled for its bound
 pane (e.g. `web` → a web terminal on that pane; see [Configuration](configuration.md)), `{}` when it has no bound pane.
@@ -221,8 +222,14 @@ on `(space, node)`. When the instance is already bound to another live agent (fo
 by `[register]`), pass `takeover: true` (`--takeover`; requires `operator` on the bound agent and refuses if
 it is asleep): rostr atomically retires the duplicate (`agent_retired`, `cause: "rebound"`, `reason: "taken_over"`,
 `into: <agent id>`), binds the surviving agent and transfers the duplicate's live observed channels on that node
-so `GET /v1/agents/:ref/contact` resolves immediately. Rebinding to the instance the agent already holds on that
-node is a 200 no-op. Both the old and new nodes receive updated desired state over WebSocket (`agent_rebound`).
+when verified in the latest fresh observation. Both nodes receive updated desired state over WebSocket
+(`agent_rebound`). The old instance stays observable for rollback without being automatically registered again.
+
+For a guarded move, use `takeover_registered: true` instead of `takeover`: only a nonpersistent agent the node
+registered for this instance in the same space can be replaced. Missing registration history fails closed.
+`expect_cwd` requires the observed folder to match, a live target seen within 90 seconds on an online node,
+and an accepted space and launch profile. Set `relaunch_on_exit: true` to make the agent persistent in the same
+transaction. Rebinding the same instance is a 200 no-op unless changing this flag.
 
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`
 (with `by: "node"` when a node made the agent follow its instance), `agent_rebound`, `agent_retired`, `agent_restored`,
