@@ -920,7 +920,7 @@ test('responses conform to openapi.yaml', async (t) => {
   })).agent;
   assert.deepEqual([reboundThread.id, reboundThread.node_id, reboundThread.name, reboundThread.kind], [reviewer.id, laptop.id, 'Another', 'gemini']);
   await expect(200, 'POST', '/v1/agents/{ref}/rebind', {
-    params: { ref: reviewer.id }, body: { node: laptop.id, instance_id: 'thread-2' },
+    params: { ref: reviewer.id }, body: { node: laptop.id, instance_id: 'thread-2', expect_cwd: thread.cwd, takeover_registered: true, relaunch_on_exit: true },
   });
   const backToHerdr = (await expect(200, 'POST', '/v1/agents/{ref}/rebind', {
     params: { ref: reviewer.id }, body: { node: office.id, instance_id: 'w1:p1', profile: 'claude', name: 'reviewer' },

@@ -178,6 +178,38 @@ test('a T3 Code node: a persistent agent (relaunch_on_exit true) keeps its bindi
   assert.deepEqual(archived.agent_changes, [{ op: 'retire', agent_id: AGENT_1, cause: 'owner', reason: 'archived', instance_id: 't-standing' }]);
 });
 
+test('a persistent thread can confirm deletion from its session when neither binding cache survived', async (t) => {
+  const box = await sandbox(t, world([]));
+  await until('the hello', () => box.frames.some((f) => f.type === 'hello'), box.loop);
+  box.send({ revision: 4, agents: [agentRow({ relaunch_on_exit: true })] });
+  const report = await box.next('deletion confirmed by the host', (f) => f.agent_changes.some((c) => c.op === 'retire'));
+  assert.deepEqual(report.agent_changes, [{ op: 'retire', agent_id: AGENT_1, cause: 'owner', reason: 'deleted', instance_id: 't1' }]);
+});
+
+test('a released settled thread survives a cold start for rollback, without registering again on wake', async (t) => {
+  const state = world([thread({ threadId: 't1', projectId: 'p1', title: 'Fix the build', status: 'completed', settled: true })]);
+  const box = await sandbox(t, state);
+  await until('the hello', () => box.frames.some((f) => f.type === 'hello'), box.loop);
+  box.send({ revision: 4, released: { t1: null } });
+  const held = await box.next('unbound settled thread', (f) => f.instances[0]?.id === 't1');
+  assert.equal(held.instances[0].agent_id, null);
+  assert.deepEqual(held.channels, []);
+  assert.deepEqual(held.agent_changes, []);
+  state.threads[0] = thread({ ...state.threads[0], settled: false, status: 'running' });
+  const working = await box.next('a wake on the old thread', (f) => f.instances[0]?.status === 'working');
+  assert.deepEqual(working.agent_changes, []);
+
+  state.threads[0] = thread({ ...state.threads[0], settled: true, status: 'completed' });
+  box.send({ revision: 5, agents: [agentRow({ relaunch_on_exit: true })], bindings: { [AGENT_1]: { instance_id: 't1' } } });
+  const back = await box.next('live channel on return', (f) => f.revision === 5 && f.instances[0]?.agent_id === AGENT_1);
+  assert.equal(back.channels[0].config.thread_id, 't1');
+  assert.deepEqual(back.agent_changes, []);
+  assert.deepEqual(box.readState('released.json'), {});
+  state.threads.length = 0;
+  const deleted = await box.next('deletion', (f) => f.agent_changes.some((c) => c.reason === 'deleted'));
+  assert.equal(deleted.agent_changes[0].agent_id, AGENT_1);
+});
+
 test('a T3 Code node while T3 is not running: no report says its threads are gone, the failure is logged once, and it carries on when T3 is back', async (t) => {
   const state = world([thread({ threadId: 't1', projectId: 'p1', title: 'Fix the build' })]);
   const box = await sandbox(t, state);

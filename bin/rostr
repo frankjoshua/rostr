@@ -28,7 +28,8 @@ const USAGE = `usage:
                   [--resume|--no-resume] [--relaunch|--no-relaunch] [--expires iso|none] [--sleep-after duration|never|default] [--json]
   rostr agent retire <ref> [--json]
   rostr agent wake <ref> [--json]
-  rostr agent rebind <ref> --node id --instance <instance id> [--profile p] [--name n] [--takeover] [--json]
+  rostr agent rebind <ref> --node id --instance <instance id> [--profile p] [--name n] [--expect-cwd path]
+                  [--takeover|--takeover-registered] [--relaunch] [--json]
   rostr adopt --node id --instance <instance id> --space s [--name n] [--profile p] [--expires iso|none] [--json]
   rostr channel add <ref> --type t --config '<json object>' [--ord n] [--json]
   rostr channel rm <ref> <channel-id> [--json]
@@ -48,6 +49,8 @@ adopt: an untracked instance of a computer (rostr get /v1/nodes: untracked[].ins
        thread id). --name and --profile default to what the host says of it; herdr says no profile, so name one there.
 agent rebind: moves an existing agent onto an observed instance (keeping its id, reports-to, tags, notes, artifacts,
               grants and history); --takeover retires another live agent bound to that instance and keeps its contact.
+              --takeover-registered only replaces a temporary auto-registration in the same space.
+              --expect-cwd requires a live target in that folder; --relaunch makes the agent persistent in the same move.
 agent --expires: closes the agent's verified instance and retires it at expiry (where the host can close); none clears the date.
 sleep-after: a positive whole number with s, m, h or d (e.g. 90m); off stops future sleeping server-wide.
              With --space s: sets a space override (never opts the space out; default inherits the server setting).
@@ -531,14 +534,19 @@ const COMMANDS = {
 
   async 'agent rebind'(args) {
     const { values, positionals: [ref] } = parse(args, {
-      node: str, instance: str, profile: str, name: str, takeover: { type: 'boolean' },
+      node: str, instance: str, profile: str, name: str, 'expect-cwd': str,
+      takeover: { type: 'boolean' }, 'takeover-registered': { type: 'boolean' }, relaunch: { type: 'boolean' },
     }, 1);
     required(values, ['node', 'instance']);
+    if (values.takeover && values['takeover-registered']) throw usage('choose one takeover mode');
     const r = await api('POST', `/v1/agents/${enc(ref)}/rebind`, {
       node: values.node, instance_id: values.instance,
       ...(values.profile !== undefined && { profile: values.profile }),
       ...(values.name !== undefined && { name: values.name }),
       ...(values.takeover && { takeover: true }),
+      ...(values['takeover-registered'] && { takeover_registered: true }),
+      ...(values['expect-cwd'] !== undefined && { expect_cwd: values['expect-cwd'] }),
+      ...(values.relaunch && { relaunch_on_exit: true }),
     });
     return values.json ? r : esc(`rebound ${r.agent.id} ${r.agent.name}`);
   },

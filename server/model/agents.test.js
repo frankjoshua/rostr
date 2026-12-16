@@ -663,6 +663,8 @@ test("on a host that describes its agents, a person cannot change what the insta
   serving(w, w.office, HERDR);
   const moved = w.model.updateAgent(w.alice(), a.id, { node: w.office, name: 'mine', profile: 'cl' }).agent;
   assert.deepEqual([moved.node_id, moved.name, moved.profile], [w.office, 'mine', 'cl']);
+  assert.equal(moved.session_id, null, 'a thread id is not a native resume target');
+  assert.deepEqual(w.model.desiredFor(w.laptop).released, { 'thread-1': null });
   assert.equal(w.model.updateAgent(w.alice(), a.id, { name: 'renamed' }).agent.name, 'renamed');
 });
 
@@ -756,7 +758,13 @@ test('rebind: herdr -> t3code (untracked and takeover) keeps id, reports_to, tag
   const conflictErr = errOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-2' }));
   assert.deepEqual([conflictErr.code, conflictErr.detail], ['conflict', `instance thread-2 is already bound to ${dup.id}`]);
 
-  const taken = w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-2', takeover: true }).agent;
+  const guarded = { node: w.laptop, instance_id: 'thread-2', takeover_registered: true, expect_cwd: '/home/alice/t3-two/', relaunch_on_exit: true };
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { ...guarded, expect_cwd: '/wrong' })), 'conflict');
+  assert.equal(w.model.agentRow(dup.id).retired_at, null);
+  assert.equal(w.model.agentRow(a.id).session_id, 'thread-1');
+  const taken = w.model.rebindAgent(w.alice(), a.id, guarded).agent;
+  assert.equal(taken.relaunch_on_exit, true);
+  assert.equal(w.model.desiredFor(w.laptop).agents.find((x) => x.id === a.id).relaunch_on_exit, true);
   assert.equal(taken.id, a.id);
   assert.equal(taken.name, 'Auto Thread');
   assert.equal(taken.kind, 'gemini');
@@ -853,6 +861,14 @@ test('rebind: permissions, asleep refusal, retired refusal and input validation'
   assert.equal(w.db.prepare('SELECT agent_id FROM instances WHERE node_id = ? AND id = ?').get(ownedLaptop, 'thread-owned').agent_id, personalOther.id);
   assert.equal(codeOf(() => w.model.rebindAgent(spaceOp.caller(), a.id, { node: ownedLaptop, instance_id: 'thread-owned', takeover: true })), 'forbidden');
 
+  // An operator disabling relaunch does not turn a manually adopted agent into an auto-registration.
+  w.model.updateAgent(w.alice(), other.id, { relaunch_on_exit: false });
+  const guarded = { node: w.laptop, instance_id: 'thread-1', takeover_registered: true, expect_cwd: '/home/alice/t3' };
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, guarded)), 'conflict');
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { ...guarded, takeover: true })), 'bad_request');
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { ...guarded, expect_cwd: 'relative' })), 'bad_request');
+  assert.equal(w.model.agentRow(other.id).retired_at, null);
+
   // Asleep bound agent cannot be taken over -> 409
   w.db.prepare('UPDATE agents SET asleep_at = ? WHERE id = ?').run(iso(T0), other.id);
   assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', takeover: true })), 'conflict');
@@ -884,11 +900,15 @@ test('rebind ignores stale instance binding of an agent that moved away, and res
   const target = w.create({ name: 'target', kind: 'omp', node: w.laptop, profile: 'omp', cwd: '/home/alice/target' });
   w.db.prepare(`INSERT INTO instances (node_id, id, uid, cwd, kind, name, status, session_id, agent_id, observed_at)
     VALUES (?, 'w1:p1', 'u1', '/home/alice/moved', 'omp', 'moved', 'idle', 'S1', ?, ?)`).run(w.office, moved.id, iso(T0));
-  // Move `moved` to laptop via PATCH; w1:p1 on office still has stale agent_id = moved.id until office reports next
   w.model.updateAgent(w.alice(), moved.id, { node: w.laptop });
+  // A stale row left by a move on an older server.
+  w.db.prepare('UPDATE instances SET agent_id = ?, released = 0 WHERE node_id = ?').run(moved.id, w.office);
   assert.equal(w.model.agentRow(moved.id).node_id, w.laptop);
   // Advance clock well past a 1h sleep threshold, then rebind `target` onto office/w1:p1 without takeover
   w.clock.ms += 2 * 3_600_000;
+  w.model.touchNode(w.office); // the connection is live but the pane observation is not
+  assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), target.id,
+    { node: w.office, instance_id: 'w1:p1', profile: 'omp', expect_cwd: '/home/alice/moved' })), 'conflict');
   const rebound = w.model.rebindAgent(w.alice(), target.id, { node: w.office, instance_id: 'w1:p1', profile: 'omp' }).agent;
   assert.equal(rebound.node_id, w.office);
   assert.equal(w.model.agentRow(moved.id).retired_at, null, 'moved agent on laptop must not be retired');

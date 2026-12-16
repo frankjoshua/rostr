@@ -222,8 +222,14 @@ on `(space, node)`. When the instance is already bound to another live agent (fo
 by `[register]`), pass `takeover: true` (`--takeover`; requires `operator` on the bound agent and refuses if
 it is asleep): rostr atomically retires the duplicate (`agent_retired`, `cause: "rebound"`, `reason: "taken_over"`,
 `into: <agent id>`), binds the surviving agent and transfers the duplicate's live observed channels on that node
-so `GET /v1/agents/:ref/contact` resolves immediately. Rebinding to the instance the agent already holds on that
-node is a 200 no-op. Both the old and new nodes receive updated desired state over WebSocket (`agent_rebound`).
+when verified in the latest fresh observation. Both nodes receive updated desired state over WebSocket
+(`agent_rebound`). The old instance stays observable for rollback without being automatically registered again.
+
+For a guarded move, use `takeover_registered: true` instead of `takeover`: only a nonpersistent agent the node
+registered for this instance in the same space can be replaced. Missing registration history fails closed.
+`expect_cwd` requires the observed folder to match, a live target seen within 90 seconds on an online node,
+and an accepted space and launch profile. Set `relaunch_on_exit: true` to make the agent persistent in the same
+transaction. Rebinding the same instance is a 200 no-op unless changing this flag.
 
 **Events** (`GET /v1/events`, `GET /v1/stream`): agent changes (`agent_created`, `adopted`, `agent_changed`
 (with `by: "node"` when a node made the agent follow its instance), `agent_rebound`, `agent_retired`, `agent_restored`,

@@ -798,10 +798,16 @@ test('agent rebind posts to /v1/agents/:ref/rebind with optional profile, name a
   assert.deepEqual(JSON.parse(full.stdout), { agent: { id: CIO, name: 'Standing Thread', revision: 4 } });
   assert.deepEqual(requests[1].body, { node: 'n1', instance_id: 'w2:p1', profile: 'claude', name: 'ops' });
 
+  const guarded = await run(['agent', 'rebind', CIO, '--node', 'n2', '--instance', 'thread-1',
+    '--takeover-registered', '--expect-cwd', '/work/cio', '--relaunch']);
+  assert.equal(guarded.code, 0, guarded.stderr);
+  assert.deepEqual(requests[2].body, { node: 'n2', instance_id: 'thread-1', takeover_registered: true, expect_cwd: '/work/cio', relaunch_on_exit: true });
+
   for (const bad of [
     ['agent', 'rebind', '--node', 'n1', '--instance', 'w1:p1'],
     ['agent', 'rebind', CIO, '--node', 'n1'],
     ['agent', 'rebind', CIO, '--instance', 'w1:p1'],
+    ['agent', 'rebind', CIO, '--node', 'n1', '--instance', 'w1:p1', '--takeover', '--takeover-registered'],
   ]) assert.equal((await run(bad)).code, 64, bad.join(' '));
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
 });

@@ -128,11 +128,18 @@ async function main(file = configArg() ?? configPath()) {
     url: cfg.ws_url, token, log,
     hello: () => helloFrame(cfg, hello, desired.revision),
     onDesired: (frame) => {
-      // always the full set; revision may go down (an agent moved away), so never compare
+      // Policy changes can keep the same revision. Always take the full frame.
+      if (frame.released) {
+        released = { ...released, ...frame.released };
+        save('released.json', released);
+      }
       const prevBindings = desired.bindings || {};
       const nextBindings = frame.bindings || {};
       for (const [id, sb] of Object.entries(nextBindings)) {
-        if (sb?.instance_id && sb.instance_id !== prevBindings[id]?.instance_id) {
+        // A restart can land between saving desired.json and applying it to bindings.json.
+        if (sb?.instance_id && (sb.instance_id !== prevBindings[id]?.instance_id
+          || (bindings[id] && sb.instance_id !== bindings[id].instance_id)
+          || (ended[id] && sb.instance_id !== ended[id].instance_id))) {
           serverRebinds.set(id, { instance_id: sb.instance_id, ...(sb.uid && { uid: sb.uid }) });
         }
       }
@@ -187,13 +194,16 @@ async function main(file = configArg() ?? configPath()) {
   // (bound: the bindings to read those by). On a durable host, persistent agents (relaunch_on_exit true) name their
   // bound instance so the adapter can keep observing them when the host hides quiet instances. → { snapshot, now }.
   async function look(bound) {
-    const now0 = Date.now();
-    const keep = durable
-      ? desired.agents
-          .filter((a) => a.relaunch_on_exit !== false && !ended[a.id] && !isExpired(a, now0))
-          .map((a) => bound[a.id]?.instance_id ?? (adapter.traits.sessions === 'host' ? a.session_id : null))
-          .filter(Boolean)
-      : [];
+    // The old instance of a move stays observable for rollback even while the host hides quiet instances.
+    const keep = durable ? Object.keys(released) : [];
+    if (durable) {
+      const now = Date.now();
+      for (const a of desired.agents) {
+        if (a.relaunch_on_exit === false || isExpired(a, now)) continue;
+        const id = bound[a.id]?.instance_id ?? (adapter.traits.sessions === 'host' ? a.session_id : null);
+        if (id) keep.push(id);
+      }
+    }
     const snapshot = await host.observe(keep.length ? { keep } : undefined);
     const now = Date.now();
     if (host.screens && anyAsleep(desired)) markAsleep(snapshot.instances, await host.screens(snapshot), bindings, desired);
@@ -203,21 +213,33 @@ async function main(file = configArg() ?? configPath()) {
 
   async function pass(why) {
     try {
-      const revision = desired.revision; // the desired state this pass works from; a push may replace it meanwhile
-      const detached = [];
+      const start = desired; // a push during an observation schedules another pass with its own bindings
+      const { revision } = start;
       let endedChanged = false;
       for (const [id, sb] of serverRebinds) {
         if (desired.bindings?.[id]?.instance_id !== sb.instance_id) continue;
-        if (bindings[id] && bindings[id].instance_id !== sb.instance_id) detached.push(bindings[id].instance_id);
+        const old = bindings[id];
+        if (old && old.instance_id !== sb.instance_id) {
+          released[old.instance_id] = old.uid ?? null;
+          save('released.json', released);
+        }
         bindings[id] = sb;
         seen.delete(id);
         gone.delete(id);
-        if (ended[id]) { delete ended[id]; endedChanged = true; }
+        delete pending.sessions[id];
+        delete backoff[id];
+        if (ended[id] && ended[id].instance_id !== sb.instance_id) { delete ended[id]; endedChanged = true; }
       }
       if (endedChanged) writeJson('ended.json', ended);
       serverRebinds.clear();
       const knownBindings = { ...desired.bindings, ...bindings };
+      if (durable && adapter.traits.sessions === 'host') {
+        // Even after a missing snapshot and loss of the local cache the host session still identifies
+        // the record whose archive or deletion needs to be confirmed.
+        for (const a of desired.agents) if (a.session_id) knownBindings[a.id] ??= { instance_id: a.session_id };
+      }
       const { snapshot, now } = await look(knownBindings);
+      if (desired !== start) return;
       const observed = snapshot.instances;
       const localWakes = readWakes(desiredPath, desired.agents);
       const locallyAwake = (a) => {
@@ -233,7 +255,7 @@ async function main(file = configArg() ?? configPath()) {
         && !unverified.has(knownBindings[a.id]?.instance_id)).map((a) => a.id));
       const stillEnded = keepEnded(ended, desired.agents, ends);
       if (Object.keys(stillEnded).length !== Object.keys(ended).length) { ended = stillEnded; writeJson('ended.json', ended); }
-      const nowReleased = letGo(released, { bindings: knownBindings, agents: desired.agents, observed, detached });
+      const nowReleased = letGo(released, { bindings: knownBindings, agents: desired.agents, observed });
       if (JSON.stringify(nowReleased) !== JSON.stringify(released)) { released = nowReleased; writeJson('released.json', released); }
       const leaving = retiring(desired.agents, removed);
       // Ends (spec §5.3; a removed path's agents are retired for that instead). A host that forgets: a bound
@@ -245,6 +267,7 @@ async function main(file = configArg() ?? configPath()) {
         const missing = unobserved({ bindings: knownBindings, agents: desired.agents, observed,
           skip: new Set([...expiring, ...Object.keys(ended), ...Object.keys(leaving)]) });
         const fates = missing.length ? await host.fate(missing.map((x) => x.instance_id)) : {};
+        if (desired !== start) return;
         confirmed = missing.filter((x) => fates[x.instance_id]).map((x) => ({ ...x, cause: 'owner', reason: fates[x.instance_id] }));
       } else {
         const watching = watch({ seen: new Map([...seen].filter(([id]) => !leaving[id])), gone, observed, exited: exitedInstances, ends, ignored: expiring, now });
@@ -272,6 +295,7 @@ async function main(file = configArg() ?? configPath()) {
       // an agent idle long enough is asked to sleep only when its program has nothing of its own running
       const asks = plan.actions.filter((a) => a.type === 'request_sleep');
       const quiet = new Set(asks.length ? await host.quiet(asks.map((a) => a.instance_id)) : []);
+      if (desired !== start) return;
       const sleepRequests = asks.filter((a) => quiet.has(a.instance_id))
         .map((a) => ({ agent_id: a.id, instance_id: a.instance_id, uid: a.uid, sleep_after: a.sleep_after, revision: a.revision }));
       const actions = plan.actions.filter((a) => a.type !== 'request_sleep' && (a.type !== 'wake' || !localWakes[a.id]));
@@ -304,7 +328,7 @@ async function main(file = configArg() ?? configPath()) {
       const applied = await execute(actions, {
         host, snapshot, observe: async () => (await look(bindings)).snapshot.instances,
         desired: input.desired, bindings: input.bindings, backoff, log, holdMs: knobs.holdMs, pollMs: knobs.detectPollMs,
-        getAgent: (id) => locallyAwake(desired.agents.find((a) => a.id === id)),
+        getAgent: (id) => serverRebinds.has(id) ? undefined : locallyAwake(desired.agents.find((a) => a.id === id)),
         sleepAfter: () => desired.sleep_after,
         channelsDetached: (id, inst) => !Object.values(attachments).some((c) => c.agent_id === id || c.instance_id === inst.id)
           && !Object.values(types).some((t) => t.blocksSleep?.({ settings: cfg.channels[t.id], instance: inst, sys })),
@@ -324,10 +348,12 @@ async function main(file = configArg() ?? configPath()) {
       const exit = exitResults(input.observed, Object.fromEntries(Object.entries(plan.matches).filter(([id]) => !expiring.has(id) && !sleeping.has(id))), exited);
       exited = exit.exited;
       for (const s of applied.sessions) {
-        pending.sessions[s.agent_id] = s.session_id;
         const row = desired.agents.find((a) => a.id === s.agent_id);
-        if (row) row.session_id = s.session_id; // until the server echoes it, so the next pass does not re-record it
+        if (!row || serverRebinds.has(s.agent_id)) continue;
+        pending.sessions[s.agent_id] = s.session_id;
+        row.session_id = s.session_id; // until the server echoes it, so the next pass does not re-record it
       }
+      for (const id of Object.keys(pending.sessions)) if (!desired.agents.some((a) => a.id === id)) delete pending.sessions[id];
       queueResults(pending, [...refusal.results, ...exit.results, ...applied.results.filter((r) => r.type !== 'expired'
         || !pending.results.some((p) => p.type === 'expired' && p.agent_id === r.agent_id && p.detail.expires_at === r.detail.expires_at))]);
       writeJson('backoff.json', backoff);
@@ -365,6 +391,7 @@ async function main(file = configArg() ?? configPath()) {
         }
         seen = watching;
       }
+      if (desired !== start) return;
       const step = attachStep(after, bindings, new Set([...refused, ...sleeping]));
       const wakeRequests = [...Object.entries(localWakes).map(([agent_id, w]) => ({ agent_id, asleep_at: w.asleep_at, reason: w.reason })), ...applied.wakeRequests];
       const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, host, getType, node, revision, links: cfg.links,

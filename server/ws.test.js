@@ -548,6 +548,12 @@ test('rebinding an agent pushes updated desired frames to both old and new nodes
   assert.deepEqual(oldDesired.agents, []);
   assert.deepEqual(newDesired.agents.map((x) => x.id), [a.id]);
   assert.deepEqual(newDesired.bindings, { [a.id]: { instance_id: 'thread-1' } });
+  // A cached report on reconnect sees the previous owner. It needs a fresh pass, not an ack that
+  // would discard the node's buffered results before a report commits.
+  laptop.send({ type: 'report', report_id: 3, revision: dup.revision, instances: [], channels: [] });
+  const refreshed = await laptop.next('desired');
+  assert.deepEqual(refreshed.bindings, newDesired.bindings);
+  assert.equal(laptop.frames.some((f) => f.type === 'report_ack' && f.report_id === 3), false);
   const contact = await s.call('GET', `/v1/agents/${a.id}/contact`);
   assert.equal(contact.status, 200);
   assert.equal(contact.body.channels[0].type, 't3-thread');

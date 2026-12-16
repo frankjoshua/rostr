@@ -82,7 +82,12 @@ function hostOver(mcp, { settings: s, environmentId, clock = Date.now }) {
       drivers: new Map(capabilities.providers.map((p) => [p.providerInstanceId, p.driverKind])),
     };
   }
-  const read = async (threadId) => (await mcp.call('t3_thread_read', { threadId, limit: 1, runLimit: 1 })).thread;
+  async function read(threadId) {
+    const { thread } = await mcp.call('t3_thread_read', { threadId, limit: 1, runLimit: 1 });
+    // Only an explicit thread_not_found means deletion. Never bind or retire from another thread's reply.
+    if (thread?.threadId !== threadId) throw new Error('T3 Code t3_thread_read: unexpected thread');
+    return thread;
+  }
 
   // Every unsettled thread T3 lists as one, with what only a read of the thread says (its worktree, its branch,
   // whether a request waits for a person): read when the thread is new, changed (its time or its status moved), or
@@ -101,7 +106,7 @@ function hostOver(mcp, { settings: s, environmentId, clock = Date.now }) {
     const kept = (await Promise.all(extraIds.map(async (id) => {
       try {
         const thread = await read(id);
-        return thread && !thread.archived ? thread : null;
+        return thread.archived ? null : thread;
       } catch (e) {
         if (e.failure?.code === 'thread_not_found') return null;
         throw e;

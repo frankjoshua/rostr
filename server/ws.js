@@ -70,7 +70,9 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
         return push(nodeId);
       case 'report':
         if (frame.report_id != null && (!Number.isSafeInteger(frame.report_id) || frame.report_id < 1)) return closeWith(ws, 'bad_frame', 'invalid report_id');
-        if (model.applyReport(nodeId, frame)) schedule(nodeId);
+        const activityChanged = model.applyReport(nodeId, frame);
+        if (activityChanged === null) return schedule(nodeId);
+        if (activityChanged) schedule(nodeId);
         if (frame.report_id != null && ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'report_ack', report_id: frame.report_id }));
         return undefined;
       case 'ack': return model.touchNode(nodeId);
