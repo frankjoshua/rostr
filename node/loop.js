@@ -73,6 +73,9 @@ async function main(file = configArg() ?? configPath()) {
   // Instances whose agent left desired while it still ran there (retired through the API, moved away): not
   // registered again while that agent runs ({instance_id: uid}; node/ends.js released).
   let released = readJson('released.json', {});
+  // Server-pushed binding changes (rebind on this node): applied at the start of the next pass so an in-flight pass
+  // cannot clobber them back to the old local binding.
+  const serverRebinds = new Map();
   // Hand-close and exit watch for this run only (node/ends.js watch): bound instances seen, those that ended
   // once, and instances the host announced exited. Empty after a restart of the host or the client, so neither
   // ends anything.
@@ -126,7 +129,14 @@ async function main(file = configArg() ?? configPath()) {
     hello: () => helloFrame(cfg, hello, desired.revision),
     onDesired: (frame) => {
       // always the full set; revision may go down (an agent moved away), so never compare
-      desired = { revision: frame.revision, agents: frame.agents, bindings: frame.bindings || {}, sleep_after: frame.sleep_after ?? null };
+      const prevBindings = desired.bindings || {};
+      const nextBindings = frame.bindings || {};
+      for (const [id, sb] of Object.entries(nextBindings)) {
+        if (sb?.instance_id && sb.instance_id !== prevBindings[id]?.instance_id) {
+          serverRebinds.set(id, { instance_id: sb.instance_id, ...(sb.uid && { uid: sb.uid }) });
+        }
+      }
+      desired = { revision: frame.revision, agents: frame.agents, bindings: nextBindings, sleep_after: frame.sleep_after ?? null };
       desiredSaved = save('desired.json', desired);
       toAck = frame.revision;
       begin('desired');
@@ -186,6 +196,14 @@ async function main(file = configArg() ?? configPath()) {
   async function pass(why) {
     try {
       const revision = desired.revision; // the desired state this pass works from; a push may replace it meanwhile
+      const detached = [];
+      for (const [id, sb] of serverRebinds) {
+        if (bindings[id] && bindings[id].instance_id !== sb.instance_id) {
+          detached.push(bindings[id].instance_id);
+          bindings[id] = sb;
+        }
+      }
+      serverRebinds.clear();
       const knownBindings = { ...desired.bindings, ...bindings };
       const { snapshot, now } = await look(knownBindings);
       const observed = snapshot.instances;
@@ -203,7 +221,7 @@ async function main(file = configArg() ?? configPath()) {
         && !unverified.has(knownBindings[a.id]?.instance_id)).map((a) => a.id));
       const stillEnded = keepEnded(ended, desired.agents, ends);
       if (Object.keys(stillEnded).length !== Object.keys(ended).length) { ended = stillEnded; writeJson('ended.json', ended); }
-      const nowReleased = letGo(released, { bindings: knownBindings, agents: desired.agents, observed });
+      const nowReleased = letGo(released, { bindings: knownBindings, agents: desired.agents, observed, detached });
       if (JSON.stringify(nowReleased) !== JSON.stringify(released)) { released = nowReleased; writeJson('released.json', released); }
       const leaving = retiring(desired.agents, removed);
       // Ends (spec §5.3; a removed path's agents are retired for that instead). A host that forgets: a bound

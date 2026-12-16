@@ -775,6 +775,20 @@ test('rebind: herdr -> t3code (untracked and takeover) keeps id, reports_to, tag
   assert.equal(contact.channels[0].state, 'ok');
   assert.deepEqual(contact.channels[0].config, { thread_id: 'thread-2' });
   assert.equal(contact.channels[0].display.text, 'thread 2');
+
+  // 4) Cross-node rebind marks old node's observed channels gone so rapid rebind back to a different pane never exposes stale ok contact
+  w.model.applyReport(w.office, {
+    revision: w.model.desiredFor(w.office).revision,
+    instances: [{ id: 'w1:p2', uid: 'u2', cwd: '/home/alice/work', kind: 'omp', name: 'standing-2', status: 'idle', session_id: 'S-2', agent_id: null }],
+  });
+  w.db.prepare(`INSERT INTO channels (id, agent_id, type, config, source, node_id, state, detail, ord, verified_at, changed_at, created_by, created_at)
+    VALUES ('ch-old-herdr', ?, 'herdr-pane', '{"pane_id":"w1:p1"}', 'observed', ?, 'ok', '{}', 100, ?, ?, ?, ?)`)
+    .run(a.id, w.office, iso(T0), iso(T0), w.office, iso(T0));
+  w.model.rebindAgent(w.alice(), a.id, { node: w.office, instance_id: 'w1:p2', profile: 'omp', name: 'standing' });
+  const oldHerdrCh = w.db.prepare("SELECT state FROM channels WHERE id = 'ch-old-herdr'").get();
+  assert.equal(oldHerdrCh.state, 'gone');
+  const oldT3Ch = w.db.prepare("SELECT state FROM channels WHERE agent_id = ? AND node_id = ? AND type = 't3-thread'").get(a.id, w.laptop);
+  assert.equal(oldT3Ch.state, 'gone');
 });
 
 test('rebind: t3code -> herdr (rebind to existing pane AND edit to relaunch) enforces kind and profile rules', () => {

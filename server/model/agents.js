@@ -544,9 +544,8 @@ function agentsModel(ctx) {
       }
       db.prepare('UPDATE instances SET agent_id = NULL WHERE agent_id = ?').run(row.id);
       db.prepare('UPDATE instances SET agent_id = ? WHERE node_id = ? AND id = ?').run(row.id, targetNodeId, inst.id);
-      if (row.node_id === targetNodeId && oldInst?.id !== inst.id) {
-        db.prepare("UPDATE channels SET state = 'gone' WHERE agent_id = ? AND node_id = ? AND source = 'observed' AND state = 'ok'").run(row.id, targetNodeId);
-      }
+      db.prepare("UPDATE channels SET state = 'gone' WHERE agent_id = ? AND node_id IN (?, ?) AND source = 'observed' AND state = 'ok'")
+        .run(row.id, row.node_id, targetNodeId);
       if (other) {
         const liveObserved = db.prepare("SELECT id, type FROM channels WHERE agent_id = ? AND node_id = ? AND source = 'observed' AND state = 'ok'").all(other.id, targetNodeId);
         for (const ch of liveObserved) {

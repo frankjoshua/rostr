@@ -90,7 +90,7 @@ const keepEnded = (ended, agents, ends) => Object.fromEntries(Object.entries(end
 // while the same one (by uid) still runs an agent (released.json: {instance_id: uid}). Once that agent exits, a new
 // one started there registers. An instance actively bound to a surviving desired agent (e.g. after rebind --takeover)
 // is never placed in or kept in released. bindings: bindings.json merged with desired.bindings; agents: desired rows.
-function released(prev, { bindings, agents, observed }) {
+function released(prev, { bindings, agents, observed, detached = [] }) {
   const ids = new Set(agents.map((a) => a.id));
   const active = new Set(Object.entries(bindings).filter(([id]) => ids.has(id)).map(([, b]) => b.instance_id));
   const byId = new Map(observed.map((p) => [p.id, p]));
@@ -102,6 +102,7 @@ function released(prev, { bindings, agents, observed }) {
   };
   for (const [instanceId, uid] of Object.entries(prev)) keep(instanceId, uid);
   for (const [id, b] of Object.entries(bindings)) if (!ids.has(id)) keep(b.instance_id, byId.get(b.instance_id)?.uid ?? null);
+  for (const instanceId of detached) keep(instanceId, byId.get(instanceId)?.uid ?? null);
   return next;
 }
 

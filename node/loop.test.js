@@ -78,7 +78,7 @@ async function sandbox(t, { cached = [], replies = {}, server = true, onHello = 
   wss.on('connection', (ws) => ws.on('message', (data) => {
     const frame = JSON.parse(data);
     frames.push(frame);
-    if (frame.type === 'hello') onHello((agents) => ws.send(JSON.stringify({ type: 'desired', revision: 2, agents, bindings: {} })));
+    if (frame.type === 'hello') onHello((agents, bindings = {}, rev = 2) => ws.send(JSON.stringify({ type: 'desired', revision: rev, agents, bindings })));
   }));
   if (!server) await new Promise((r) => wss.close(r)); // the port now refuses connections
 
@@ -299,4 +299,43 @@ test('offline cleanup closes only the expired worker, persists its intent, and s
   assert.deepEqual(box.calls().filter((c) => c.startsWith('pane close')), ['pane close w1:p1']);
   assert.doesNotMatch(first.out() + second.out(), /closed by hand|retiring|agent changes:|launch_failed/);
   assert.ok(!fs.existsSync(path.join(box.state, 'ended.json')));
+});
+
+test('server-pushed rebind on the same node updates local binding and holds the old instance in released', async (t) => {
+  let push;
+  const box = await sandbox(t, {
+    cached: [AGENT],
+    toml: '\n[register]\nspace = "personal"\nprofiles = { claude = "cl" }\n',
+    replies: {
+      'workspace list': { workspaces: [{ workspace_id: 'w1', label: 'cio' }] },
+      'pane list': { panes: [
+        { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 't1', cwd: '/a', agent: 'claude' },
+        { pane_id: 'w1:p2', workspace_id: 'w1', terminal_id: 't2', cwd: '/a', agent: 'claude' },
+      ] },
+      'agent list': { agents: [
+        { pane_id: 'w1:p1', workspace_id: 'w1', name: 'cio', agent: 'claude', agent_status: 'idle', cwd: '/a', agent_session: { value: 'S1' } },
+        { pane_id: 'w1:p2', workspace_id: 'w1', name: 'cio-2', agent: 'claude', agent_status: 'idle', cwd: '/a', agent_session: { value: 'S2' } },
+      ] },
+    },
+    onHello: (send) => {
+      push = send;
+      send([{ ...AGENT, session_id: 'S1' }], { [AGENT.id]: { instance_id: 'w1:p1', uid: 't1' } }, 2);
+    },
+  });
+  fs.writeFileSync(path.join(box.state, 'bindings.json'), JSON.stringify({ [AGENT.id]: { instance_id: 'w1:p1', uid: 't1' } }));
+  const loop = box.run('node/loop.js');
+  await until('initial report on w1:p1', () => box.frames.some((f) => f.type === 'report'
+    && f.instances.some((i) => i.id === 'w1:p1' && i.agent_id === AGENT.id)), 8000, loop);
+
+  // Server rebinds AGENT on the same node from w1:p1 -> w1:p2
+  push([{ ...AGENT, revision: 3, session_id: 'S2' }], { [AGENT.id]: { instance_id: 'w1:p2', uid: 't2' } }, 3);
+  await until('report switches binding to w1:p2', () => box.frames.some((f) => f.type === 'report'
+    && f.revision === 3
+    && f.instances.some((i) => i.id === 'w1:p2' && i.agent_id === AGENT.id)
+    && f.instances.some((i) => i.id === 'w1:p1' && i.agent_id === null)), 8000, loop);
+
+  const report3 = box.frames.find((f) => f.type === 'report' && f.revision === 3);
+  assert.deepEqual(report3.agent_changes.filter((c) => c.op === 'register' && c.instance_id === 'w1:p1'), []);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(box.state, 'bindings.json'), 'utf8'))[AGENT.id].instance_id, 'w1:p2');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(box.state, 'released.json'), 'utf8'))['w1:p1'], 't1');
 });

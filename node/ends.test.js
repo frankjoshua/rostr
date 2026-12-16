@@ -41,6 +41,14 @@ test('released: an instance whose agent left desired while running there is held
     agents: [CTO],
     observed: [thread],
   }), {});
+  // same-node rebind: old instance detached by server rebind is placed in released while new instance stays active
+  const thread2 = inst({ id: 'T2', uid: null });
+  assert.deepEqual(released({}, {
+    bindings: { 'a-cto': { instance_id: 'T2' } },
+    agents: [CTO],
+    observed: [thread, thread2],
+    detached: ['T1'],
+  }), { T1: null });
 });
 
 test('removed paths: kept while a desired agent is in them, for at most 7 days', () => {
