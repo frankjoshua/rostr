@@ -553,3 +553,50 @@ test('rebinding an agent pushes updated desired frames to both old and new nodes
   assert.equal(contact.body.channels[0].type, 't3-thread');
   office.ws.close(); laptop.ws.close();
 });
+
+test('per-space sleep_after pushes only to nodes in that space and validates sleep requests at the space delay', async (t) => {
+  let now = Date.parse('2026-12-15T12:00:00.000Z');
+  const s = await start({ clock: () => now });
+  t.after(s.stop);
+  await s.call('POST', '/v1/spaces', { slug: 'personal', name: 'Personal' });
+  const workAgent = (await s.call('POST', '/v1/agents', agentBody(s.office.id, { name: 'work-a', space: 'work' }))).body.agent;
+  const keepAgent = (await s.call('POST', '/v1/agents', agentBody(s.office.id, { name: 'work-keep', space: 'work', sleep_after: 'never' }))).body.agent;
+  const personalAgent = (await s.call('POST', '/v1/agents', agentBody(s.laptop.id, { name: 'pers-a', space: 'personal' }))).body.agent;
+  const office = connect(s.url, s.office.token);
+  const laptop = connect(s.url, s.laptop.token);
+  await Promise.all([office.opened, laptop.opened]);
+  office.hello({ accepted_spaces: ['work'] });
+  laptop.hello({ accepted_spaces: ['personal'] });
+  await Promise.all([office.next('desired'), laptop.next('desired')]);
+
+  await s.call('PUT', '/v1/settings/sleep-after', { sleep_after: '24h' });
+  await Promise.all([office.next('desired'), laptop.next('desired')]);
+
+  // Changing work space pushes only to office (not laptop) and sets effective sleep_after on work-a only.
+  await s.call('PUT', '/v1/spaces/work/sleep-after', { sleep_after: '2s' });
+  const pushed = await office.next('desired');
+  assert.equal(pushed.sleep_after, '24h');
+  assert.equal(pushed.agents.find((a) => a.id === workAgent.id).sleep_after, '2s');
+  assert.equal(pushed.agents.find((a) => a.id === keepAgent.id).sleep_after, 'never');
+  // Agent GET still shows its own sleep_after (null = default), not the space override.
+  assert.equal((await s.call('GET', `/v1/agents/${workAgent.id}`)).body.agent.sleep_after, null);
+  // Barrier on laptop: no desired frame was queued for the personal-only node.
+  laptop.send({ type: 'report', report_id: 1, revision: s.model.desiredFor(s.laptop.id).revision, instances: [] });
+  assert.deepEqual(await laptop.next('report_ack'), { type: 'report_ack', report_id: 1 });
+  assert.deepEqual(laptop.frames, []);
+  assert.equal(s.model.desiredFor(s.laptop.id).agents.find((a) => a.id === personalAgent.id).sleep_after, null);
+
+  // Server accepts sleep_request at the space's 2s delay (well under global 24h).
+  const pane = { agent_id: workAgent.id, id: 'w1:p1', uid: 't1', kind: 'omp', cwd: workAgent.cwd, focused: false, session_id: 'S1', status: 'idle' };
+  office.send({ type: 'report', report_id: 1, revision: pushed.revision, instances: [pane], sessions: [{ agent_id: workAgent.id, session_id: 'S1' }] });
+  assert.deepEqual(await office.next('report_ack'), { type: 'report_ack', report_id: 1 });
+  const withSession = await office.next('desired');
+  now += 3000;
+  const req = { agent_id: workAgent.id, instance_id: pane.id, uid: pane.uid, sleep_after: '2s', revision: withSession.agents.find((a) => a.id === workAgent.id).revision };
+  office.send({ type: 'report', report_id: 2, revision: withSession.revision, instances: [pane], sleep_requests: [req] });
+  assert.deepEqual(await office.next('report_ack'), { type: 'report_ack', report_id: 2 });
+  const asleep = (await office.next('desired')).agents.find((a) => a.id === workAgent.id);
+  assert.ok(asleep.asleep_at);
+  assert.equal(asleep.sleep_reason, 'idle 2s');
+  office.ws.close(); laptop.ws.close();
+});

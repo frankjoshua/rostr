@@ -517,6 +517,24 @@ test('sleep-after reads policy, preserves duration spelling, and sends null for 
     [['GET', null], ['PUT', { sleep_after: '90m' }], ['PUT', { sleep_after: null }]]);
 });
 
+test('sleep-after --space reads and updates a space override, sending null for default', async () => {
+  routes['GET /v1/spaces/work/sleep-after'] = [200, { sleep_after: null }];
+  routes['PUT /v1/spaces/work/sleep-after'] = [200, { sleep_after: '4h' }];
+  assert.equal((await run(['sleep-after', '--space', 'work'])).stdout, 'default\n');
+  assert.deepEqual(JSON.parse((await run(['sleep-after', '--space', 'work', '--json', '4h'])).stdout), { sleep_after: '4h' });
+  routes['PUT /v1/spaces/work/sleep-after'] = [200, { sleep_after: 'never' }];
+  assert.equal((await run(['sleep-after', '--space', 'work', 'never'])).stdout, 'never\n');
+  routes['PUT /v1/spaces/work/sleep-after'] = [200, { sleep_after: null }];
+  assert.equal((await run(['sleep-after', '--space', 'work', 'default'])).stdout, 'default\n');
+  assert.equal((await run(['sleep-after', '--space', 'work', 'off'])).code, 64);
+  assert.deepEqual(requests.map(({ method, url, body }) => [method, url, body]), [
+    ['GET', '/v1/spaces/work/sleep-after', null],
+    ['PUT', '/v1/spaces/work/sleep-after', { sleep_after: '4h' }],
+    ['PUT', '/v1/spaces/work/sleep-after', { sleep_after: 'never' }],
+    ['PUT', '/v1/spaces/work/sleep-after', { sleep_after: null }],
+  ]);
+});
+
 test('asleep agents can be found, inspected, edited, and woken', async () => {
   const now = '2026-11-30T00:00:00.000Z';
   const agent = { ...inferenceAgent(null), status: 'asleep', asleep_at: now, sleep_reason: 'idle 24h', sleep_after: '24h' };

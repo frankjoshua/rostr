@@ -783,6 +783,20 @@ test('responses conform to openapi.yaml', async (t) => {
   await expect(400, 'PUT', settings, { body: { sleep_after: '0s' } });
   assert.deepEqual(await expect(200, 'PUT', settings, { body: { sleep_after: '60s' } }), { sleep_after: '60s' });
   assert.deepEqual(await expect(200, 'GET', settings, { token: bob.token.token }), { sleep_after: '60s' });
+  const spaceSleep = '/v1/spaces/{ref}/sleep-after';
+  const workSpace = { ref: 'work' };
+  const viewerToken = (await expect(201, 'POST', '/v1/tokens', { body: { scope: 'viewer' } })).token;
+  assert.deepEqual(await expect(200, 'GET', spaceSleep, { params: workSpace }), { sleep_after: null });
+  await expect(401, 'GET', spaceSleep, { params: workSpace, token: null });
+  await expect(403, 'GET', spaceSleep, { params: workSpace, token: office.token });
+  await expect(404, 'GET', spaceSleep, { params: { ref: 'no-such-space' } });
+  await expect(403, 'PUT', spaceSleep, { params: workSpace, token: viewerToken, body: { sleep_after: '30m' } });
+  await expect(400, 'PUT', spaceSleep, { params: workSpace, body: { sleep_after: '0s' } });
+  await expect(404, 'PUT', spaceSleep, { params: { ref: 'no-such-space' }, body: { sleep_after: '30m' } });
+  assert.deepEqual(await expect(200, 'PUT', spaceSleep, { params: workSpace, body: { sleep_after: '30m' } }), { sleep_after: '30m' });
+  assert.deepEqual(await expect(200, 'GET', spaceSleep, { params: workSpace, token: viewerToken }), { sleep_after: '30m' });
+  assert.deepEqual(await expect(200, 'PUT', spaceSleep, { params: workSpace, body: { sleep_after: 'never' } }), { sleep_after: 'never' });
+  assert.deepEqual(await expect(200, 'PUT', spaceSleep, { params: workSpace, body: { sleep_after: null } }), { sleep_after: null });
   const sleeper = (await expect(201, 'POST', '/v1/agents', {
     body: agentBody({ name: 'sleeper', kind: 'omp', profile: 'omp', sleep_after: '1s' }),
   })).agent;

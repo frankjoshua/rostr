@@ -281,6 +281,18 @@ test('sleep requests only after the effective threshold; idle and done both qual
   assert.deepEqual(run([{ ...idleOmp, sleep_after: '1h' }], [ompPane], boundOmp, { sleepAfter: '3d' }).actions, [request]);
 });
 
+test('sleepDelay precedence: global off > agent override > space override > global default', () => {
+  const { sleepDelay } = require('./sleep');
+  assert.equal(sleepDelay(null, '10m', '1h'), null);
+  assert.equal(sleepDelay(null, null, '1h'), null);
+  assert.equal(sleepDelay('24h', 'never', '1h'), null);
+  assert.equal(sleepDelay('24h', '30m', '4h'), '30m');
+  assert.equal(sleepDelay('24h', '30m', 'never'), '30m');
+  assert.equal(sleepDelay('24h', null, 'never'), null);
+  assert.equal(sleepDelay('24h', null, '4h'), '4h');
+  assert.equal(sleepDelay('24h', null, null), '24h');
+});
+
 test('sleep vetoes work, blocked, exited, unknown, focus, unverified panes, disabled, expiry and off/never', () => {
   const check = (label, editAgent = {}, editPane = {}, binding = boundOmp, sleepAfter = '1h') => {
     const plan = run([{ ...idleOmp, ...editAgent }], [{ ...ompPane, ...editPane }], binding, { sleepAfter });

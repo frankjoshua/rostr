@@ -211,8 +211,10 @@ function nodesModel(ctx) {
       }
     }
     const revision = desiredRevision(nodeId);
+    const spaceSleep = new Map(db.prepare('SELECT id, sleep_after FROM spaces').all().map((s) => [s.id, s.sleep_after]));
     return { revision, ...m.getSleepSettings(), bindings, agents: rows.map((r) => ({
-      ...m.desiredRow(r), sleep_uid: r.sleep_uid, last_active_at: r.sleep_activity_at,
+      ...m.desiredRow(r), sleep_after: r.sleep_after ?? spaceSleep.get(r.space_id) ?? null,
+      sleep_uid: r.sleep_uid, last_active_at: r.sleep_activity_at,
       created_at: r.created_at, channels: m.desiredChannels(r.id),
     })) };
   }
@@ -285,6 +287,7 @@ function nodesModel(ctx) {
     const conflicted = new Set(conflicts.map((c) => c.agent_id));
     const conflictInstances = new Set(conflicts.flatMap((c) => c.instance_ids));
     const accepted = new Set(parse(node.accepted_spaces));
+    const spaceSleep = new Map(db.prepare('SELECT id, sleep_after FROM spaces').all().map((s) => [s.id, s.sleep_after]));
     const nowMs = Date.parse(at);
     for (const request of requests) {
       const known = agents.get(request?.agent_id);
@@ -293,7 +296,7 @@ function nodesModel(ctx) {
       const row = m.agentRow(request.agent_id);
       if (row.retired_at || row.asleep_at || row.kind !== 'omp' || !row.enabled || !row.resume || !row.session_id || !accepted.has(row.space_id)
         || (row.expires_at && Date.parse(row.expires_at) <= nowMs) || row.revision !== request.revision) continue;
-      const delay = sleepDelay(global, row.sleep_after);
+      const delay = sleepDelay(global, row.sleep_after, spaceSleep.get(row.space_id) ?? null);
       if (!delay || delay !== request.sleep_after) continue;
       const since = idleSince({ last_active_at: row.sleep_activity_at, last_wake_at: row.last_wake_at, created_at: row.created_at });
       if (!(nowMs - Date.parse(since) >= parseSleepAfter(delay))) continue;
@@ -649,7 +652,7 @@ function nodesModel(ctx) {
   // untracked instances (the node's owner and holders of a grant on it, like the node's `untracked`), and channel
   // events, which everyone who sees the agent gets but only with their full data when they may contact it.
   function eventFor(caller, e) {
-    if (e.type === 'sleep_after_changed') return e;
+    if (e.type === 'sleep_after_changed') return e.space_id ? (m.canDo(caller, 'see', { space: e.space_id }) ? e : null) : e;
     if (e.type === 'grant_issued' || e.type === 'grant_revoked') return grantEventVisible(caller, e) ? e : null;
     // channel_gone rows written before the event named its agent carry the agent in data only
     const agentId = e.agent_id ?? (e.type === 'channel_gone' ? e.data.agent_id : null);
@@ -766,9 +769,17 @@ function nodesModel(ctx) {
     }
   }
 
+  function nodesForSpace(spaceId) {
+    const ids = new Set(db.prepare('SELECT DISTINCT node_id FROM agents WHERE space_id = ? AND retired_at IS NULL').all(spaceId).map((r) => r.node_id));
+    for (const n of db.prepare('SELECT id, accepted_spaces FROM nodes WHERE connected = 1').all()) {
+      if (parse(n.accepted_spaces).includes(spaceId)) ids.add(n.id);
+    }
+    return [...ids];
+  }
+
   return {
     createNode, nodeConnected, nodeDisconnected, touchNode, resetConnections, desiredFor, applyReport,
-    listNodes, getNode, contact, eventFor, visibleEvents, health, metrics, sweepNodes,
+    listNodes, getNode, contact, eventFor, visibleEvents, health, metrics, sweepNodes, nodesForSpace,
   };
 }
 

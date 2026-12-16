@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS spaces (
   name TEXT NOT NULL,
   slug TEXT NOT NULL UNIQUE,
   join_rules TEXT NOT NULL DEFAULT '{}',
+  sleep_after TEXT,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
@@ -249,7 +250,8 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
   ['agents', 'retired_cause', 'TEXT'],
   ['instances', 'profile', 'TEXT'],
   // Only a table from before protocol 2 lacks uid, and it still has address here.
-  ['instances', 'uid', 'TEXT', "UPDATE instances SET uid = json_extract(address, '$.terminal_id') WHERE json_type(address, '$.terminal_id') = 'text'"]];
+  ['instances', 'uid', 'TEXT', "UPDATE instances SET uid = json_extract(address, '$.terminal_id') WHERE json_type(address, '$.terminal_id') = 'text'"],
+  ['spaces', 'sleep_after', 'TEXT']];
 
 function openDb(path = ':memory:') {
   const db = new Database(path);

@@ -40,7 +40,8 @@ function attachNodeHub(httpServer, { model, auth, pingMs = PING_MS }) {
       for (const ws of conns.values()) if (ws.credentialId === e.data?.credential_id) closeWith(ws, 'revoked', 'token revoked or principal disabled');
     }
     if (e.type === 'sleep_after_changed') {
-      for (const nodeId of conns.keys()) schedule(nodeId);
+      const targets = e.space_id ? model.nodesForSpace(e.space_id) : [...conns.keys()];
+      for (const nodeId of targets) schedule(nodeId);
       return;
     }
     if (!PUSH_TYPES.has(e.type)) return;

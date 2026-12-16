@@ -9,9 +9,10 @@ function parseSleepAfter(value) {
   return Number.isSafeInteger(ms) ? ms : null;
 }
 
-function sleepDelay(global, override) {
-  if (!parseSleepAfter(global) || override === 'never') return null;
-  return parseSleepAfter(override) ? override : global;
+function sleepDelay(global, override, spaceOverride = null) {
+  const effective = override ?? spaceOverride;
+  if (!parseSleepAfter(global) || effective === 'never') return null;
+  return parseSleepAfter(effective) ? effective : global;
 }
 
 function idleSince(agent) {

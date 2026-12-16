@@ -29,6 +29,8 @@ function routes(model) {
     ['PUT', '/v1/me/preferences/:app', ({ caller, params, body, ifMatch }) => model.setPreferences(caller, params.app, body, preferenceRevision(ifMatch))],
     ['GET', '/v1/spaces', ({ caller }) => model.listSpaces(caller)],
     ['POST', '/v1/spaces', ({ caller, body }) => model.createSpace(caller, body), 201],
+    ['GET', '/v1/spaces/:ref/sleep-after', ({ caller, params }) => model.getSpaceSleepSettings(caller, params.ref)],
+    ['PUT', '/v1/spaces/:ref/sleep-after', ({ caller, params, body }) => model.setSpaceSleepSettings(caller, params.ref, body)],
     ['GET', '/v1/settings/sleep-after', () => model.getSleepSettings()],
     ['PUT', '/v1/settings/sleep-after', ({ caller, body }) => model.setSleepSettings(caller, body)],
     ['GET', '/v1/schedules', ({ caller, query }) => model.listSchedules(caller, query)],

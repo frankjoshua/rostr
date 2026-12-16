@@ -117,8 +117,10 @@ within seconds. Side effects:
   Do not add one to agents an owner started or to long-running agents, and do not infer a date from a parent,
   status, tags or who authenticated the request.
 - `rostr sleep-after` reads the server-wide policy. `rostr sleep-after 24h` sets it; `off` stops new sleeps
-  including per-agent overrides. Changing the global setting needs the bootstrap server owner with manage
+  including per-space and per-agent overrides. Changing the global setting needs the bootstrap server owner with manage
   scope or operator access on every space. Agent-only or node-only grants do not qualify.
+- `rostr sleep-after --space <slug> [<duration>|never|default]` reads or sets a space-level override (needs
+  operator access on that space). Precedence: global `off` > agent override > space override > global default.
 - Only idle or done omp agents in verified, unfocused panes with a resumable session auto-sleep. A configured
   Buzz channel or a running background job prevents sleep. `agent edit --sleep-after <duration>` overrides
   the default, `never` opts out, `default` inherits. Policy changes do not wake sleepers.

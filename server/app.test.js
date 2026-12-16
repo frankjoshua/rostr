@@ -149,6 +149,44 @@ test('global sleep policy is readable by a dashboard and writable only with serv
   assert.deepEqual(events.map((e) => e.data), [{ old: null, new: '90m' }, { old: '90m', new: null }]);
 });
 
+test('per-space sleep policy is readable by space viewers, writable by space operators, and scoped in events', async () => {
+  const workPath = '/v1/spaces/work/sleep-after';
+  const personalPath = '/v1/spaces/personal/sleep-after';
+  const put = (path, sleep_after, token) => call('PUT', path, { sleep_after }, token);
+  assert.equal((await call('GET', workPath, undefined, null)).status, 401);
+  assert.equal((await call('GET', workPath, undefined, office.token)).status, 403);
+  assert.equal((await call('GET', '/v1/spaces/no-such-space/sleep-after')).status, 404);
+  assert.deepEqual((await call('GET', workPath)).body, { sleep_after: null });
+
+  const { principal, token: { token } } = (await call('POST', '/v1/principals', { type: 'person', name: 'work-only' })).body;
+  const grant = (role, space) => call('POST', '/v1/grants', {
+    subject_type: 'principal', subject: { principal: principal.id }, object_type: 'space', object: { space }, role,
+  });
+  await grant('viewer', 'work');
+  assert.deepEqual((await call('GET', workPath, undefined, token)).body, { sleep_after: null });
+  assert.equal((await put(workPath, '4h', token)).status, 403);
+  assert.equal((await call('GET', personalPath, undefined, token)).status, 404);
+  assert.equal((await put(personalPath, '4h', token)).status, 404);
+
+  await grant('operator', 'work');
+  for (const body of [{}, { sleep_after: 'off' }, { sleep_after: '0s' }, { sleep_after: '1h', extra: 0 }]) {
+    assert.equal((await call('PUT', workPath, body, token)).status, 400);
+  }
+  assert.deepEqual((await put(workPath, '4h', token)).body, { sleep_after: '4h' });
+  assert.equal((await call('GET', '/v1/spaces', undefined, token)).body.spaces.find((s) => s.slug === 'work').sleep_after, '4h');
+  assert.deepEqual((await put(workPath, 'never', token)).body, { sleep_after: 'never' });
+  assert.deepEqual((await put(workPath, null, token)).body, { sleep_after: null });
+  assert.deepEqual((await put(workPath, null, token)).body, { sleep_after: null });
+
+  // A change on personal is hidden from a caller who cannot see personal.
+  assert.deepEqual((await put(personalPath, '2h')).body, { sleep_after: '2h' });
+  const workEvents = (await call('GET', '/v1/events', undefined, token)).body.events.filter((e) => e.type === 'sleep_after_changed' && e.space_id);
+  assert.deepEqual(workEvents.map((e) => e.data), [
+    { old: null, new: '4h' }, { old: '4h', new: 'never' }, { old: 'never', new: null },
+  ]);
+  await put(personalPath, null);
+});
+
 test('POST /v1/agents creates (201); GET by id and by name; PATCH bumps revision; bad input 400/422', async () => {
   const created = await call('POST', '/v1/agents', agentBody({ name: 'creator' }));
   assert.equal(created.status, 201);

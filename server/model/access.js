@@ -67,7 +67,7 @@ function accessModel(ctx) {
   const spaceRow = (ref) => db.prepare('SELECT * FROM spaces WHERE id = ? OR slug = ?').get(ref, ref) || null;
   const principalRow = (id) => db.prepare('SELECT * FROM principals WHERE id = ?').get(id) || null;
   const nodeRow = (id) => db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) || null;
-  const spaceView = (s) => ({ id: s.id, name: s.name, slug: s.slug, join_rules: parse(s.join_rules), created_at: s.created_at });
+  const spaceView = (s) => ({ id: s.id, name: s.name, slug: s.slug, join_rules: parse(s.join_rules), sleep_after: s.sleep_after ?? null, created_at: s.created_at });
 
   // ponytail: "server owner" (may create spaces) is the person `init` created: the oldest person principal.
   function isServerOwner(caller, verb = null) {
@@ -97,6 +97,33 @@ function accessModel(ctx) {
       m.tx(() => {
         db.prepare("INSERT INTO settings (key, value) VALUES ('sleep_after', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(value);
         m.append({ type: 'sleep_after_changed', actor_id: callerId(caller), data: { old, new: value } });
+      });
+    }
+    return { sleep_after: value };
+  }
+
+  function getSpaceSleepSettings(caller, ref) {
+    const s = spaceRow(ref);
+    if (!s || !canDo(caller, 'see', { space: s.id })) fail('not_found', 'unknown space');
+    return { sleep_after: s.sleep_after ?? null };
+  }
+
+  function setSpaceSleepSettings(caller, ref, body) {
+    const s = spaceRow(ref);
+    if (!s || !canDo(caller, 'see', { space: s.id })) fail('not_found', 'unknown space');
+    if (caller.principal.type === 'node' || !canDo(caller, 'manage', { space: s.id })) {
+      fail('forbidden', 'operator on the space required');
+    }
+    if (!body || !Object.hasOwn(body, 'sleep_after') || Object.keys(body).length !== 1
+      || (body.sleep_after !== null && body.sleep_after !== 'never' && parseSleepAfter(body.sleep_after) === null)) {
+      fail('bad_request', 'sleep_after must be a positive duration (e.g. 24h), never or null');
+    }
+    const old = s.sleep_after ?? null;
+    const value = body.sleep_after;
+    if (value !== old) {
+      m.tx(() => {
+        db.prepare('UPDATE spaces SET sleep_after = ? WHERE id = ?').run(value, s.id);
+        m.append({ type: 'sleep_after_changed', actor_id: callerId(caller), space_id: s.id, data: { old, new: value } });
       });
     }
     return { sleep_after: value };
@@ -445,7 +472,7 @@ function accessModel(ctx) {
     insertPrincipal, insertToken, init, me, createPrincipal, linkTailscale, unlinkTailscale, createToken, revokeToken, credentialValid,
     listSpaces, createSpace, issueGrant, listGrants, revokeGrant,
     getPreferences, setPreferences,
-    getSleepSettings, setSleepSettings,
+    getSleepSettings, setSleepSettings, getSpaceSleepSettings, setSpaceSleepSettings,
   };
 }
 

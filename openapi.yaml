@@ -164,6 +164,42 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /v1/spaces/{ref}/sleep-after:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string }, description: Space id or slug. }
+    get:
+      tags: [agents]
+      operationId: getSpaceSleepAfter
+      summary: Read a space's auto-sleep override
+      responses:
+        '200':
+          description: Space override (`null` inherits the server-wide policy; `never` opts out).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpaceSleepPolicy' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [agents]
+      operationId: setSpaceSleepAfter
+      summary: Set a space's auto-sleep override
+      description: Requires operator access on the space.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SpaceSleepPolicy' }
+      responses:
+        '200':
+          description: Updated space override.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpaceSleepPolicy' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/schedules:
     get:
       tags: [schedules]
@@ -1348,12 +1384,13 @@ components:
     Space:
       type: object
       additionalProperties: false
-      required: [id, name, slug, join_rules, created_at]
+      required: [id, name, slug, join_rules, sleep_after, created_at]
       properties:
         id: { type: string }
         name: { type: string }
         slug: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
         join_rules: { $ref: '#/components/schemas/JoinRules' }
+        sleep_after: { $ref: '#/components/schemas/AgentSleepAfter' }
         created_at: { type: string }
     JoinRules:
       description: 'Which claims may be granted on this space: `{<provider>: {<claim>: value | [values]}}`, e.g. `{"tailscale": {"domain": "example.net"}}`.'
@@ -1493,6 +1530,14 @@ components:
         sleep_after:
           $ref: '#/components/schemas/GlobalSleepAfter'
           description: Server-wide default for omp only. Null (the initial value) disables new sleeps, including overrides, without waking existing sleepers.
+    SpaceSleepPolicy:
+      type: object
+      additionalProperties: false
+      required: [sleep_after]
+      properties:
+        sleep_after:
+          $ref: '#/components/schemas/AgentSleepAfter'
+          description: Space override for omp agents in this space. Null inherits the server-wide policy; `never` opts out. Per-agent overrides win over the space setting; server-wide off overrides all.
     AgentSleepAfter:
       oneOf:
         - $ref: '#/components/schemas/SleepDuration'
@@ -2536,8 +2581,8 @@ components:
               additionalProperties: false
               required: [old, new]
               properties:
-                old: { $ref: '#/components/schemas/GlobalSleepAfter' }
-                new: { $ref: '#/components/schemas/GlobalSleepAfter' }
+                old: { $ref: '#/components/schemas/AgentSleepAfter' }
+                new: { $ref: '#/components/schemas/AgentSleepAfter' }
 
     EmptyEventData:
       type: object

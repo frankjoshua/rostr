@@ -11,7 +11,7 @@ const USAGE = `usage:
   rostr get <path> [--json]        any JSON GET, e.g. /health, /v1/nodes, '/v1/events?agent=ref'
   rostr contact <ref> [--type <channel type>] [--json]        e.g. herdr-pane, t3-thread, buzz
   rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
-  rostr sleep-after [duration|off] [--json]
+  rostr sleep-after [--space s] [duration|off|never|default] [--json]
   rostr schedules [--space s] [--source kind] [--location ref] [--agent ref]
                   [--freshness fresh|stale|unknown] [--json]
   rostr schedule show <id> [--json]
@@ -50,7 +50,8 @@ agent rebind: moves an existing agent onto an observed instance (keeping its id,
               grants and history); --takeover retires another live agent bound to that instance and keeps its contact.
 agent --expires: closes the agent's verified instance and retires it at expiry (where the host can close); none clears the date.
 sleep-after: a positive whole number with s, m, h or d (e.g. 90m); off stops future sleeping server-wide.
-agent --sleep-after: never opts out; default inherits the server setting. Server-wide off overrides all agents.
+             With --space s: sets a space override (never opts the space out; default inherits the server setting).
+agent --sleep-after: never opts out; default inherits the space or server setting. Server-wide off overrides all.
 schedule --config: registers or updates rostr's inventory only; never changes a native scheduler.
                   --location filters where defined, not where executed. Observations may be unknown or stale.
 schedule rm: removes rostr's record only; the native job is untouched.
@@ -405,7 +406,14 @@ const COMMANDS = {
   },
 
   async 'sleep-after'(args) {
-    const { values, positionals: [duration] } = parse(args, {}, [0, 1]);
+    const { values, positionals: [duration] } = parse(args, { space: str }, [0, 1]);
+    if (values.space !== undefined) {
+      const endpoint = `/v1/spaces/${enc(values.space)}/sleep-after`;
+      if (duration === 'off') throw usage('use never to opt a space out or default to inherit the server setting');
+      const r = duration === undefined ? await api('GET', endpoint)
+        : await api('PUT', endpoint, { sleep_after: duration === 'default' ? null : duration });
+      return values.json ? r : esc(r.sleep_after ?? 'default');
+    }
     const endpoint = '/v1/settings/sleep-after';
     const r = duration === undefined ? await api('GET', endpoint)
       : await api('PUT', endpoint, { sleep_after: duration === 'off' ? null : duration });
