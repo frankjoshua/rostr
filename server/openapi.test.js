@@ -469,6 +469,14 @@ test('responses conform to openapi.yaml', async (t) => {
   });
   conform('GET', '/v1/node', unauthorized, null, '');
   assert.equal(unauthorized, 401);
+  const viewerNodeToken = (await expect(201, 'POST', '/v1/tokens', { body: { principal: office.id, scope: 'viewer' } })).token;
+  const forbiddenNode = await new Promise((resolve) => {
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/node`, { headers: { authorization: `Bearer ${viewerNodeToken}` } });
+    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.on('error', () => {});
+  });
+  conform('GET', '/v1/node', forbiddenNode, null, '');
+  assert.equal(forbiddenNode, 403);
   const node = connect(office.token);
   await node.opened;
   node.send('NodeHello', { type: 'hello', protocol: 2, host: { type: 'herdr', id: 'default', can: ['launch', 'close'], describes: 'rostr', durable: false, reads: ['usage', 'model', 'effort'] }, versions: { node: '0.2.0', herdr: '0.8.2' }, channel_types: ['herdr-pane', 'buzz'], profiles: ['claude', 'omp'],

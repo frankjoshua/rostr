@@ -875,3 +875,23 @@ test('rebind: permissions, asleep refusal, retired refusal and input validation'
   w.model.retireAgent(w.alice(), a.id);
   assert.equal(codeOf(() => w.model.rebindAgent(w.alice(), a.id, { node: w.laptop, instance_id: 'thread-1', takeover: true })), 'conflict');
 });
+
+test('rebind ignores stale instance binding of an agent that moved away, and resets sleep_activity_at', () => {
+  const w = world();
+  serving(w, w.office, HERDR);
+  serving(w, w.laptop, HERDR);
+  const moved = w.create({ name: 'moved', kind: 'omp', node: w.office, profile: 'omp', cwd: '/home/alice/moved' });
+  const target = w.create({ name: 'target', kind: 'omp', node: w.laptop, profile: 'omp', cwd: '/home/alice/target' });
+  w.db.prepare(`INSERT INTO instances (node_id, id, uid, cwd, kind, name, status, session_id, agent_id, observed_at)
+    VALUES (?, 'w1:p1', 'u1', '/home/alice/moved', 'omp', 'moved', 'idle', 'S1', ?, ?)`).run(w.office, moved.id, iso(T0));
+  // Move `moved` to laptop via PATCH; w1:p1 on office still has stale agent_id = moved.id until office reports next
+  w.model.updateAgent(w.alice(), moved.id, { node: w.laptop });
+  assert.equal(w.model.agentRow(moved.id).node_id, w.laptop);
+  // Advance clock well past a 1h sleep threshold, then rebind `target` onto office/w1:p1 without takeover
+  w.clock.ms += 2 * 3_600_000;
+  const rebound = w.model.rebindAgent(w.alice(), target.id, { node: w.office, instance_id: 'w1:p1', profile: 'omp' }).agent;
+  assert.equal(rebound.node_id, w.office);
+  assert.equal(w.model.agentRow(moved.id).retired_at, null, 'moved agent on laptop must not be retired');
+  assert.equal(w.model.agentRow(target.id).sleep_activity_at, iso(T0 + 2 * 3_600_000), 'rebind refreshes sleep activity clock');
+  assert.equal(w.model.desiredFor(w.office).agents.find((x) => x.id === target.id).last_active_at, iso(T0 + 2 * 3_600_000));
+});

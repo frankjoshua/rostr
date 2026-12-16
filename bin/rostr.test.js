@@ -527,6 +527,8 @@ test('sleep-after --space reads and updates a space override, sending null for d
   routes['PUT /v1/spaces/work/sleep-after'] = [200, { sleep_after: null }];
   assert.equal((await run(['sleep-after', '--space', 'work', 'default'])).stdout, 'default\n');
   assert.equal((await run(['sleep-after', '--space', 'work', 'off'])).code, 64);
+  assert.equal((await run(['sleep-after', '--space', ''])).code, 64);
+  assert.equal((await run(['sleep-after', '--space', '   '])).code, 64);
   assert.deepEqual(requests.map(({ method, url, body }) => [method, url, body]), [
     ['GET', '/v1/spaces/work/sleep-after', null],
     ['PUT', '/v1/spaces/work/sleep-after', { sleep_after: '4h' }],

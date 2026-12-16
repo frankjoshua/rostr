@@ -663,14 +663,16 @@ paths:
       operationId: nodeSocket
       summary: The nodes' WebSocket (node tokens only)
       description: |
-        A WebSocket upgrade with a node token as `Authorization: Bearer`. Any other credential is refused
-        with HTTP 401 and no body. JSON text frames, one object each, keyed by `type`:
+        A WebSocket upgrade with a node token as `Authorization: Bearer`. Missing or non-node credentials
+        are refused with HTTP 401 and no body; a node token scoped below `operator` is refused with HTTP 403
+        and no body. JSON text frames, one object each, keyed by `type`:
 
         - node → server: `NodeHello` first (anything else first gets `hello_required`), carrying `protocol: 2`
           (a hello in another protocol gets `NodeError` `protocol` and a close: update rostr on that computer), then
           `NodeReport` after every pass and `NodeAck` once a `NodeDesired` is applied.
         - server → node: `NodeDesired` (the full desired state, never a diff) after hello and after
-          every change that affects the node; `NodeError` before the server closes with 1008.
+          every change that affects the node; `NodeReportAck` after a report with `report_id` commits;
+          `NodeError` before the server closes with 1008.
 
         A second connection for the same node replaces the first (close code 4000). The server pings
         every 20 s and drops a connection silent for two intervals. A frame larger than 8 MiB closes the
@@ -678,6 +680,7 @@ paths:
       responses:
         '101': { description: Switching Protocols. }
         '401': { description: Not a valid node token (no body). }
+        '403': { description: Node token scope is below operator (no body). }
   /v1/tokens:
     post:
       tags: [access]
@@ -1543,7 +1546,7 @@ components:
         - $ref: '#/components/schemas/SleepDuration'
         - const: never
         - type: 'null'
-      description: Null inherits the global setting; `never` opts out. A disabled global setting overrides every agent. Omission preserves on PATCH and resets to null on PUT.
+      description: Null inherits the space override or server-wide setting; `never` opts out. A disabled global setting overrides every space and agent. Omission preserves on PATCH and resets to null on PUT.
     NodeWakeReason:
       type: string
       enum: [input, activity, policy_changed]

@@ -519,7 +519,7 @@ function agentsModel(ctx) {
     if (!cleanCwd(inst.cwd)) fail('invalid', 'observed instance has no absolute cwd');
     if (inst.agent_id === row.id && row.node_id === targetNodeId) return { agent: view(caller, row, { detail: true }) };
     const bound = inst.agent_id && inst.agent_id !== row.id ? agentRow(inst.agent_id) : null;
-    const other = bound && !bound.retired_at ? bound : null;
+    const other = bound && !bound.retired_at && bound.node_id === targetNodeId ? bound : null;
     if (other) {
       if (!body.takeover) fail('conflict', `instance ${body.instance_id} is already bound to ${other.id}`);
       if (!m.canDo(caller, 'manage', m.agentTarget(other))) fail('forbidden', 'operator on the bound agent required');
@@ -554,8 +554,9 @@ function agentsModel(ctx) {
         }
       }
       db.prepare(`UPDATE agents SET node_id = @node_id, kind = @kind, profile = @profile, cwd = @cwd,
-        workspace_label = @workspace_label, name = @name, session_id = @session_id, revision = @revision WHERE id = @id`)
-        .run({ ...cols, node_id: targetNodeId, session_id: sessionId, revision: nextRevision(), id: row.id });
+        workspace_label = @workspace_label, name = @name, session_id = @session_id, sleep_activity_at = @sleep_activity_at,
+        revision = @revision WHERE id = @id`)
+        .run({ ...cols, node_id: targetNodeId, session_id: sessionId, sleep_activity_at: now(), revision: nextRevision(), id: row.id });
       const next = agentRow(row.id);
       const event = m.append({
         type: 'agent_rebound', actor_id: callerId(caller), space_id: next.space_id, node_id: next.node_id, agent_id: next.id,

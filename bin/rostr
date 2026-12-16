@@ -408,6 +408,7 @@ const COMMANDS = {
   async 'sleep-after'(args) {
     const { values, positionals: [duration] } = parse(args, { space: str }, [0, 1]);
     if (values.space !== undefined) {
+      if (!values.space.trim()) throw usage('--space must not be empty');
       const endpoint = `/v1/spaces/${enc(values.space)}/sleep-after`;
       if (duration === 'off') throw usage('use never to opt a space out or default to inherit the server setting');
       const r = duration === undefined ? await api('GET', endpoint)

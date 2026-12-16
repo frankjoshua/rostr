@@ -124,7 +124,8 @@ test('global sleep policy is readable by a dashboard and writable only with serv
   assert.deepEqual((await call('GET', path, undefined, viewer)).body, { sleep_after: null });
   assert.equal((await put('24h', viewer)).status, 403);
   assert.equal((await put('24h', office.token)).status, 403);
-  for (const body of [{}, { sleep_after: 'never' }, { sleep_after: '0s' }, { sleep_after: '1h', extra: 0 }]) {
+  for (const body of [{}, { sleep_after: 'never' }, { sleep_after: '0s' }, { sleep_after: '-5m' }, { sleep_after: 0 },
+    { sleep_after: -1 }, { sleep_after: false }, { sleep_after: '999999999999999d' }, { sleep_after: '1h', extra: 0 }]) {
     assert.equal((await call('PUT', path, body)).status, 400);
   }
   assert.deepEqual((await put('90m', operator)).body, { sleep_after: '90m' });
@@ -169,10 +170,13 @@ test('per-space sleep policy is readable by space viewers, writable by space ope
   assert.equal((await put(personalPath, '4h', token)).status, 404);
 
   await grant('operator', 'work');
-  for (const body of [{}, { sleep_after: 'off' }, { sleep_after: '0s' }, { sleep_after: '1h', extra: 0 }]) {
+  for (const body of [{}, { sleep_after: 'off' }, { sleep_after: '0s' }, { sleep_after: '-5m' }, { sleep_after: 0 },
+    { sleep_after: -1 }, { sleep_after: false }, { sleep_after: '999999999999999d' }, { sleep_after: '1h', extra: 0 }]) {
     assert.equal((await call('PUT', workPath, body, token)).status, 400);
   }
   assert.deepEqual((await put(workPath, '4h', token)).body, { sleep_after: '4h' });
+  const workId = (await call('GET', '/v1/spaces', undefined, token)).body.spaces.find((s) => s.slug === 'work').id;
+  assert.deepEqual((await call('GET', `/v1/spaces/${workId}/sleep-after`, undefined, token)).body, { sleep_after: '4h' });
   assert.equal((await call('GET', '/v1/spaces', undefined, token)).body.spaces.find((s) => s.slug === 'work').sleep_after, '4h');
   assert.deepEqual((await put(workPath, 'never', token)).body, { sleep_after: 'never' });
   assert.deepEqual((await put(workPath, null, token)).body, { sleep_after: null });

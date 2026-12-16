@@ -205,12 +205,16 @@ async function main(file = configArg() ?? configPath()) {
     try {
       const revision = desired.revision; // the desired state this pass works from; a push may replace it meanwhile
       const detached = [];
+      let endedChanged = false;
       for (const [id, sb] of serverRebinds) {
-        if (bindings[id] && bindings[id].instance_id !== sb.instance_id) {
-          detached.push(bindings[id].instance_id);
-          bindings[id] = sb;
-        }
+        if (desired.bindings?.[id]?.instance_id !== sb.instance_id) continue;
+        if (bindings[id] && bindings[id].instance_id !== sb.instance_id) detached.push(bindings[id].instance_id);
+        bindings[id] = sb;
+        seen.delete(id);
+        gone.delete(id);
+        if (ended[id]) { delete ended[id]; endedChanged = true; }
       }
+      if (endedChanged) writeJson('ended.json', ended);
       serverRebinds.clear();
       const knownBindings = { ...desired.bindings, ...bindings };
       const { snapshot, now } = await look(knownBindings);

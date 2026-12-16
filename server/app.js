@@ -155,7 +155,8 @@ function createApp({ db, model, opts = {} }) {
     // Live events wait meanwhile; the replay reaches them, and ends at the first page that finds nothing new.
     function replay() {
       if (!open) return;
-      const page = model.visibleEvents(who, { since, limit: SSE_REPLAY_PAGE });
+      let page;
+      try { page = model.visibleEvents(who, { since, limit: SSE_REPLAY_PAGE }); } catch (e) { console.error('stream replay failed', e); return close(); }
       page.events.forEach(event);
       if (page.next === since) { replaying = false; return; }
       since = page.next;
@@ -174,8 +175,12 @@ function createApp({ db, model, opts = {} }) {
       const visible = model.usageFrameFor(who, frame);
       if (visible) write(`event: usage\ndata: ${JSON.stringify(visible)}\n\n`);
     });
-    const keepalive = setInterval(() => (model.credentialValid(who.credential.id) ? write(': ping\n\n') : close()), SSE_KEEPALIVE_MS);
+    const keepalive = setInterval(() => {
+      try { if (model.credentialValid(who.credential.id)) write(': ping\n\n'); else close(); }
+      catch (e) { console.error('stream keepalive failed', e); close(); }
+    }, SSE_KEEPALIVE_MS);
     req.on('close', close);
+    res.on('error', close);
     if (replaying) replay();
   }
 

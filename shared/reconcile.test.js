@@ -282,7 +282,7 @@ test('sleep requests only after the effective threshold; idle and done both qual
 });
 
 test('sleepDelay precedence: global off > agent override > space override > global default', () => {
-  const { sleepDelay } = require('./sleep');
+  const { parseSleepAfter, sleepDelay } = require('./sleep');
   assert.equal(sleepDelay(null, '10m', '1h'), null);
   assert.equal(sleepDelay(null, null, '1h'), null);
   assert.equal(sleepDelay('24h', 'never', '1h'), null);
@@ -291,6 +291,16 @@ test('sleepDelay precedence: global off > agent override > space override > glob
   assert.equal(sleepDelay('24h', null, 'never'), null);
   assert.equal(sleepDelay('24h', null, '4h'), '4h');
   assert.equal(sleepDelay('24h', null, null), '24h');
+  // parseSleepAfter rejects zero, negative, non-finite, overflowing, whitespace and non-string values
+  for (const bad of [null, undefined, 0, -1, 60, NaN, Infinity, -Infinity, '', '0s', '0m', '-5m', '01h', '1.5h',
+    '1w', '1h\n', ' 1h', '1h ', 'off', 'never', '999999999999999d', '104249991375d']) {
+    assert.equal(parseSleepAfter(bad), null, String(bad));
+    assert.equal(sleepDelay(bad, '10m', '1h'), null, `invalid global ${String(bad)}`);
+  }
+  assert.equal(parseSleepAfter('1s'), 1000);
+  assert.equal(parseSleepAfter('2m'), 120_000);
+  assert.equal(parseSleepAfter('3h'), 10_800_000);
+  assert.equal(parseSleepAfter('1d'), 86_400_000);
 });
 
 test('sleep vetoes work, blocked, exited, unknown, focus, unverified panes, disabled, expiry and off/never', () => {
