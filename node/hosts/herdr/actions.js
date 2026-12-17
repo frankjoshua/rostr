@@ -2,10 +2,26 @@
 // What the engine may ask of herdr besides sleep (node/execute.js): launch an agent in a pane, rename it, relabel
 // its workspace, close its pane. Each does the thing and says what happened; bindings, backoff and results are the
 // engine's.
+const path = require('node:path');
 const { idSuffixed } = require('./names');
-const { sessionFor } = require('./observe');
+const { sessionFor, isFreeShell } = require('./observe');
 
 const EXITED = Symbol('exited');
+
+function processMatchesKind(p, kind) {
+  const { argv } = p;
+  if (kind === 'omp' && (argv?.length === 2 || argv?.length === 3) && argv.at(-1) === '__omp_worker_js_eval_process') return false;
+  const base = (s) => path.basename(String(s || '')).replace(/^-/, '').replace(/\.exe$/i, '').toLowerCase();
+  if (base(p.name) === kind || base(argv?.[0] ?? p.argv0) === kind) return true;
+  if (/^(?:node|bun)$/.test(base(p.name)) && base(argv?.[1]) === kind) return true;
+  return false;
+}
+
+function foregroundHasKind(info, kind) {
+  if (!Number.isInteger(info?.shell_pid) || info.shell_pid <= 0) return false;
+  if (!info.foreground_process_group_id || info.foreground_process_group_id === info.shell_pid) return false;
+  return (info.foreground_processes || []).some((p) => Number.isInteger(p?.pid) && p.pid > 1 && p.pid !== info.shell_pid && processMatchesKind(p, kind));
+}
 
 const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 // One shell line for `pane run`. `env K=V cmd`: the variables reach the agent only and do not linger in
@@ -15,10 +31,6 @@ function shellLine(argv, env = {}) {
   const vars = Object.entries(env).map(([k, v]) => q(`${k}=${v}`));
   return [...(vars.length ? ['env', ...vars] : []), ...argv.map(q)].join(' ');
 }
-
-// herdr's own "available shell" rule (src/platform/mod.rs): the shell leads the foreground job, alone.
-const isFreeShell = (info) => info?.shell_pid != null && info.foreground_process_group_id === info.shell_pid
-  && (info.foreground_processes || []).every((p) => p.pid === info.shell_pid);
 
 // The panes and workspaces a pass places agents in: its snapshot, plus what this pass created or used.
 const placing = (pass) => (pass.scratch.placing ??= {
@@ -38,18 +50,31 @@ function herdrActions({ cli, screenIn = () => false }) {
     // its program running: starting it again on every retry would pile up copies.
     const left = pass.backoff(a.id)?.instance_id;
     if (left && stillBusy(a.id, left, pass)) return { failed: `the program started in ${left} is still running, undetected by herdr`, instance_id: left, running: true };
-    const { workspace_id, pane_id } = placement || placeFor(a, pass);
+    const placed = placement ? { ...placement, reused: true } : placeFor(a, pass);
+    const { workspace_id, pane_id, reused } = placed;
     placing(pass).used.add(pane_id);
+    // When launching into a reused pane (or after a failed resume attempt in the same pane), herdr may retain a
+    // stale agent entry from an earlier occupant. Check beforehand so waitForAgent requires positive foreground
+    // process evidence rather than accepting the stale entry.
+    const hasStale = () => {
+      try { return (cli(['agent', 'list']).agents || []).some((x) => x.pane_id === pane_id && x.agent === a.kind); } catch { return true; }
+    };
+    const stale = reused ? hasStale() : false;
     const tail = a.resume_args ?? [];
-    let agent = await run(pane_id, a.argv, a, pass);
-    // A resume of a session the agent never saved (e.g. never prompted) exits at once (`claude --resume`
-    // prints "No conversation found"), and so may a continue with nothing to continue: start fresh in the
-    // same pane instead of failing forever.
+    let agent;
     let fresh = false;
-    if (agent === EXITED && tail.length > 0) {
-      fresh = true;
-      pass.log(`${tail.join(' ')} for ${a.id} exited; starting fresh`);
-      agent = await run(pane_id, a.argv.slice(0, -tail.length), a, pass);
+    try {
+      agent = await run(pane_id, a.argv, a, pass, stale);
+      // A resume of a session the agent never saved (e.g. never prompted) exits at once (`claude --resume`
+      // prints "No conversation found"), and so may a continue with nothing to continue: start fresh in the
+      // same pane instead of failing forever. Re-check stale in case the failed resume left a stale agent entry.
+      if (agent === EXITED && tail.length > 0) {
+        fresh = true;
+        pass.log(`${tail.join(' ')} for ${a.id} exited; starting fresh`);
+        agent = await run(pane_id, a.argv.slice(0, -tail.length), a, pass, stale || hasStale());
+      }
+    } catch (e) {
+      return { failed: e.message, instance_id: pane_id, running: true };
     }
     if (agent === EXITED) return { failed: `${a.kind} exited before herdr detected it`, instance_id: pane_id };
     if (!agent) return { failed: `no ${a.kind} agent detected within ${Math.round(pass.waitMs / 1000)} s`, instance_id: pane_id, running: true };
@@ -58,10 +83,10 @@ function herdrActions({ cli, screenIn = () => false }) {
     return { instance_id: pane_id, workspace_id, name, session_id: sessionFor(agent.agent_session, agent.agent), fresh };
   }
 
-  async function run(paneId, argv, a, pass) {
+  async function run(paneId, argv, a, pass, stale) {
     if (pass.expired(pass.agent(a.id) || a)) return EXITED;
     cli(['pane', 'run', paneId, shellLine(argv, a.env)]);
-    return waitForAgent(paneId, a.kind, pass); // a kind is the name herdr detects the program by
+    return waitForAgent(paneId, a.kind, pass, stale); // a kind is the name herdr detects the program by
   }
 
   // Closed since → not busy. A pane herdr cannot answer for is taken as busy: the next retry looks again.
@@ -87,22 +112,28 @@ function herdrActions({ cli, screenIn = () => false }) {
     const inWs = panes.filter((p) => p.workspace_id === ws.workspace_id);
     for (const p of inWs) {
       if (p.kind || p.cwd !== a.cwd || used.has(p.id) || taken.has(p.id)) continue;
-      if (isFreeShell(cli(['pane', 'process-info', '--pane', p.id]).process_info)) return { workspace_id: ws.workspace_id, pane_id: p.id };
+      if (isFreeShell(cli(['pane', 'process-info', '--pane', p.id]).process_info)) return { workspace_id: ws.workspace_id, pane_id: p.id, reused: true };
     }
     if (!inWs.length) throw new Error(`workspace ${ws.workspace_id} has no panes`);
     const r = cli(['pane', 'split', inWs[0].id, '--direction', 'right', '--cwd', a.cwd, '--no-focus']);
     panes.push({ id: r.pane.pane_id, workspace_id: ws.workspace_id, cwd: a.cwd, kind: null });
-    return { workspace_id: ws.workspace_id, pane_id: r.pane.pane_id };
+    return { workspace_id: ws.workspace_id, pane_id: r.pane.pane_id, reused: false };
   }
 
   // ponytail: polls `agent list` every pollMs (3 s) instead of listening for pane.agent_detected; the loop already
   // holds the event socket and a second subscriber per launch buys nothing at this rate.
   // Returns the agent, EXITED when the pane's shell owns the foreground again, or null on timeout.
-  async function waitForAgent(paneId, kind, pass) {
+  // When `stale` is true (herdr already reported this kind on the reused pane before `pane run`), require positive
+  // foreground process evidence so a prompt hook or missing process-info cannot produce a false detection.
+  async function waitForAgent(paneId, kind, pass, stale = false) {
     for (let waited = 0; ; waited += pass.pollMs) {
       const found = (cli(['agent', 'list']).agents || []).find((x) => x.pane_id === paneId && x.agent === kind);
-      if (found) return found;
-      if (waited > 0 && isFreeShell(cli(['pane', 'process-info', '--pane', paneId]).process_info)) return EXITED;
+      let info = null;
+      if (found || waited > 0) {
+        try { info = cli(['pane', 'process-info', '--pane', paneId])?.process_info ?? null; } catch { info = null; }
+      }
+      if (found && (stale ? foregroundHasKind(info, kind) : !isFreeShell(info))) return found;
+      if (waited > 0 && isFreeShell(info)) return EXITED;
       if (waited >= pass.waitMs) return null;
       await pass.sleep(pass.pollMs);
     }

@@ -119,3 +119,45 @@ test('folders and session references are cleaned as the desired ones are, so bot
   ], [], []);
   assert.deepEqual(o.map((p) => [p.cwd, p.session_id]), [['/home/alice/src/app', null], [null, 'S1']]);
 });
+
+test('observe clears stale herdr agent state only for a recognized bare shell with no children; keeps live, exec-replaced, empty-list, and suspended agents', () => {
+  const SHELL = { process_info: { pane_id: 'w1:p2', shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [{ pid: 100, name: 'bash' }] } };
+  const LIVE = { process_info: { pane_id: 'w2:p1', shell_pid: 200, foreground_process_group_id: 201, foreground_processes: [{ pid: 201, name: 'gemini' }] } };
+  const EXEC_OMP = { process_info: { pane_id: 'w1:p2', shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [{ pid: 100, name: 'omp' }] } };
+  const EMPTY_PROCS = { process_info: { pane_id: 'w1:p2', shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [] } };
+  const emptyTree = () => ({ pids: new Set([100, 200]), children: new Map() });
+  const suspendedTree = () => ({ pids: new Set([100, 200, 150]), children: new Map([[100, [{ pid: 150, command: 'omp' }]]]) });
+
+  const observed = observe((args) => {
+    if (args[0] === 'pane' && args[1] === 'process-info') {
+      if (args[3] === 'w1:p2') return SHELL;
+      if (args[3] === 'w2:p1') return LIVE;
+      throw new Error('unexpected probe of non-agent pane');
+    }
+    return cli(args);
+  }, undefined, { tree: emptyTree });
+  const p2 = observed.instances.find((i) => i.id === 'w1:p2');
+  const g1 = observed.instances.find((i) => i.id === 'w2:p1');
+  assert.deepEqual([p2.kind, p2.name, p2.status, p2.session_id], [null, null, null, null]);
+  assert.deepEqual([g1.kind, g1.status], ['gemini', 'idle']);
+
+  // Ctrl-Z suspended/background child under shell_pid: must NOT clear the agent.
+  const suspended = observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? SHELL : cli(args)), undefined, { tree: suspendedTree });
+  assert.equal(suspended.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
+
+  // exec omp retaining shell_pid, or an empty foreground_processes list: NOT a bare shell.
+  for (const info of [EXEC_OMP, EMPTY_PROCS]) {
+    const kept = observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? info : cli(args)), undefined, { tree: emptyTree });
+    assert.equal(kept.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
+  }
+
+  // A process-info or processTree error fails safe instead of declaring a live agent exited.
+  const failSafe = observe((args) => {
+    if (args[0] === 'pane' && args[1] === 'process-info') throw new Error('timeout');
+    return cli(args);
+  }, undefined, { tree: emptyTree });
+  assert.equal(failSafe.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
+
+  const noTree = observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? SHELL : cli(args)), undefined, { tree: () => null });
+  assert.equal(noTree.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
+});

@@ -1,6 +1,7 @@
 'use strict';
 const { cleanTokens } = require('../../../shared/tokens');
 const { cleanCwd, cleanSession } = require('../../../shared/clean');
+const { processTree } = require('../../sleep-activity');
 
 // herdr lists → the engine's observed instances (one per pane). Pure; the fixtures in observe.test.js are herdr
 // 0.8.2 output. `name` exists only on `agent list`; `agent`/`agent_session` on both lists. A pane without `agent`
@@ -69,9 +70,35 @@ function list(cli, what, key) {
   return items;
 }
 
+const SHELL_NAMES = new Set([
+  'sh', 'bash', 'dash', 'zsh', 'fish', 'ksh', 'mksh', 'csh', 'tcsh',
+  'elvish', 'xonsh', 'nu', 'pwsh', 'powershell', 'cmd',
+]);
+
+const normalizedProcessName = (name) => String(name || '')
+  .split(/[/\\]/).pop()
+  .replace(/^-/, '')
+  .replace(/\.exe$/i, '')
+  .toLowerCase();
+
+// herdr's own "available shell" rule (src/platform/mod.rs available_pane_shell_from_job):
+// the shell leads the foreground job alone, and the foreground process is a recognized shell
+// (not an empty list and not an `exec`ed agent that kept the shell's PID).
+function isFreeShell(info) {
+  if (!Number.isInteger(info?.shell_pid) || info.shell_pid <= 0) return false;
+  if (info.foreground_process_group_id !== info.shell_pid) return false;
+  const procs = info.foreground_processes;
+  if (!Array.isArray(procs) || procs.length === 0) return false;
+  if (!procs.every((p) => p?.pid === info.shell_pid)) return false;
+  const shell = procs.find((p) => p.pid === info.shell_pid);
+  return SHELL_NAMES.has(normalizedProcessName(shell?.name));
+}
+
 // → { instances, workspaces, titles }: the last two are this adapter's own (where a launch may go; the terminal
 // titles a sleep screen is found by).
-function observe(cli, settings) {
+// probe: check pane process-info for agent-reported panes to clear stale hook authority when the pane has fallen
+// back to a bare shell with no running or suspended child processes. Pass probe: false when only layout/cwd/uid is needed.
+function observe(cli, settings, { probe = true, tree = processTree } = {}) {
   const workspaces = list(cli, 'workspace', 'workspaces').map((w) => {
     const linked = w.worktree?.is_linked_worktree === true;
     return {
@@ -84,7 +111,27 @@ function observe(cli, settings) {
   const panes = list(cli, 'pane', 'panes');
   const agents = list(cli, 'agent', 'agents');
   const titles = new Map(panes.filter((p) => typeof p.terminal_title === 'string').map((p) => [p.pane_id, p.terminal_title]));
-  return { instances: toObserved(panes, agents, workspaces, settings), workspaces, titles };
+  const instances = toObserved(panes, agents, workspaces, settings);
+  if (probe) {
+    // herdr can retain stale agent hook authority after an agent or sleep screen exits back to a bare shell.
+    // Clear those fields only when a recognized shell alone owns the foreground AND has no live/suspended children.
+    let snapshotTree = undefined;
+    for (const inst of instances) {
+      if (!inst.kind) continue;
+      let info;
+      try { info = cli(['pane', 'process-info', '--pane', inst.id], { timeout: 2_000 })?.process_info; } catch { continue; }
+      if (!isFreeShell(info)) continue;
+      if (snapshotTree === undefined) {
+        try { snapshotTree = tree(); } catch { snapshotTree = null; }
+      }
+      if (!snapshotTree?.pids.has(info.shell_pid) || (snapshotTree.children.get(info.shell_pid)?.length ?? 0) > 0) continue;
+      inst.kind = null;
+      inst.name = null;
+      inst.status = null;
+      inst.session_id = null;
+    }
+  }
+  return { instances, workspaces, titles };
 }
 
-module.exports = { observe, toObserved, sessionFor, ownerHints, workspaceTokens, paneTokens };
+module.exports = { observe, toObserved, sessionFor, ownerHints, workspaceTokens, paneTokens, isFreeShell };

@@ -12,7 +12,7 @@ const { processTree, hasLiveJobs, sessionMtime } = require('../../sleep-activity
 const { observe } = require('./observe');
 const { shellLine, isFreeShell, placing } = require('./actions');
 
-const TERM_GRACE_MS = 10_000, STOP_POLL_MS = 250;
+const TERM_GRACE_MS = 10_000, PROMPT_SETTLE_MS = 3_000, STOP_POLL_MS = 250;
 
 const infoFor = (cli, pane) => cli(['pane', 'process-info', '--pane', pane], { timeout: 2_000 }).process_info;
 
@@ -89,20 +89,36 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
     });
   }
 
+  // Wait briefly for a shell prompt hook (e.g. starship) to finish after a signalled job exits, without ever
+  // signalling whatever replaced it. If an omp process took over (e.g. a screen that exec'd omp), stop immediately.
+  async function waitForFreeShell(pane, pass, stillWanted, limitMs = PROMPT_SETTLE_MS) {
+    const until = pass.clock() + limitMs;
+    for (;;) {
+      const info = infoFor(cli, pane);
+      if (isFreeShell(info)) return true;
+      if (ompProcess(info) || !stillWanted() || pass.clock() >= until) return false;
+      await pass.sleep(STOP_POLL_MS);
+    }
+  }
+
   // Re-read the foreground job before every signal, including escalation. Never signal the shell,
   // a successor job, or a screen that already exec'd the agent.
   async function stopForeground(pane, identify, pid, pass, stillWanted, beforeSignal = () => true) {
-    let deadline;
+    let deadline, sent = false;
     for (let sig = 'SIGTERM'; ;) {
       const info = infoFor(cli, pane);
       if (isFreeShell(info)) return true;
-      if (identify(info)?.pid !== pid || !stillWanted()) return false;
+      if (!stillWanted()) return false;
+      if (identify(info)?.pid !== pid) {
+        return sent ? waitForFreeShell(pane, pass, stillWanted) : false;
+      }
       if (sig) {
         if (!beforeSignal(sig)) return false;
+        sent = true;
         try { signal(pid, sig); } catch (e) { if (e.code !== 'ESRCH') throw e; }
         if (sig === 'SIGKILL') {
           await pass.sleep(STOP_POLL_MS);
-          return isFreeShell(infoFor(cli, pane));
+          return waitForFreeShell(pane, pass, stillWanted);
         }
         deadline = pass.clock() + TERM_GRACE_MS;
       }
@@ -119,7 +135,7 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
     if (!canRunScreen) throw new Error('sleep screens require Node.js with process.execve');
     let paneId = a.instance_id;
     if (paneId) {
-      const fresh = observe(cli, settings).instances;
+      const fresh = observe(cli, settings, { probe: false }).instances;
       const pane = fresh.find((p) => p.id === paneId);
       if (!pane || pane.uid !== a.uid || pane.cwd !== a.cwd) return undefined;
       const info = infoFor(cli, paneId);
@@ -162,7 +178,7 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
     }
     const next = pass.agent(a.id);
     if (!next?.enabled || next.cwd !== a.cwd || pass.expired(next)) return undefined;
-    const terminal = observe(cli, settings).instances.find((p) => p.id === paneId);
+    const terminal = observe(cli, settings, { probe: false }).instances.find((p) => p.id === paneId);
     if (!terminal || terminal.cwd !== a.cwd || (a.uid && terminal.uid !== a.uid)
       || !isFreeShell(infoFor(cli, paneId))) return undefined;
     if (!next.asleep_at) return { launched: await launch(a, pass, { pane_id: paneId, workspace_id: terminal.workspace_id }) };
@@ -173,14 +189,19 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
     return { instance_id: paneId, uid: terminal.uid };
   }
 
-  // → { launched }: the screen was ended and the agent started again in its pane. undefined: nothing to do.
+  // → { launched }: the screen was ended (or already exited to a free shell) and the agent started again in its pane.
+  // undefined: nothing to do.
   async function wake(a, pass) {
-    const pane = observe(cli, settings).instances.find((p) => p.id === a.instance_id);
+    const pane = observe(cli, settings, { probe: false }).instances.find((p) => p.id === a.instance_id);
     if (!pane || pane.cwd !== a.cwd || pane.uid !== a.uid) return undefined;
+    if (pass.agent(a.id)?.asleep_at) return undefined;
     const identify = (info) => screenProcess(info, desiredPath, a.id);
-    const screen = identify(infoFor(cli, a.instance_id));
-    if (!screen || pass.agent(a.id)?.asleep_at
-      || !await stopForeground(a.instance_id, identify, screen.pid, pass, () => pass.agent(a.id) && !pass.agent(a.id).asleep_at)) return undefined;
+    const info = infoFor(cli, a.instance_id);
+    if (!isFreeShell(info)) {
+      const screen = identify(info);
+      if (!screen
+        || !await stopForeground(a.instance_id, identify, screen.pid, pass, () => pass.agent(a.id) && !pass.agent(a.id).asleep_at)) return undefined;
+    }
     const agent = pass.agent(a.id);
     if (agent?.enabled && !agent.asleep_at && agent.cwd === a.cwd && isFreeShell(infoFor(cli, a.instance_id))) {
       return { launched: await launch(a, pass, { pane_id: a.instance_id, workspace_id: pane.workspace_id }) };

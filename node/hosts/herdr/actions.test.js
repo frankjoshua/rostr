@@ -33,9 +33,12 @@ test('shellLine: env K=V then argv, single-quoted', () => {
   assert.equal(shellLine(['cl'], {}), "'cl'");
 });
 
-test('isFreeShell: the shell alone owns the foreground', () => {
+test('isFreeShell: a recognized shell alone owns the foreground', () => {
   assert.equal(isFreeShell(SHELL.process_info), true);
+  assert.equal(isFreeShell({ shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [{ pid: 100, name: '-zsh' }] }), true);
   assert.equal(isFreeShell(BUSY.process_info), false);
+  assert.equal(isFreeShell({ shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [] }), false);
+  assert.equal(isFreeShell({ shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [{ pid: 100, name: 'omp' }] }), false);
   assert.equal(isFreeShell({ pane_id: 'x' }), false);
 });
 
@@ -104,7 +107,7 @@ test('launch in a new workspace: create → root pane → run → detect → ren
   assert.deepEqual(calls, [
     'workspace create --cwd /a --label cio --no-focus',
     "pane run w7:p1 'cl'",
-    'agent list', 'agent list',
+    'agent list', 'agent list', 'pane process-info --pane w7:p1',
     'agent rename w7:p1 cio',
   ]);
   assert.deepEqual(r.bindings, { [ID]: { instance_id: 'w7:p1' } });
@@ -125,10 +128,15 @@ test('detection polls every pollMs (ROSTR_DETECT_POLL_MS) when given', async () 
 });
 
 test('launch reuses a free shell pane with the same cwd; busy or other-cwd panes are skipped', async () => {
+  let started = false;
   const { cli, calls } = fakeHerdr((args) => {
     const c = args.slice(0, 2).join(' ');
-    if (c === 'pane process-info') return args[3] === 'w1:p1' ? BUSY : SHELL;
-    if (c === 'agent list') return { agents: [{ pane_id: 'w1:p3', agent: 'claude' }] };
+    if (c === 'pane run') started = true;
+    if (c === 'pane process-info') {
+      if (args[3] === 'w1:p1') return BUSY;
+      return started ? { process_info: { shell_pid: 100, foreground_process_group_id: 400, foreground_processes: [{ pid: 400, name: 'claude' }] } } : SHELL;
+    }
+    if (c === 'agent list') return { agents: started ? [{ pane_id: 'w1:p3', agent: 'claude' }] : [] };
   });
   await applyActions([launchCio], {
     ...base, cli,
@@ -139,7 +147,7 @@ test('launch reuses a free shell pane with the same cwd; busy or other-cwd panes
       { id: 'w1:p3', workspace_id: 'w1', cwd: '/a', kind: null },
     ],
   });
-  assert.deepEqual(calls.slice(0, 3), ['pane process-info --pane w1:p1', 'pane process-info --pane w1:p3', "pane run w1:p3 'cl'"]);
+  assert.deepEqual(calls.slice(0, 4), ['pane process-info --pane w1:p1', 'pane process-info --pane w1:p3', 'agent list', "pane run w1:p3 'cl'"]);
   assert.ok(!calls.some((c) => c.startsWith('pane split') || c.startsWith('workspace create')));
 });
 
@@ -279,18 +287,26 @@ test('launch error from herdr → launch_failed with backoff; later actions stil
 
 test('launch never takes a pane bound to another agent (one held there after it quit); its own pane it reuses', async () => {
   const OTHER = '0192f1c4-5a6b-7c8d-9e0f-0000000bb001';
-  const script = (args) => {
-    const c = args.slice(0, 2).join(' ');
-    if (c === 'pane process-info') return SHELL;
-    if (c === 'pane split') return { pane: { pane_id: 'w1:p2' } };
-    if (c === 'agent list') return { agents: [{ pane_id: 'w1:p1', agent: 'claude' }, { pane_id: 'w1:p2', agent: 'claude' }] };
+  const makeScript = () => {
+    const running = new Set();
+    return (args) => {
+      const c = args.slice(0, 2).join(' ');
+      if (c === 'pane run') running.add(args[2]);
+      if (c === 'pane process-info') {
+        return running.has(args[3])
+          ? { process_info: { shell_pid: 100, foreground_process_group_id: 400, foreground_processes: [{ pid: 400, name: 'claude' }] } }
+          : SHELL;
+      }
+      if (c === 'pane split') return { pane: { pane_id: 'w1:p2' } };
+      if (c === 'agent list') return { agents: [...running].map((pane_id) => ({ pane_id, agent: 'claude' })) };
+    };
   };
   const world = { ...base, workspaces: [{ workspace_id: 'w1', label: 'cio' }], observed: [{ id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: null }] };
-  const other = fakeHerdr(script);
+  const other = fakeHerdr(makeScript());
   const r = await applyActions([launchCio], { ...world, cli: other.cli, bindings: { [OTHER]: { instance_id: 'w1:p1' } } });
   assert.deepEqual(other.calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p2 'cl'"]);
   assert.deepEqual(r.bindings, { [OTHER]: { instance_id: 'w1:p1' }, [ID]: { instance_id: 'w1:p2' } });
-  const own = fakeHerdr(script);
+  const own = fakeHerdr(makeScript());
   await applyActions([launchCio], { ...world, cli: own.cli, bindings: { [ID]: { instance_id: 'w1:p1' } } });
   assert.deepEqual(own.calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p1 'cl'"]);
 });
@@ -330,9 +346,11 @@ test('a launch herdr never detected leaves its program running: no second copy w
 
 test('a failed launch does not block its agent after another agent has taken its old pane', async () => {
   const other = 'other-agent';
+  const running = new Set(['w1:p1']);
   const { cli, calls } = fakeHerdr((args) => {
     const cmd = args.slice(0, 2).join(' ');
-    if (cmd === 'pane process-info') return args[3] === 'w1:p1' ? BUSY : SHELL;
+    if (cmd === 'pane run') running.add(args[2]);
+    if (cmd === 'pane process-info') return running.has(args[3]) ? BUSY : SHELL;
     if (cmd === 'pane split') return { pane: { pane_id: 'w1:p2' } };
     if (cmd === 'agent list') return { agents: [{ pane_id: 'w1:p2', agent: 'claude' }] };
   });
@@ -364,7 +382,7 @@ function expiryHerdr({ shell = false, busy = false, session = 'S1', terminal = '
       { pane_id: 'w1:p1', agent: 'claude', name, agent_status: 'working', agent_session: { value: session } },
       ...(duplicate ? [{ pane_id: 'w2:p1', agent: 'claude', agent_session: { value: session } }] : []),
     ] };
-    if (c === 'pane process-info') return busy ? BUSY : SHELL;
+    if (c === 'pane process-info') return (busy || !shell) ? BUSY : SHELL;
     if (c === 'pane close' && closeFails) throw new Error('close refused');
   });
 }
@@ -384,7 +402,11 @@ test('expiry rechecks identity then closes only the working agent pane; intent i
     },
   }));
   assert.equal(saved, true);
-  assert.deepEqual(h.calls, ['workspace list', 'pane list', 'agent list', 'pane close w1:p1']);
+  assert.deepEqual(h.calls, [
+    'workspace list', 'pane list', 'agent list',
+    'pane process-info --pane w1:p1', 'pane process-info --pane w1:p2',
+    'pane close w1:p1',
+  ]);
   assert.deepEqual(out.bindings, {});
   assert.deepEqual(out.results, [{ agent_id: ID, type: 'expired', detail: { expires_at: expiryAt, instance_id: 'w1:p1' } }]);
 });
@@ -577,4 +599,204 @@ test('sleep persists before TERM, waits 10 seconds for the verified omp, then se
   // the screen's command line: what running screens are recognised by, and what a waking screen reads
   assert.equal(calls.find((c) => c.startsWith('pane run')),
     `pane run w1:p1 '${process.execPath}' '${require.resolve('../../sleep-screen')}' '/state/desired.json' '${ID}' '${at}' '/config/node.toml'`);
+});
+
+test('wake waits for a transient shell prompt hook after signalling the sleep screen, never signalling the hook, then relaunches omp', async () => {
+  const SCREEN = require.resolve('../../sleep-screen');
+  const at = new Date(10_000).toISOString();
+  const agent = { id: ID, name: 'cio', kind: 'omp', cwd: '/a', enabled: true, resume: true, session_id: 'S1', asleep_at: null };
+  const action = {
+    type: 'wake', id: ID, name: 'cio', kind: 'omp', cwd: '/a', workspace_label: 'cio',
+    instance_id: 'w1:p1', uid: 'terminal-1', argv: ['omp', '--resume=S1'], resume_args: ['--resume=S1'], env: {},
+  };
+  let now = 10_000, stage = 'screen', promptPolls = 0;
+  const signals = [];
+  const { cli, calls } = fakeHerdr(([noun, verb, ...rest]) => {
+    if (noun === 'workspace') return { workspaces: [{ workspace_id: 'w1', label: 'cio' }] };
+    if (noun === 'pane' && verb === 'list') return { panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'terminal-1', cwd: '/a', agent: 'omp', agent_status: 'done' }] };
+    if (noun === 'agent' && verb === 'list') return { agents: [{ pane_id: 'w1:p1', name: 'cio', agent: 'omp', agent_status: 'done', agent_session: { value: 'S1' } }] };
+    if (noun === 'pane' && verb === 'run') { stage = 'omp'; return {}; }
+    if (noun === 'pane' && verb === 'process-info') {
+      if (stage === 'screen') {
+        return { process_info: { shell_pid: 100, foreground_process_group_id: 300, foreground_processes: [{ pid: 300, name: 'node', argv: ['node', SCREEN, '/state/desired.json', ID, at, '/config/node.toml'] }] } };
+      }
+      if (stage === 'prompt_hook') {
+        promptPolls += 1;
+        if (promptPolls >= 2) { stage = 'shell'; return SHELL; }
+        return { process_info: { shell_pid: 100, foreground_process_group_id: 350, foreground_processes: [{ pid: 350, name: 'starship', argv: ['starship', 'prompt'] }] } };
+      }
+      if (stage === 'shell') return SHELL;
+      return { process_info: { shell_pid: 100, foreground_process_group_id: 400, foreground_processes: [{ pid: 400, name: 'omp', argv: ['omp', '--resume=S1'] }] } };
+    }
+  });
+  const result = await applyActions([action], {
+    ...base, cli, desired: [agent], getAgent: () => agent, desiredPath: '/state/desired.json', configPath: '/config/node.toml',
+    clock: () => now, sleep: async (ms) => { now += ms; },
+    signal: (pid, sig) => { signals.push([pid, sig]); stage = 'prompt_hook'; },
+  });
+  assert.deepEqual(signals, [[300, 'SIGTERM']]);
+  assert.ok(calls.includes("pane run w1:p1 'omp' '--resume=S1'"));
+  assert.equal(result.results[0].type, 'resumed');
+  assert.equal(result.bindings[ID].instance_id, 'w1:p1');
+});
+
+test('wake does not signal or duplicate an omp process that already took over from the sleep screen', async () => {
+  const SCREEN = require.resolve('../../sleep-screen');
+  const at = new Date(10_000).toISOString();
+  const agent = { id: ID, name: 'cio', kind: 'omp', cwd: '/a', enabled: true, resume: true, session_id: 'S1', asleep_at: null };
+  const action = {
+    type: 'wake', id: ID, name: 'cio', kind: 'omp', cwd: '/a', workspace_label: 'cio',
+    instance_id: 'w1:p1', uid: 'terminal-1', argv: ['omp', '--resume=S1'], resume_args: ['--resume=S1'], env: {},
+  };
+  let now = 10_000, execd = false;
+  const signals = [];
+  const { cli, calls } = fakeHerdr(([noun, verb]) => {
+    if (noun === 'workspace') return { workspaces: [{ workspace_id: 'w1', label: 'cio' }] };
+    if (noun === 'pane' && verb === 'list') return { panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'terminal-1', cwd: '/a' }] };
+    if (noun === 'agent' && verb === 'list') return { agents: [] };
+    if (noun === 'pane' && verb === 'process-info') {
+      return execd
+        ? { process_info: { shell_pid: 100, foreground_process_group_id: 300, foreground_processes: [{ pid: 300, name: 'omp', argv: ['omp', '--resume=S1'] }] } }
+        : { process_info: { shell_pid: 100, foreground_process_group_id: 300, foreground_processes: [{ pid: 300, name: 'node', argv: ['node', SCREEN, '/state/desired.json', ID, at, '/config/node.toml'] }] } };
+    }
+  });
+  const result = await applyActions([action], {
+    ...base, cli, desired: [agent], getAgent: () => agent, desiredPath: '/state/desired.json', configPath: '/config/node.toml',
+    clock: () => now, sleep: async (ms) => { now += ms; },
+    signal: (pid, sig) => { signals.push([pid, sig]); execd = true; },
+  });
+  assert.deepEqual(signals, [[300, 'SIGTERM']]);
+  assert.ok(!calls.some((c) => c.startsWith('pane run')));
+  assert.deepEqual(result.results, []);
+});
+
+test('a sleep screen that exited to a bare shell with stale herdr agent status is observed as exited and relaunched in place', async () => {
+  const { buildInput } = require('../../pass');
+  const { reconcile } = require('../../../shared/reconcile');
+  let running = false;
+  const { cli, calls } = fakeHerdr(([noun, verb]) => {
+    if (noun === 'workspace') return { workspaces: [{ workspace_id: 'w1', label: 'emails' }] };
+    // Herdr retains stale agent_status: done even though the sleep screen exited to a bare shell.
+    if (noun === 'pane' && verb === 'list') {
+      return { panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 't1', cwd: '/a', agent: 'omp', agent_status: 'done', agent_session: { agent: 'omp', value: 'S1' } }] };
+    }
+    if (noun === 'agent' && verb === 'list') {
+      return { agents: [{ pane_id: 'w1:p1', name: 'emails', agent: 'omp', agent_status: 'done', agent_session: { agent: 'omp', value: 'S1' } }] };
+    }
+    if (noun === 'pane' && verb === 'process-info') {
+      return running
+        ? { process_info: { shell_pid: 100, foreground_process_group_id: 400, foreground_processes: [{ pid: 400, name: 'omp', argv: ['omp', '--resume=S1'] }] } }
+        : SHELL;
+    }
+    if (noun === 'pane' && verb === 'run') { running = true; return {}; }
+  });
+  const snapshot = observe(cli, {}, { tree: () => ({ pids: new Set([100]), children: new Map() }) });
+  assert.equal(snapshot.instances[0].kind, null);
+  assert.equal(snapshot.instances[0].status, null);
+
+  const desiredFrame = {
+    revision: 1,
+    agents: [{ id: ID, space_slug: 'work', name: 'emails', kind: 'omp', profile: 'omp', cwd: '/a', workspace_label: 'emails', session_id: 'S1', resume: true, enabled: true, asleep_at: null }],
+    bindings: { [ID]: { instance_id: 'w1:p1', uid: 't1' } },
+  };
+  const cfg = { accepted_spaces: ['work'], profiles: { omp: { argv: ['omp'], env: {} } } };
+  const input = buildInput(desiredFrame, cfg, snapshot.instances, desiredFrame.bindings, { now: 10_000 });
+  assert.equal(input.observed[0].status, 'exited');
+
+  const holdPlan = reconcile(input.desired, input.observed, input.bindings, { now: 10_000 });
+  assert.deepEqual(holdPlan.actions, [{ type: 'hold', id: ID }]);
+
+  const launchPlan = reconcile(input.desired, input.observed, input.bindings, { now: 30_000, backoff: { [ID]: { until: 30_000, fails: 0, held: true } } });
+  assert.equal(launchPlan.actions[0].type, 'launch');
+
+  const out = await applyActions(launchPlan.actions, {
+    ...base, cli, observed: snapshot.instances, workspaces: snapshot.workspaces,
+    desired: input.desired, bindings: input.bindings,
+  });
+  assert.ok(calls.includes("pane run w1:p1 'omp' '--resume=S1'"));
+  assert.equal(out.results[0].type, 'resumed');
+  assert.equal(out.bindings[ID].instance_id, 'w1:p1');
+});
+
+test('launch into a pane with stale herdr agent status ignores stale agent list while the shell is still free, retrying fresh on immediate resume exit', async () => {
+  let runs = 0;
+  const { cli, calls } = fakeHerdr(([noun, verb]) => {
+    if (noun === 'pane' && verb === 'run') { runs += 1; return {}; }
+    if (noun === 'agent' && verb === 'list') {
+      // Stale herdr entry is present on every poll, even after the first resume exits back to a shell.
+      return { agents: [{ pane_id: 'w1:p1', name: 'cio', agent: 'omp', agent_status: 'done', agent_session: { agent: 'omp', value: 'NEW' } }] };
+    }
+    if (noun === 'pane' && verb === 'process-info') {
+      return runs < 2 ? SHELL : { process_info: { shell_pid: 100, foreground_process_group_id: 400, foreground_processes: [{ pid: 400, name: 'omp' }] } };
+    }
+  });
+  const out = await applyActions([{ ...launchCio, kind: 'omp', argv: ['omp', '--resume=OLD'], resume_args: ['--resume=OLD'] }], {
+    ...base, cli,
+    workspaces: [{ workspace_id: 'w1', label: 'cio' }],
+    observed: [{ id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: null }],
+    desired: [{ id: ID, session_id: 'OLD' }],
+  });
+  assert.deepEqual(calls.filter((c) => c.startsWith('pane run')), ["pane run w1:p1 'omp' '--resume=OLD'", "pane run w1:p1 'omp'"]);
+  assert.equal(out.results[0].type, 'launched');
+  assert.equal(out.results[0].detail.resume_failed, 'OLD');
+});
+
+test('launch into a stale pane never accepts prompt hooks or missing process-info as resumed, and preserves backoff pane_id on probe errors', async () => {
+  const starship = { process_info: { shell_pid: 100, foreground_process_group_id: 350, foreground_processes: [{ pid: 350, name: 'starship', argv: ['starship', 'prompt'] }] } };
+  for (const [label, probeReply] of [['starship', () => starship], ['missing process-info', () => ({})]]) {
+    let ran = false;
+    const { cli } = fakeHerdr(([noun, verb]) => {
+      if (noun === 'pane' && verb === 'run') { ran = true; return {}; }
+      if (noun === 'agent' && verb === 'list') {
+        return { agents: [{ pane_id: 'w1:p1', name: 'cio', agent: 'omp', agent_status: 'done', agent_session: { agent: 'omp', value: 'STALE' } }] };
+      }
+      if (noun === 'pane' && verb === 'process-info') return ran ? probeReply() : SHELL;
+    });
+    const out = await applyActions([{ ...launchCio, kind: 'omp', argv: ['omp', '--resume=OLD'], resume_args: ['--resume=OLD'] }], {
+      ...base, cli, waitMs: 0,
+      workspaces: [{ workspace_id: 'w1', label: 'cio' }],
+      observed: [{ id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: null }],
+      desired: [{ id: ID, session_id: 'OLD' }],
+    });
+    assert.equal(out.results[0].type, 'launch_failed', label);
+    assert.equal(out.backoff[ID].instance_id, 'w1:p1', label);
+    assert.deepEqual(out.sessions, [], label);
+  }
+
+  // If agent list throws after pane run already executed, preserve pane_id in backoff so retries do not pile up copies.
+  let ran = false;
+  const { cli } = fakeHerdr(([noun, verb]) => {
+    if (noun === 'pane' && verb === 'run') { ran = true; return {}; }
+    if (noun === 'pane' && verb === 'process-info') return SHELL;
+    if (noun === 'agent' && verb === 'list') {
+      if (ran) throw new Error('herdr agent list: socket closed');
+      return { agents: [] };
+    }
+  });
+  const errOut = await applyActions([{ ...launchCio, kind: 'omp', argv: ['omp'], resume_args: [] }], {
+    ...base, cli,
+    workspaces: [{ workspace_id: 'w1', label: 'cio' }],
+    observed: [{ id: 'w1:p1', workspace_id: 'w1', cwd: '/a', kind: null }],
+  });
+  assert.equal(errOut.results[0].type, 'launch_failed');
+  assert.equal(errOut.backoff[ID].instance_id, 'w1:p1');
+
+  // A failed resume in a fresh workspace that leaves behind a stale agent list entry must re-check stale on
+  // fresh fallback so a prompt hook (starship) cannot falsely report launch success with the old session.
+  let fallbackRuns = 0;
+  const fallback = fakeHerdr(([noun, verb]) => {
+    if (noun === 'workspace' && verb === 'create') return { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } };
+    if (noun === 'pane' && verb === 'run') { fallbackRuns += 1; return {}; }
+    if (noun === 'agent' && verb === 'list') {
+      return { agents: fallbackRuns >= 1 ? [{ pane_id: 'w7:p1', agent: 'omp', agent_session: { agent: 'omp', value: 'OLD' } }] : [] };
+    }
+    if (noun === 'pane' && verb === 'process-info') return fallbackRuns === 1 ? SHELL : starship;
+  });
+  const fbOut = await applyActions([{ ...launchCio, kind: 'omp', argv: ['omp', '--resume=OLD'], resume_args: ['--resume=OLD'] }], {
+    ...base, cli: fallback.cli, waitMs: 3_000, pollMs: 3_000,
+    desired: [{ id: ID, session_id: 'OLD' }],
+  });
+  assert.equal(fallbackRuns, 2);
+  assert.equal(fbOut.results[0].type, 'launch_failed');
+  assert.equal(fbOut.backoff[ID].instance_id, 'w7:p1');
 });
