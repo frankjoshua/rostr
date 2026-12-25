@@ -154,7 +154,7 @@ test('startup waits for the server\'s desired state: an agent retired while the 
 });
 
 test('server unreachable: after the wait (ROSTR_DESIRED_WAIT_MS) the loop reconciles from its cached desired state', async (t) => {
-  const box = await sandbox(t, { cached: [AGENT], server: false, env: { ROSTR_DESIRED_WAIT_MS: '1000' } });
+  const box = await sandbox(t, { cached: [{ ...AGENT, cwd: __dirname }], server: false, env: { ROSTR_DESIRED_WAIT_MS: '1000' } });
   const loop = box.run('node/loop.js');
   await until('a launch from the cache', () => {
     const launched = launches(box);

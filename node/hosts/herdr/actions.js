@@ -2,6 +2,7 @@
 // What the engine may ask of herdr besides sleep (node/execute.js): launch an agent in a pane, rename it, relabel
 // its workspace, close its pane. Each does the thing and says what happened; bindings, backoff and results are the
 // engine's.
+const fs = require('node:fs');
 const path = require('node:path');
 const { idSuffixed } = require('./names');
 const { sessionFor, isFreeShell } = require('./observe');
@@ -41,7 +42,7 @@ const placing = (pass) => (pass.scratch.placing ??= {
 
 // cli: cli.js's; screenIn(info, agentId): whether a pane's foreground job (its process-info) is rostr's sleep
 // screen for the agent (sleep.js), which a close may end like a free shell. `place` is for sleep.js.
-function herdrActions({ cli, screenIn = () => false }) {
+function herdrActions({ cli, screenIn = () => false, folderExists = fs.existsSync }) {
   // spec §6.5: workspace → free shell pane (or split) → pane run → wait for detection → rename.
   // placement: where to (a sleep or wake that ends in a launch stays in its pane); otherwise placeFor decides.
   async function launch(a, pass, placement) {
@@ -98,7 +99,10 @@ function herdrActions({ cli, screenIn = () => false }) {
 
   // A free shell pane of the workspace in the agent's folder, else a new pane. Never a pane bound to another
   // agent (one that quit there and is held): that agent would claim the pane, and with it this agent's session.
+  // herdr opens a pane for a missing folder in the home folder instead: never the agent's place, so every pass
+  // would open another one.
   function placeFor(a, pass) {
+    if (!folderExists(a.cwd)) throw new Error(`folder ${a.cwd} does not exist`);
     const { panes, workspaces, used } = placing(pass);
     const ws = workspaces.find((w) => w.label === a.workspace_label);
     if (!ws) {
