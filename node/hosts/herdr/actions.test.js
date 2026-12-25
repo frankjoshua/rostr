@@ -20,9 +20,9 @@ const base = { observed: [], workspaces: [], desired: [], bindings: {}, backoff:
 // What a pass does with reconcile's actions on herdr: the engine's executor over this adapter's methods and a
 // scripted herdr. observed, workspaces: the pass's snapshot.
 function applyActions(actions, ctx) {
-  const { cli, observed, workspaces, signal, processTree, desiredPath = '/state/desired.json', configPath = '/config/node.toml', canRunScreen = true, ...rest } = ctx;
-  const acts = herdrActions({ cli, screenIn: (info, id) => !!screenProcess(info, desiredPath, id) });
-  const sleeping = herdrSleep({ cli, settings: {}, desiredPath, configPath, launch: acts.launch, place: acts.place, signal, tree: processTree, canRunScreen });
+  const { cli, observed, workspaces, signal, processTree, desiredPath = '/state/desired.json', configPath = '/config/node.toml', canRunScreen = true, folderExists = () => true, ...rest } = ctx;
+  const acts = herdrActions({ cli, screenIn: (info, id) => !!screenProcess(info, desiredPath, id), folderExists });
+  const sleeping = herdrSleep({ cli, settings: {}, desiredPath, configPath, launch: acts.launch, place: acts.place, signal, tree: processTree, canRunScreen, folderExists });
   return execute(actions, { ...rest, host: { observe: () => observe(cli, {}), ...acts, ...sleeping }, snapshot: { instances: observed, workspaces, titles: new Map() } });
 }
 const launchCio = { type: 'launch', id: ID, name: 'cio', kind: 'claude', cwd: '/a', workspace_label: 'cio', argv: ['cl'], resume_args: [], env: {} };
@@ -167,6 +167,22 @@ test('launch splits the first pane when no free shell exists; a resume reports r
   assert.ok(calls.includes("pane run w1:p2 env 'A=1' 'cl' '--resume' 'S1'"));
   assert.deepEqual(r.sessions, []);
   assert.deepEqual(r.results[0], { agent_id: ID, type: 'resumed', detail: { instance_id: 'w1:p2', workspace_id: 'w1', name: 'cio', session_changed: false } });
+});
+
+// herdr answers a split for a missing folder with a pane in the home folder: asked on every pass, that piled up
+// thousands of shells in one session.
+test('an agent whose folder is gone gets no pane: asleep it stays so, launched it reports the folder', async () => {
+  const at = '1970-01-01T00:00:10.000Z';
+  const { cli, calls } = fakeHerdr(() => assert.fail('no herdr call needed'));
+  const ctx = { ...base, cli, folderExists: (folder) => folder !== '/a',
+    observed: [{ id: 'w1:p1', workspace_id: 'w1', cwd: '/home/alice', kind: null }], workspaces: [{ workspace_id: 'w1', label: 'cio' }],
+    desired: [{ id: ID, cwd: '/a', enabled: true, asleep_at: at }] };
+  const asleep = await applyActions([{ ...launchCio, type: 'sleep', kind: 'omp', instance_id: null, uid: null, asleep_at: at }], ctx);
+  assert.deepEqual([asleep.bindings, asleep.results, asleep.wakeRequests], [{}, [], []]);
+  const launch = await applyActions([launchCio], ctx);
+  assert.deepEqual(launch.results.map((r) => [r.type, r.detail.error]), [['launch_failed', 'folder /a does not exist']]);
+  assert.equal(launch.backoff[ID].fails, 1);
+  assert.deepEqual(calls, []);
 });
 
 test('two launches into one new workspace: one create, the second splits the root pane', async () => {

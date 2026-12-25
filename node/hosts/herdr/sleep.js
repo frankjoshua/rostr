@@ -3,6 +3,7 @@
 // (node/sleep-screen.js) runs in its pane until someone types there or the agent is woken. The decisions are the
 // engine's and the server's; here is how a pane is looked at, how omp is stopped and how the screen is started
 // and ended, each step re-reading what the pane runs now.
+const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { canSleep } = require('../../../shared/reconcile');
@@ -37,7 +38,7 @@ function screenProcess(info, desiredPath, id) {
 // cli: cli.js's; settings: the [host] table; desiredPath, configPath: what a screen is started with (it reads the
 // agent from desired.json and the launch profile from the node's config when it wakes); launch, place: actions.js's.
 function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, signal = process.kill, tree = processTree,
-  ps = execFileSync, canRunScreen = typeof process.execve === 'function' }) {
+  ps = execFileSync, canRunScreen = typeof process.execve === 'function', folderExists = fs.existsSync }) {
   // Which panes show a sleep screen: a screen sets its terminal title to rostr-sleep:<its pid>, and one process
   // snapshot says which of those pids are a screen of this node in the terminal's foreground, and for which agent
   // and sleep. → {[pane id]: {agent_id, asleep_at} | 'unverified'} (the snapshot could not be taken: nothing is
@@ -174,6 +175,7 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
         if (!stopped) return undefined;
       }
     } else {
+      if (!folderExists(a.cwd)) return undefined; // it stays asleep without a screen; waking it reports the folder
       ({ pane_id: paneId } = place(a, pass));
     }
     const next = pass.agent(a.id);
