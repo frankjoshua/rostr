@@ -4,6 +4,7 @@ const { accessModel } = require('./access');
 const { agentsModel } = require('./agents');
 const { nodesModel } = require('./nodes');
 const { usageModel } = require('./usage');
+const { limitsModel } = require('./limits');
 const { schedulesModel } = require('./schedules');
 
 // One model object over one database. Parts share `ctx`; `m` is filled as parts are added,
@@ -11,7 +12,7 @@ const { schedulesModel } = require('./schedules');
 function createModel(db, { clock = Date.now } = {}) {
   const m = {};
   const ctx = { db, clock, now: () => new Date(clock()).toISOString(), m };
-  Object.assign(m, eventsModel(ctx), accessModel(ctx), agentsModel(ctx), nodesModel(ctx), usageModel(ctx), schedulesModel(ctx));
+  Object.assign(m, eventsModel(ctx), accessModel(ctx), agentsModel(ctx), nodesModel(ctx), usageModel(ctx), limitsModel(ctx), schedulesModel(ctx));
   return m;
 }
 

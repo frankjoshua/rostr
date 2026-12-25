@@ -72,7 +72,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   reported INTEGER NOT NULL DEFAULT 0,
   connected INTEGER NOT NULL DEFAULT 0,
   last_seen_at TEXT,
-  may_sleep INTEGER NOT NULL DEFAULT 0
+  may_sleep INTEGER NOT NULL DEFAULT 0,
+  limits TEXT
 );
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY,
@@ -257,6 +258,7 @@ const ADDED_COLUMNS = [['agents', 'reports_to', 'TEXT REFERENCES principals(id)'
   ['spaces', 'sleep_after', 'TEXT'],
   ['nodes', 'binding_revision', 'INTEGER NOT NULL DEFAULT 0'],
   ['nodes', 'reported', 'INTEGER NOT NULL DEFAULT 0'],
+  ['nodes', 'limits', 'TEXT'],
   ['instances', 'released', 'INTEGER NOT NULL DEFAULT 0']];
 
 function openDb(path = ':memory:') {

@@ -957,6 +957,29 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /v1/limits:
+    get:
+      tags: [usage]
+      operationId: getLimits
+      summary: Usage limits of the provider accounts signed in on the caller's computers
+      description: |
+        What nodes with `[limits]` in their node.toml last reported, for the nodes the caller owns or holds a grant
+        on (the rule of `Node.untracked`); seeing an agent on a node is not enough. An account several of those
+        nodes report is one entry: the figures of a node where it is `ok` win, then the newest `observed_at`.
+        Figures stay as last reported while a node is away: read `observed_at`.
+      responses:
+        '200':
+          description: Accounts, by provider, label and id.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [accounts]
+                properties:
+                  accounts: { type: array, items: { $ref: '#/components/schemas/LimitAccount' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /health:
     get:
       tags: [ops]
@@ -2876,6 +2899,74 @@ components:
         cache_write: { type: integer, minimum: 0, maximum: 1099511627776 }
         reasoning: { type: integer, minimum: 0, maximum: 1099511627776 }
         cost: { type: [number, 'null'], minimum: 0, description: USD; null when unknown. }
+    LimitState:
+      description: '`signed_out`: its sign-in ended and needs a person. `unavailable`: signed in, no limits reported.'
+      type: string
+      enum: [ok, signed_out, unavailable]
+    LimitAccount:
+      description: One provider account and how much of its limits is used.
+      type: object
+      additionalProperties: false
+      required: [id, provider, label, plan, state, observed_at, resets_available, nodes, windows]
+      properties:
+        id: { type: string, description: 'Opaque; the same on every computer the account is signed in on (one the provider does not identify, such as an API key, has an id per computer).' }
+        provider: { type: string, description: 'As reported, e.g. `anthropic`.' }
+        label: { type: [string, 'null'], description: 'The account''s email, masked on its computer, e.g. `j…@example.com`.' }
+        plan: { type: [string, 'null'], description: 'As the provider names it, e.g. `pro`.' }
+        state: { $ref: '#/components/schemas/LimitState' }
+        observed_at: { type: string, format: date-time, description: When the figures were fetched from the provider. }
+        resets_available: { type: [integer, 'null'], minimum: 0, description: Saved resets of the limits the account holds; null when the provider reports none. }
+        nodes:
+          description: The computers that report the account, of those the caller may read limits of, by name.
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
+        windows: { type: array, items: { $ref: '#/components/schemas/LimitWindow' }, description: Empty unless `state` is `ok`. }
+    LimitWindow:
+      type: object
+      additionalProperties: false
+      required: [id, label, tier, used_percent, duration_ms, resets_at]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        tier: { type: [string, 'null'], description: The model tier or pool the limit is for; null for the account's general limit. }
+        used_percent: { type: number, minimum: 0, description: May exceed 100. }
+        duration_ms: { type: [integer, 'null'], minimum: 0 }
+        resets_at: { type: [string, 'null'], format: date-time }
+    ReportedLimitAccount:
+      description: |
+        One account in `NodeReport.limits`. A malformed account or window is dropped, the rest applies; at most 64
+        accounts of 32 windows are kept, an id once. Texts lose control characters and are cut to 128
+        characters. An `observed_at` ahead of the server's clock counts as now. Send a masked `label`, never a full email,
+        and an `id` that does not reveal the account's.
+      type: object
+      required: [id, provider, state, observed_at]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 128 }
+        provider: { type: string, minLength: 1 }
+        label: { type: [string, 'null'] }
+        plan: { type: [string, 'null'] }
+        state: { $ref: '#/components/schemas/LimitState' }
+        observed_at: { type: string, format: date-time }
+        resets_available: { type: [integer, 'null'], minimum: 0 }
+        windows:
+          type: array
+          items:
+            type: object
+            required: [id, used_percent]
+            properties:
+              id: { type: string, minLength: 1, maxLength: 128 }
+              label: { type: string, description: The id when left out. }
+              tier: { type: [string, 'null'] }
+              used_percent: { type: number, minimum: 0 }
+              duration_ms: { type: [integer, 'null'], minimum: 0 }
+              resets_at: { type: [string, 'null'], format: date-time }
 
     # ---- ops
     Health:
@@ -3192,6 +3283,12 @@ components:
           description: Token usage buckets that changed since the last delivered report.
           type: array
           items: { $ref: '#/components/schemas/UsageItem' }
+        limits:
+          description: |
+            All provider accounts signed in on this computer with their usage limits, replacing the ones the node reported
+            before; an empty list clears them. Left out (no `[limits]`, or nothing read yet): the stored ones stay.
+          type: array
+          items: { $ref: '#/components/schemas/ReportedLimitAccount' }
         sleep_requests:
           description: |
             Requests for a bound, enabled, unexpired omp agent in an unfocused `idle` or `done` instance.

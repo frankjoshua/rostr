@@ -19,5 +19,7 @@ const cut = (s) => (s.length <= MAX_NAME ? s : s.slice(0, (s.charCodeAt(MAX_NAME
 // A name: trimmed too. Nothing left → null.
 const cleanName = (s) => (typeof s === 'string' && cut(s.toWellFormed().trim()).trim()) || null;
 const cleanLabel = (s) => (typeof s === 'string' && s ? cut(s.toWellFormed()) : null);
+// One short line without control characters. Nothing left → null.
+const cleanLine = (s, max) => (typeof s === 'string' && s.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, max)) || null;
 
-module.exports = { cleanCwd, cleanSession, cleanName, cleanLabel, MAX_NAME };
+module.exports = { cleanCwd, cleanSession, cleanName, cleanLabel, cleanLine, MAX_NAME };

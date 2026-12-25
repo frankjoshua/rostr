@@ -568,6 +568,19 @@ test('responses conform to openapi.yaml', async (t) => {
   assert.equal(officeNode.conflicts.length, 1);
   await expect(404, 'GET', '/v1/nodes/{id}', { params: { id: 'nope' } });
 
+  // -- usage limits: an account with figures and one signed out, as the node sends them
+  const limits = [
+    { id: 'a1', provider: 'anthropic', label: 'j…@example.com', plan: 'pro', state: 'ok', observed_at: '2026-10-06T12:00:00.000Z', resets_available: 1,
+      windows: [{ id: 'a:5h', label: '5 Hour', tier: 'large', used_percent: 104.5, duration_ms: 18000000, resets_at: '2026-10-06T15:00:00.000Z' },
+        { id: 'a:cap', label: 'Cap', tier: null, used_percent: 0, duration_ms: null, resets_at: null }] },
+    { id: 'a2', provider: 'openai-codex', label: null, plan: null, state: 'signed_out', observed_at: '2026-10-06T12:00:00.000Z', resets_available: null, windows: [] },
+  ];
+  node.send('NodeReport', report({ limits }));
+  await waitFor(() => model.nodeRow(office.id).limits !== null);
+  assert.deepEqual((await expect(200, 'GET', '/v1/limits')).accounts, limits.map((a) => ({ ...a, nodes: [{ id: office.id, name: 'workstation' }] })));
+  await expect(401, 'GET', '/v1/limits', { token: null });
+  await expect(403, 'GET', '/v1/limits', { token: office.token });
+
   // -- schedule inventory: every new operation and its safe event shape, without node desired changes
   const scheduleInput = { space: 'work', name: 'Reviews', source: { kind: 'cron', key: 'reviews',
     location: { kind: 'external', label: 'Native service', ref: 'example.net' }, locator: { line: 1 } },

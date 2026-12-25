@@ -64,6 +64,7 @@ function routes(model) {
     ['DELETE', '/v1/grants/:id', ({ caller, params }) => model.revokeGrant(caller, params.id), 204],
     ['GET', '/v1/events', ({ caller, query }) => model.visibleEvents(caller, query)],
     ['GET', '/v1/usage', ({ caller, query }) => model.listUsage(caller, query)],
+    ['GET', '/v1/limits', ({ caller }) => model.listLimits(caller)],
   ].map(([method, path, handler, status = 200]) => {
     const keys = [];
     const re = new RegExp(`^${path.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; })}$`);

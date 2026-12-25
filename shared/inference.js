@@ -45,4 +45,4 @@ function inferenceIdentity(value) {
   });
 }
 
-module.exports = { cleanInference, inferenceIdentity };
+module.exports = { cleanInference, inferenceIdentity, timestamp };

@@ -108,8 +108,9 @@ function dueRefusals(refused, seen, now) {
 // Channels: one observed channel per bound instance the host has an address for (host.channel()), built by that
 // type's plug-in (validate throws only on a bug here: the pass fails loudly) with its display and its label (one
 // line for everyone who may see the agent), then channelItems.
+// limits: what node/limits.js last read; without any the report says nothing of them and the server keeps what it has.
 function buildReport({ observed, bindings, conflicts, pending, host, getType, node, revision, links = null, channelItems = [], channelChanges = [],
-  agentChanges = [], inference = {}, usageSessions = {}, sleepRequests = [], wakeRequests = [] }) {
+  agentChanges = [], inference = {}, usageSessions = {}, sleepRequests = [], wakeRequests = [], limits }) {
   const agentOn = new Map(Object.entries(bindings).map(([id, b]) => [b.instance_id, id]));
   const linksFor = (p) => {
     const values = links ? host.linkValues(p) : null;
@@ -152,6 +153,7 @@ function buildReport({ observed, bindings, conflicts, pending, host, getType, no
     results: pending.results.slice(),
     ...(sleepRequests.length && { sleep_requests: sleepRequests }),
     ...(wakeRequests.length && { wake_requests: wakeRequests }),
+    ...(limits && { limits }),
     usage: Object.values(pending.usage || {}).slice(0, MAX_REPORT_USAGE),
   };
 }

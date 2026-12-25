@@ -183,6 +183,18 @@ test('[usage.prices."<model>"]: USD per million tokens; cache prices default to 
   assert.throws(() => loadConfig(write(`${head}[usage]\nprice = 1\n`)), /usage: unknown key "price"/);
 });
 
+test('[limits]: absent is null; argv is a command with ~ expanded; anything else is refused', () => {
+  const head = 'server = "http://x"\nnode_id = "n"\naccepted_spaces = []\n';
+  assert.equal(loadConfig(write(head)).limits, null);
+  assert.deepEqual(loadConfig(write(`${head}[limits]\nargv = ["~/bin/usage", "--profile", "work", "--json"]\n`)).limits,
+    { argv: [path.join(home, 'bin/usage'), '--profile', 'work', '--json'] });
+  for (const body of ['', 'argv = []\n', 'argv = "omp usage"\n', 'argv = ["omp", 1]\n', 'argv = [""]\n']) {
+    assert.throws(() => loadConfig(write(`${head}[limits]\n${body}`)), /limits\.argv must be a non-empty list of strings/, body);
+  }
+  assert.throws(() => loadConfig(write(`${head}[limits]\nargv = ["omp"]\nevery = 5\n`)), /limits: unknown key "every"/);
+  assert.throws(() => loadConfig(write(`${head}limits = ["omp"]\n`)), /limits must be a table \[limits\]/);
+});
+
 test("[links]: absent is null; name = http(s) template with the host's placeholders; each problem names its key", () => {
   const head = 'server = "http://x"\nnode_id = "n"\naccepted_spaces = []\n';
   assert.equal(loadConfig(write(head)).links, null);

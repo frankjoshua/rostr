@@ -51,7 +51,8 @@
 
 **What a node can do.** A node's token is a principal of type node, so treat it like an operator's token
 for that computer. It receives its own desired state and reports what it sees: instances, observed
-channels, sessions, usage numbers. It may change what should be only for agents on its own computer: register
+channels, sessions, usage numbers and, with `[limits]`, the limits of the accounts signed in there (a masked email and a
+hash for each, readable only by the node's owner and holders of a grant on it). It may change what should be only for agents on its own computer: register
 any coding agent it sees running in its host that no agent is bound to (into a space it accepts where an
 operator of the space agreed to it: it already runs a live agent an operator placed there, or it holds
 `operator` on the space itself; with one of its own profiles where the host launches; a worktree's agent into

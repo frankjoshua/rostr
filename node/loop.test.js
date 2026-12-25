@@ -410,3 +410,27 @@ test('server-pushed rebind on the same node clears watched end state so closing 
   assert.doesNotMatch(loop.out(), /closed by hand/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(box.state, 'bindings.json'), 'utf8'))[AGENT.id].instance_id, 'w1:p2');
 });
+
+test('[limits]: what the command says goes out as soon as it is read, not with the next idle pass; without [limits] no report mentions limits', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-limits-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, 'usage.js'), go = path.join(dir, 'go');
+  fs.writeFileSync(script, `const wait = setInterval(() => {
+  if (!require('node:fs').existsSync(${JSON.stringify(go)})) return;
+  clearInterval(wait);
+  console.log(JSON.stringify({ reports: [{ provider: 'anthropic', limits: [{ id: 'w', amount: { usedFraction: 0.5 } }] }] }));
+}, 20);`);
+  const env = { ROSTR_IDLE_PASS_MS: '600000' };
+  const box = await sandbox(t, { env, onHello: (send) => send([]), toml: `[limits]\nargv = ${JSON.stringify([process.execPath, script])}\n` });
+  const loop = box.run('node/loop.js');
+  const reports = () => box.frames.filter((f) => f.type === 'report');
+  await until('a pass that did not wait for the command', () => reports().length > 0, 8_000, loop);
+  assert.ok(reports().every((f) => !('limits' in f)));
+  fs.writeFileSync(go, '');
+  await until('the limits', () => reports().at(-1).limits, 8_000, loop);
+  assert.deepEqual(reports().at(-1).limits.map((a) => [a.provider, a.state, a.windows[0].used_percent]), [['anthropic', 'ok', 50]]);
+  const plain = await sandbox(t, { onHello: (send) => send([]) });
+  const other = plain.run('node/loop.js');
+  await until('a report', () => plain.frames.some((f) => f.type === 'report'), 8_000, other);
+  assert.ok(plain.frames.every((f) => !('limits' in f)));
+});

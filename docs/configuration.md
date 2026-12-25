@@ -49,6 +49,9 @@ output = 15.0
 cache_read = 0.3                     # cache prices may be left out (counted as free)
 cache_write = 3.75
 
+[limits]                             # optional: report the usage limits of the accounts signed in here
+argv = ["omp", "usage", "--json"]    # of an omp profile: ["omp", "--profile", "work", "usage", "--json"]
+
 [register]                           # optional: register every agent this node sees in herdr
 space = "personal"                   # space for an agent with no manager (one of accepted_spaces)
 profiles = { omp = "omp", claude = "claude" }  # profile a registered agent is relaunched with, per kind
@@ -95,6 +98,15 @@ it rereads the files to the same totals. A session file is counted for one agent
 session it is, or, when no agent reports it, the first agent that finds it the newest in its folder; an agent
 with no session reported gets no usage while the newest file in its folder is another agent's. A count above
 2^40 in a log line is ignored.
+
+Usage limits: with `[limits]` the node runs `argv` at start and every 5 minutes, on any host, and reports what it says of
+each provider account signed in here: the plan, how much of each limit is used and when it resets (`GET /v1/limits`).
+`argv` is a command that prints what `omp usage --json` prints; it runs without a shell, a leading `~/` in an argument
+is your home directory, and it is found on the loop's own `PATH` (name it as `~/.local/bin/omp` when that lacks it). It
+gets 60 s and 1 MiB of output. A run that fails is logged once and the last figures stay. The full email, the
+account and organisation ids and the reason a sign-in ended stay on this computer: a report carries a masked email
+(`j…@example.com`) and a hash. Several nodes on one computer each report the accounts of their own `argv`. Without
+`[limits]` nothing is run or reported; taking it out leaves the last figures on the server.
 
 Before downgrading a client to a release with the older usage cursor format, stop its loop and remove that
 session's `usage.json`; the older reader must rebuild its own cursors rather than mix the two formats.

@@ -9,7 +9,7 @@ const { LINK_NAME_RE, MAX_LINKS, startsHttp, placeholdersIn } = require('../shar
 const { getHost, hostTypes } = require('./hosts');
 const { CHANNEL_TYPES } = require('./channels');
 
-const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'accepted_spaces', 'may_sleep', 'host', 'profiles', 'channels', 'usage', 'register', 'links']);
+const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'accepted_spaces', 'may_sleep', 'host', 'profiles', 'channels', 'usage', 'limits', 'register', 'links']);
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
 
 // One node, one config file: ~/.config/rostr/node.toml unless ROSTR_NODE_CONFIG (or `rostr-node … --config`) names
@@ -91,6 +91,17 @@ function loadConfig(file = configPath()) {
       }
     }
   }
+  // [limits]: the command that prints the usage limits of the accounts signed in here (node/limits.js).
+  let limits = null;
+  if (raw.limits !== undefined) {
+    const l = raw.limits;
+    if (!isTable(l)) bad('limits must be a table [limits]');
+    else {
+      for (const key of Object.keys(l)) if (key !== 'argv') bad(`limits: unknown key "${key}"`);
+      if (!Array.isArray(l.argv) || l.argv.length === 0 || !l.argv.every(str)) bad('limits.argv must be a non-empty list of strings');
+      else limits = { argv: l.argv.map(expandHome) };
+    }
+  }
   // [register]: every agent this node sees in its host and does not run yet is registered (node/register.js),
   // with profiles[kind] where the host launches. It goes to the space of the agent it works for (the host's owner
   // hints), else to the space of the longest `paths` prefix its folder is under, else to `space`.
@@ -167,6 +178,7 @@ function loadConfig(file = configPath()) {
     profiles,
     channels,
     usage: { prices },
+    limits,
     register,
     links,
   };

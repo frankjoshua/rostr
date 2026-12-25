@@ -16,6 +16,7 @@ The full contract is [`openapi.yaml`](../openapi.yaml) (OpenAPI 3.1), also serve
 | `POST /v1/principals`, `PUT/DELETE /v1/principals/:id/tailscale`, `POST/DELETE /v1/tokens`, `GET/POST/DELETE /v1/grants` | people, services, Tailscale logins, tokens, grants |
 | `GET /v1/events[?since=&before=&space=&agent=&limit=&order=desc]`, `GET /v1/stream[?since=]` | the event log (oldest first from `since`; `order=desc`: newest first); Server-Sent Events of the same, plus live `usage` frames (deltas, not stored) |
 | `GET /v1/usage[?from=&to=&space=&agent=&node=&by=&limit=&cursor=]` | token usage and cost summed per `by` keys (default per agent, last 24 h) |
+| `GET /v1/limits` | usage limits of the provider accounts signed in on your computers |
 | `GET /v1/node` | the nodes' WebSocket (node tokens only) |
 | `GET /health`, `GET /metrics`, `GET /`, `GET /openapi.yaml` | health, Prometheus metrics, status page, this contract (no token) |
 
@@ -199,6 +200,14 @@ rostr agent edit reviewer --artifacts '[{"url":"https://example.net/artifacts/re
 rostr agent show reviewer --json
 rostr agent edit reviewer --artifacts '[]'
 ```
+
+**Limits.** `GET /v1/limits` lists the provider accounts (subscriptions) signed in on the computers whose
+[`[limits]`](configuration.md) is set, each with its `windows`: what share of a limit is used (`used_percent`, which may
+pass 100), for which `tier`, and when it resets. You see the accounts of nodes you own or hold a grant on; seeing an agent
+on a node is not enough. An account signed in on several of them is one entry naming all of them in `nodes`, with the
+newest figures. `state` is `ok`, `signed_out` (someone must sign in again) or `unavailable` (signed in, no limits
+reported); `windows` is empty unless it is `ok`. `label` is the masked email: the full one never leaves the computer.
+The figures are as last read, also while a node is away: check `observed_at`. New figures append no event.
 
 **Current status.** `status_since` is when the displayed `status` began, in server time. It survives
 event pruning. On upgrade rostr uses retained transitions, falling back to creation when none is known.

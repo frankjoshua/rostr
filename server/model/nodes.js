@@ -8,7 +8,7 @@ const { isKind, isKindId } = require('../../shared/kinds');
 const { LINK_NAME_RE, MAX_LINKS, startsHttp } = require('../../shared/links');
 const { cleanTokens } = require('../../shared/tokens');
 const { cleanInference, inferenceIdentity } = require('../../shared/inference');
-const { cleanCwd, cleanSession, cleanName, cleanLabel } = require('../../shared/clean');
+const { cleanCwd, cleanSession, cleanName, cleanLabel, cleanLine } = require('../../shared/clean');
 const { parseSleepAfter, sleepDelay, idleSince } = require('../../shared/sleep');
 
 const MISSING_MS = 300_000;
@@ -52,7 +52,7 @@ function storedHost(h) {
 const str = (v) => (typeof v === 'string' && v ? v : null);
 // A channel's label as stored: one short line without control characters, or none. Everyone who may see the agent
 // reads it, so a plug-in puts nothing there that only those who may contact the agent should know.
-const channelLabel = (v) => (typeof v === 'string' && v.trim() ? v.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, MAX_CHANNEL_LABEL) : null);
+const channelLabel = (v) => cleanLine(v, MAX_CHANNEL_LABEL);
 
 function sessionMtime(value, at) {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) return null;
@@ -249,6 +249,7 @@ function nodesModel(ctx) {
       recover(node, at);
       db.prepare('UPDATE nodes SET last_seen_at = ?, reported = 1, conflicts = ? WHERE id = ?').run(at, JSON.stringify(conflicts), nodeId);
       recordConflicts(parse(node.conflicts), conflicts, event);
+      m.recordLimits(node, report.limits, at);
       const { previous, activityChanged } = replaceInstances(nodeId, agents, instances, conflicts, at, event);
       const channels = list(report.channels).filter(isObject);
       replaceObservedChannels(nodeId, agents, channels.filter((c) => c.source === 'observed'), at, event);
@@ -786,7 +787,7 @@ function nodesModel(ctx) {
 
   return {
     createNode, nodeConnected, nodeDisconnected, touchNode, resetConnections, desiredFor, applyReport,
-    listNodes, getNode, contact, eventFor, visibleEvents, health, metrics, sweepNodes, nodesForSpace,
+    listNodes, getNode, nodeDetail, contact, eventFor, visibleEvents, health, metrics, sweepNodes, nodesForSpace,
   };
 }
 
