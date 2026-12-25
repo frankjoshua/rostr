@@ -37,7 +37,8 @@ function cleanLimits(v, at) {
   return [...accounts.values()];
 }
 
-// One account on several computers: the one with figures, then the newest.
+// One account on several computers: the one with figures, then the newest; a plan or saved resets it does not tell
+// (not every tool does) come from the other.
 const better = (a, b) => (a.state === 'ok') - (b.state === 'ok') || cmp(a.observed_at, b.observed_at);
 
 function limitsModel({ db, m }) {
@@ -57,7 +58,8 @@ function limitsModel({ db, m }) {
       for (const found of JSON.parse(node.limits)) {
         const known = accounts.get(found.id);
         const nodes = [...(known?.nodes ?? []), { id: node.id, name: node.name }];
-        accounts.set(found.id, { ...(known && better(known, found) >= 0 ? known : found), nodes });
+        const [best, other] = known && better(known, found) >= 0 ? [known, found] : [found, known];
+        accounts.set(found.id, { ...best, plan: best.plan ?? other?.plan ?? null, resets_available: best.resets_available ?? other?.resets_available ?? null, nodes });
       }
     }
     return { accounts: [...accounts.values()].sort((a, b) => cmp(a.provider, b.provider) || cmp(a.label ?? '', b.label ?? '') || cmp(a.id, b.id)) };

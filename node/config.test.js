@@ -183,16 +183,20 @@ test('[usage.prices."<model>"]: USD per million tokens; cache prices default to 
   assert.throws(() => loadConfig(write(`${head}[usage]\nprice = 1\n`)), /usage: unknown key "price"/);
 });
 
-test('[limits]: absent is null; argv is a command with ~ expanded; anything else is refused', () => {
+test('[[limits]]: absent is none; a tool with its own command unless argv says otherwise, ~ expanded; anything else is refused', () => {
   const head = 'server = "http://x"\nnode_id = "n"\naccepted_spaces = []\n';
-  assert.equal(loadConfig(write(head)).limits, null);
-  assert.deepEqual(loadConfig(write(`${head}[limits]\nargv = ["~/bin/usage", "--profile", "work", "--json"]\n`)).limits,
-    { argv: [path.join(home, 'bin/usage'), '--profile', 'work', '--json'] });
-  for (const body of ['', 'argv = []\n', 'argv = "omp usage"\n', 'argv = ["omp", 1]\n', 'argv = [""]\n']) {
-    assert.throws(() => loadConfig(write(`${head}[limits]\n${body}`)), /limits\.argv must be a non-empty list of strings/, body);
-  }
-  assert.throws(() => loadConfig(write(`${head}[limits]\nargv = ["omp"]\nevery = 5\n`)), /limits: unknown key "every"/);
-  assert.throws(() => loadConfig(write(`${head}limits = ["omp"]\n`)), /limits must be a table \[limits\]/);
+  const limits = (body) => loadConfig(write(head + body)).limits;
+  assert.deepEqual(limits(''), []);
+  assert.deepEqual(limits('[[limits]]\nread = "codex"\nenv = { CODEX_HOME = "~/.codex-work" }\n[[limits]]\nread = "omp"\nargv = ["~/bin/omp", "--profile", "work"]\n[[limits]]\nread = "cursor"\n'), [
+    { read: 'codex', argv: ['codex'], env: { CODEX_HOME: path.join(home, '.codex-work') } },
+    { read: 'omp', argv: [path.join(home, 'bin/omp'), '--profile', 'work'], env: {} },
+    { read: 'cursor', argv: null, env: {} }]);
+  for (const [body, message] of [
+    ['[limits]\nread = "omp"\n', /limits must be tables \[\[limits\]\]/], ['limits = ["omp"]\n', /limits must be tables \[\[limits\]\]/],
+    ['[[limits]]\n', /limits\.read must be one of codex, claude, antigravity, cursor, omp/], ['[[limits]]\nread = "toString"\n', /limits\.read must be one of/],
+    ['[[limits]]\nread = "omp"\nevery = 5\n', /limits: unknown key "every"/], ['[[limits]]\nread = "omp"\nargv = []\n', /argv of omp must be a non-empty list/],
+    ['[[limits]]\nread = "cursor"\nargv = ["cursor-agent"]\n', /cursor runs no command/], ['[[limits]]\nread = "codex"\nenv = { A = 1 }\n', /env of codex must be a table of strings/],
+  ]) assert.throws(() => limits(body), message, body);
 });
 
 test("[links]: absent is null; name = http(s) template with the host's placeholders; each problem names its key", () => {

@@ -411,7 +411,7 @@ test('server-pushed rebind on the same node clears watched end state so closing 
   assert.equal(JSON.parse(fs.readFileSync(path.join(box.state, 'bindings.json'), 'utf8'))[AGENT.id].instance_id, 'w1:p2');
 });
 
-test('[limits]: what the command says goes out as soon as it is read, not with the next idle pass; without [limits] no report mentions limits', async (t) => {
+test('[[limits]]: what a tool says goes out as soon as it is read, not with the next idle pass; without [[limits]] no report mentions limits', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-limits-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const script = path.join(dir, 'usage.js'), go = path.join(dir, 'go');
@@ -421,7 +421,7 @@ test('[limits]: what the command says goes out as soon as it is read, not with t
   console.log(JSON.stringify({ reports: [{ provider: 'anthropic', limits: [{ id: 'w', amount: { usedFraction: 0.5 } }] }] }));
 }, 20);`);
   const env = { ROSTR_IDLE_PASS_MS: '600000' };
-  const box = await sandbox(t, { env, onHello: (send) => send([]), toml: `[limits]\nargv = ${JSON.stringify([process.execPath, script])}\n` });
+  const box = await sandbox(t, { env, onHello: (send) => send([]), toml: `[[limits]]\nread = "omp"\nargv = ${JSON.stringify([process.execPath, script])}\n` });
   const loop = box.run('node/loop.js');
   const reports = () => box.frames.filter((f) => f.type === 'report');
   await until('a pass that did not wait for the command', () => reports().length > 0, 8_000, loop);

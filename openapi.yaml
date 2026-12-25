@@ -963,7 +963,7 @@ paths:
       operationId: getLimits
       summary: Usage limits of the provider accounts signed in on the caller's computers
       description: |
-        What nodes with `[limits]` in their node.toml last reported, for the nodes the caller owns or holds a grant
+        What nodes with `[[limits]]` in their node.toml last reported, for the nodes the caller owns or holds a grant
         on (the rule of `Node.untracked`); seeing an agent on a node is not enough. An account several of those
         nodes report is one entry: the figures of a node where it is `ok` win, then the newest `observed_at`.
         Figures stay as last reported while a node is away: read `observed_at`.
@@ -3286,7 +3286,7 @@ components:
         limits:
           description: |
             All provider accounts signed in on this computer with their usage limits, replacing the ones the node reported
-            before; an empty list clears them. Left out (no `[limits]`, or nothing read yet): the stored ones stay.
+            before; an empty list clears them. Left out (no `[[limits]]`, or nothing read yet): the stored ones stay.
           type: array
           items: { $ref: '#/components/schemas/ReportedLimitAccount' }
         sleep_requests:

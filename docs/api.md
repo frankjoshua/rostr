@@ -202,7 +202,7 @@ rostr agent edit reviewer --artifacts '[]'
 ```
 
 **Limits.** `GET /v1/limits` lists the provider accounts (subscriptions) signed in on the computers whose
-[`[limits]`](configuration.md) is set, each with its `windows`: what share of a limit is used (`used_percent`, which may
+[`[[limits]]`](configuration.md) are set, each with its `windows`: what share of a limit is used (`used_percent`, which may
 pass 100), for which `tier`, and when it resets. You see the accounts of nodes you own or hold a grant on; seeing an agent
 on a node is not enough. An account signed in on several of them is one entry naming all of them in `nodes`, with the
 newest figures. `state` is `ok`, `signed_out` (someone must sign in again) or `unavailable` (signed in, no limits

@@ -49,8 +49,14 @@ output = 15.0
 cache_read = 0.3                     # cache prices may be left out (counted as free)
 cache_write = 3.75
 
-[limits]                             # optional: report the usage limits of the accounts signed in here
-argv = ["omp", "usage", "--json"]    # of an omp profile: ["omp", "--profile", "work", "usage", "--json"]
+[[limits]]                           # optional: report the usage limits of the accounts signed in here, one table
+read = "codex"                       # per tool and login: codex, claude, antigravity, cursor or omp
+[[limits]]
+read = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }  # optional: which login (codex: CODEX_HOME)
+[[limits]]
+read = "omp"
+argv = ["omp", "--profile", "work"]  # optional: the command, when not the tool's own name
 
 [register]                           # optional: register every agent this node sees in herdr
 space = "personal"                   # space for an agent with no manager (one of accepted_spaces)
@@ -99,14 +105,24 @@ session it is, or, when no agent reports it, the first agent that finds it the n
 with no session reported gets no usage while the newest file in its folder is another agent's. A count above
 2^40 in a log line is ignored.
 
-Usage limits: with `[limits]` the node runs `argv` at start and every 5 minutes, on any host, and reports what it says of
-each provider account signed in here: the plan, how much of each limit is used and when it resets (`GET /v1/limits`).
-`argv` is a command that prints what `omp usage --json` prints; it runs without a shell, a leading `~/` in an argument
-is your home directory, and it is found on the loop's own `PATH` (name it as `~/.local/bin/omp` when that lacks it). It
-gets 60 s and 1 MiB of output. A run that fails is logged once and the last figures stay. The full email, the
-account and organisation ids and the reason a sign-in ended stay on this computer: a report carries a masked email
-(`j…@example.com`) and a hash. Several nodes on one computer each report the accounts of their own `argv`. Without
-`[limits]` nothing is run or reported; taking it out leaves the last figures on the server.
+Usage limits: for each `[[limits]]` the node asks that tool at start and every 5 minutes, on any host, and reports what
+it says of the account: the plan, how much of each limit is used and when it resets (`GET /v1/limits`).
+
+| `read` | How it is asked |
+|---|---|
+| `codex` | its app server (`codex app-server`), `account/rateLimits/read` |
+| `claude` | Claude Code's SDK control request `get_usage`, which Anthropic marks as experimental; no model runs |
+| `antigravity` | `agy usage --json` |
+| `cursor` | the request Cursor's own `/usage` screen makes, with the login its CLI keeps (or `CURSOR_AUTH_TOKEN`): the CLI prints no usage. Undocumented by Cursor; the login is only read |
+| `omp` | `omp usage --json`: every account signed in there, of any provider |
+
+`argv` replaces the command a tool is started with (found on the loop's own `PATH`; a leading `~/` is your home
+directory), `env` adds to its environment. An account several tools or nodes report is listed once, with the figures of the
+first in the file that has any; saved resets come from whichever tells them. Each tool gets 60 s and is asked on its
+own: one that fails is logged once and keeps its last figures, or shows as `unavailable` when it never answered, and the
+others go on. The full email, account and organisation ids and logins stay on this computer: a report carries a masked
+email (`j…@example.com`) and a hash. Without `[[limits]]` nothing is asked or reported; taking them all out leaves the last
+figures on the server.
 
 Before downgrading a client to a release with the older usage cursor format, stop its loop and remove that
 session's `usage.json`; the older reader must rebuild its own cursors rather than mix the two formats.

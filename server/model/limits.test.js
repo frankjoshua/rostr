@@ -78,7 +78,7 @@ test('an account on several computers is one entry: figures first, then the newe
   w.report(w.office, [account({ state: 'signed_out', plan: null, observed_at: at(0) })]);
   assert.deepEqual(one(), [['ok', 'newer', both]]);
   w.report(w.laptop, [account({ state: 'unavailable', plan: 'x', observed_at: at(-10) })]);
-  assert.deepEqual(one(), [['signed_out', null, both]]);
+  assert.deepEqual(one(), [['signed_out', 'x', both]]);
   w.report(w.office, [account({ id: '3', provider: 'openai-codex' }), account({ id: '2', label: 'k…@example.com' }), account({ id: '9' }), account({ id: '1' })]);
   w.report(w.laptop, []);
   assert.deepEqual(w.seen().map((a) => a.id), ['1', '9', '2', '3']);
@@ -101,4 +101,11 @@ test('seen by the node owner and holders of a grant on the node, each only for t
   assert.equal(w.model.listNodes(agentViewer.caller()).nodes.length, 1);
   assert.deepEqual([seen(agentViewer), seen(spaceOperator)], [[], []]);
   assert.deepEqual(seen(bob), [['bobs-own', 'pro', ['bobs']]]);
+});
+
+test('an account two computers report: a plan or saved resets the shown one does not tell come from the other', () => {
+  const w = world();
+  w.report(w.office, [account({ plan: 'Max', resets_available: 2, observed_at: at(-120_000) })]);
+  w.report(w.laptop, [account({ plan: null, resets_available: null, windows: [week({ used_percent: 41 })] })]);
+  assert.deepEqual(w.seen().map((a) => [a.plan, a.resets_available, a.windows[0].used_percent, a.nodes.length]), [['Max', 2, 41, 2]]);
 });

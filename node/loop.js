@@ -158,7 +158,7 @@ async function main(file = configArg() ?? configPath()) {
 
   log(`rostr-node up: node=${cfg.node_id} server=${cfg.server} host=${adapter.type} ${host.where ?? `id=${host.id}`} state=${stateDir()}`);
   if (Object.values(knobs).some((v) => v !== undefined)) log(`timings from the environment: ${JSON.stringify(knobs)}`);
-  const limits = cfg.limits && watchLimits({ argv: cfg.limits.argv, nodeId: cfg.node_id, onFresh: () => request('limits'), log });
+  const limits = cfg.limits.length > 0 && watchLimits({ sources: cfg.limits, nodeId: cfg.node_id, onFresh: () => request('limits'), log });
 
   // One pass at a time; requests during a pass coalesce into one more pass. None before the first one (begin).
   async function request(why) {
@@ -397,7 +397,7 @@ async function main(file = configArg() ?? configPath()) {
       const step = attachStep(after, bindings, new Set([...refused, ...sleeping]));
       const wakeRequests = [...Object.entries(localWakes).map(([agent_id, w]) => ({ agent_id, asleep_at: w.asleep_at, reason: w.reason })), ...applied.wakeRequests];
       const frame = buildReport({ observed: after, bindings, conflicts: plan.conflicts, pending, host, getType, node, revision, links: cfg.links,
-        inference, usageSessions, ...step, agentChanges: work.changes, sleepRequests, wakeRequests, limits: limits?.current() });
+        inference, usageSessions, ...step, agentChanges: work.changes, sleepRequests, wakeRequests, limits: limits ? limits.current() : undefined });
       link.send(frame, () => { markSent(pending, frame); save('report.json', pending); });
       if (toAck !== null) { link.send({ type: 'ack', revision: toAck }); toAck = null; } // this pass applied that desired
       if (failing) { log(`passes work again${failing.more ? ` (${failing.more + 1} failed)` : ''}`); failing = null; }

@@ -8,6 +8,7 @@ const { cleanCwd } = require('../shared/clean');
 const { LINK_NAME_RE, MAX_LINKS, startsHttp, placeholdersIn } = require('../shared/links');
 const { getHost, hostTypes } = require('./hosts');
 const { CHANNEL_TYPES } = require('./channels');
+const { READERS } = require('./limits');
 
 const KEYS = new Set(['server', 'token_file', 'node_id', 'ssh_target', 'accepted_spaces', 'may_sleep', 'host', 'profiles', 'channels', 'usage', 'limits', 'register', 'links']);
 const PRICE_FIELDS = ['input', 'output', 'cache_read', 'cache_write']; // USD per million tokens
@@ -91,15 +92,20 @@ function loadConfig(file = configPath()) {
       }
     }
   }
-  // [limits]: the command that prints the usage limits of the accounts signed in here (node/limits.js).
-  let limits = null;
-  if (raw.limits !== undefined) {
-    const l = raw.limits;
-    if (!isTable(l)) bad('limits must be a table [limits]');
-    else {
-      for (const key of Object.keys(l)) if (key !== 'argv') bad(`limits: unknown key "${key}"`);
-      if (!Array.isArray(l.argv) || l.argv.length === 0 || !l.argv.every(str)) bad('limits.argv must be a non-empty list of strings');
-      else limits = { argv: l.argv.map(expandHome) };
+  // [[limits]]: a tool to ask for the usage limits of its accounts (node/limits), with the command and environment
+  // that pick the login; the same tool may be named again for another login.
+  const limits = [];
+  if (raw.limits !== undefined && !(Array.isArray(raw.limits) && raw.limits.every(isTable))) bad('limits must be tables [[limits]]');
+  else {
+    for (const l of raw.limits || []) {
+      const reader = Object.hasOwn(READERS, l.read) ? READERS[l.read] : null;
+      if (!reader) { bad(`limits.read must be one of ${Object.keys(READERS).join(', ')}`); continue; }
+      for (const key of Object.keys(l)) if (!['read', 'argv', 'env'].includes(key)) bad(`limits: unknown key "${key}"`);
+      const { argv = reader.command, env = {} } = l;
+      if (l.argv !== undefined && !reader.command) bad(`limits: ${l.read} runs no command, so it takes no argv`);
+      else if (argv && !(Array.isArray(argv) && argv.length > 0 && argv.every(str))) bad(`limits: argv of ${l.read} must be a non-empty list of strings`);
+      else if (!isTable(env) || !Object.values(env).every((v) => typeof v === 'string')) bad(`limits: env of ${l.read} must be a table of strings`);
+      else limits.push({ read: l.read, argv: argv && argv.map(expandHome), env: Object.fromEntries(Object.entries(env).map(([k, v]) => [k, expandHome(v)])) });
     }
   }
   // [register]: every agent this node sees in its host and does not run yet is registered (node/register.js),
