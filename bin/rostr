@@ -10,7 +10,7 @@ const USAGE = `usage:
   rostr me [--json]
   rostr get <path> [--json]        any JSON GET, e.g. /health, /v1/nodes, '/v1/events?agent=ref'
   rostr contact <ref> [--type <channel type>] [--json]        e.g. herdr-pane, t3-thread, buzz
-  rostr agents [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
+  rostr agents|agent list [--space s] [--node id] [--tag t] [--status s] [--name n] [--json]
   rostr sleep-after [--space s] [duration|off|never|default] [--json]
   rostr schedules [--space s] [--source kind] [--location ref] [--agent ref]
                   [--freshness fresh|stale|unknown] [--json]
@@ -430,6 +430,12 @@ const COMMANDS = {
     for (const k of ['space', 'node', 'tag', 'status', 'name']) if (values[k] !== undefined) q.set(k, values[k]);
     const r = await api('GET', `/v1/agents${q.size ? `?${q}` : ''}`);
     if (values.json) return r;
+    if (values.name && !r.agents.length) {
+      q.delete('name');
+      const part = values.name.toLowerCase();
+      r.agents = (await api('GET', `/v1/agents${q.size ? `?${q}` : ''}`)).agents.filter((a) => a.name.toLowerCase().includes(part));
+      if (r.agents.length) process.stderr.write(`rostr: no agent is named exactly ${esc(values.name)}; these contain it\n`);
+    }
     return table(['ID', 'NAME', 'SPACE', 'NODE', 'KIND', 'MODEL (LAST REPORTED)', 'EFFORT (LAST REPORTED)', 'STATUS', 'REPORTS TO', 'EXPIRES'],
       r.agents.map((a) => [a.id, a.name, a.space_slug, a.node_name, a.kind, modelText(a), effortText(a.inference?.effort),
         a.status, a.reports_to && reportsTo(a.reports_to), a.expires_at]));
@@ -682,6 +688,7 @@ async function main(argv) {
     if (arg === '--help' || arg === '-h') return void process.stdout.write(`${USAGE}\n`);
   }
   const pick = (k) => (Object.hasOwn(COMMANDS, k) ? COMMANDS[k] : undefined);
+  if (argv[0] === 'agent' && argv[1] === 'list') argv = ['agents', ...argv.slice(2)];
   const two = pick(`${argv[0]} ${argv[1]}`);
   const [fn, args] = two ? [two, argv.slice(2)] : [pick(argv[0]), argv.slice(1)];
   if (!fn) throw usage(argv.length ? `unknown command: ${argv.join(' ')}` : 'no command');
