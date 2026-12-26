@@ -136,7 +136,7 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
     if (!canRunScreen) throw new Error('sleep screens require Node.js with process.execve');
     let paneId = a.instance_id;
     if (paneId) {
-      const fresh = observe(cli, settings, { probe: false }).instances;
+      const fresh = (await observe(cli, settings, { probe: false })).instances;
       const pane = fresh.find((p) => p.id === paneId);
       if (!pane || pane.uid !== a.uid || pane.cwd !== a.cwd) return undefined;
       const info = infoFor(cli, paneId);
@@ -180,7 +180,7 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
     }
     const next = pass.agent(a.id);
     if (!next?.enabled || next.cwd !== a.cwd || pass.expired(next)) return undefined;
-    const terminal = observe(cli, settings, { probe: false }).instances.find((p) => p.id === paneId);
+    const terminal = (await observe(cli, settings, { probe: false })).instances.find((p) => p.id === paneId);
     if (!terminal || terminal.cwd !== a.cwd || (a.uid && terminal.uid !== a.uid)
       || !isFreeShell(infoFor(cli, paneId))) return undefined;
     if (!next.asleep_at) return { launched: await launch(a, pass, { pane_id: paneId, workspace_id: terminal.workspace_id }) };
@@ -194,7 +194,7 @@ function herdrSleep({ cli, settings, desiredPath, configPath, launch, place, sig
   // → { launched }: the screen was ended (or already exited to a free shell) and the agent started again in its pane.
   // undefined: nothing to do.
   async function wake(a, pass) {
-    const pane = observe(cli, settings, { probe: false }).instances.find((p) => p.id === a.instance_id);
+    const pane = (await observe(cli, settings, { probe: false })).instances.find((p) => p.id === a.instance_id);
     if (!pane || pane.cwd !== a.cwd || pane.uid !== a.uid) return undefined;
     if (pass.agent(a.id)?.asleep_at) return undefined;
     const identify = (info) => screenProcess(info, desiredPath, a.id);

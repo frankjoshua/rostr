@@ -1,5 +1,5 @@
 'use strict';
-const { spawnSync } = require('node:child_process');
+const { execFile, spawnSync } = require('node:child_process');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -55,9 +55,8 @@ function makeHerdr({ socketPath, bin = process.env.HERDR_BIN_PATH || 'herdr', sp
   // Success: `{"id":…,"result":{…}}` on stdout → result. `pane run` prints nothing → {}. `--version` prints text.
   // Failure: exit 1 with `{"id":…,"error":{code,message}}` on stderr → HerdrError with that code.
   // Messages name only the subcommand: `pane run` arguments carry profile env, which never leaves the computer.
-  function cli(args, { timeout = 30_000 } = {}) {
+  function answer(args, r) {
     const what = `herdr ${args.slice(0, 2).join(' ')}`;
-    const r = spawn(bin, args, { encoding: 'utf8', timeout, env, stdio: ['ignore', 'pipe', 'pipe'] });
     if (r.error) throw new HerdrError(`${what}: ${r.error.message}`, r.error.code || 'spawn_failed');
     if (r.status !== 0) {
       const err = parse(r.stderr)?.error;
@@ -69,6 +68,19 @@ function makeHerdr({ socketPath, bin = process.env.HERDR_BIN_PATH || 'herdr', sp
     const json = parse(out);
     return json ? (json.result ?? json) : out;
   }
+
+  const cli = (args, { timeout = 30_000 } = {}) => answer(args, spawn(bin, args, { encoding: 'utf8', timeout, env, stdio: ['ignore', 'pipe', 'pipe'] }));
+
+  // cli() without blocking: a pass asks herdr about every pane, and on a busy computer those answers together take
+  // longer than the server waits for a ping.
+  const read = (args, { timeout = 30_000 } = {}) => new Promise((resolve, reject) => {
+    const child = execFile(bin, args, { encoding: 'utf8', timeout, env }, (e, stdout, stderr) => {
+      const exited = typeof e?.code === 'number';
+      const error = !e || exited ? undefined : e.killed ? { message: `no answer in ${timeout} ms`, code: 'ETIMEDOUT' } : { message: e.code || e.signal, code: e.code };
+      try { resolve(answer(args, { status: exited ? e.code : 0, stdout, stderr, error })); } catch (err) { reject(err); }
+    });
+    child.stdin?.end();
+  });
 
   const version = () => { try { return String(cli(['--version'])).replace(/^herdr\s+/, ''); } catch { return null; } };
 
@@ -100,7 +112,7 @@ function makeHerdr({ socketPath, bin = process.env.HERDR_BIN_PATH || 'herdr', sp
     return sock;
   }
 
-  return { cli, version, subscribe, socketPath };
+  return { cli, read, version, subscribe, socketPath };
 }
 
 module.exports = { makeHerdr, socketPathFor, sessionOfSocket, nodeSession, checkSession, configFor, HerdrError };

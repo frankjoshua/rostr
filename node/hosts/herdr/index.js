@@ -63,16 +63,16 @@ function stateDir({ session }) {
   return session === 'default' ? plugin : path.join(plugin, 'sessions', session);
 }
 
-// The host over a herdr CLI (cli.js's): everything a pass asks of it. open() adds the socket: the events and the
-// versions. s: the [host] settings; socketPath: where that session's herdr listens; desiredPath, configPath: what
-// a sleep screen is started with.
-function hostOver(cli, { settings: s, socketPath, desiredPath, configPath }) {
+// The host over a herdr CLI (cli.js's cli, and its read to observe with): everything a pass asks of it. open() adds
+// the socket: the events and the versions. s: the [host] settings; socketPath: where that session's herdr listens;
+// desiredPath, configPath: what a sleep screen is started with.
+function hostOver({ cli, read }, { settings: s, socketPath, desiredPath, configPath }) {
   const acts = herdrActions({ cli, screenIn: (info, agentId) => !!screenProcess(info, desiredPath, agentId) });
   const sleeping = herdrSleep({ cli, settings: s, desiredPath, configPath, launch: acts.launch, place: acts.place });
   return {
     id: s.session,
     where: `herdr=${socketPath} session=${s.session}`,
-    observe: () => observe(cli, s),
+    observe: () => observe(read, s),
     // The pane an agent lives in: one it is named in, or its sleep screen (a pane, not a named herdr agent). An
     // exited agent's pane is a plain shell and no way to reach it.
     channel: (inst) => (inst.name || inst.asleep
@@ -96,7 +96,7 @@ function open({ settings: s, cfg, log, on }) {
     on.changed(ev.event);
   }, (err) => on.closed(err ? `herdr subscription failed: ${err.message}` : 'herdr socket closed', Boolean(err)));
   return {
-    ...hostOver(herdr.cli, { settings: s, socketPath, desiredPath: path.join(cfg.state_dir, 'desired.json'), configPath: cfg.file }),
+    ...hostOver(herdr, { settings: s, socketPath, desiredPath: path.join(cfg.state_dir, 'desired.json'), configPath: cfg.file }),
     versions: {
       herdr: herdr.version(),
       plugin: TOML.parse(fs.readFileSync(path.join(__dirname, '../../../herdr-plugin/herdr-plugin.toml'), 'utf8')).version,

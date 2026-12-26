@@ -29,10 +29,10 @@ const FIXTURE = {
 };
 const cli = (args) => FIXTURE[args.join(' ')].result; // what cli.js cli() returns
 
-test('observe maps herdr lists to instances; panes carry their workspace tokens and their own; workspaces and titles stay the adapter\'s', () => {
+test('observe maps herdr lists to instances; panes carry their workspace tokens and their own; workspaces and titles stay the adapter\'s', async () => {
   const W1_TOKENS = [{ source: 'herdr-workspace', name: 'ci', text: 'ok' }, { source: 'herdr-workspace', name: 'mr_opened', text: '\u{F04C2} 3' }];
   const P2_TOKENS = [{ source: 'herdr-pane', name: 'ci', text: 'pane' }, { source: 'herdr-pane', name: 'prompt', text: 'hello' }, ...W1_TOKENS];
-  const { instances, workspaces, titles } = observe(cli);
+  const { instances, workspaces, titles } = await observe(cli);
   assert.deepEqual(workspaces, [
     { workspace_id: 'w1', label: 'cio', checkout_path: null, repo_root: null, tokens: W1_TOKENS },
     { workspace_id: 'w2', label: 'scratch', checkout_path: null, repo_root: null, tokens: [] },
@@ -49,18 +49,18 @@ test('observe maps herdr lists to instances; panes carry their workspace tokens 
       focused: false, cwd: '/home/alice/.herdr/worktrees/app/w7', kind: null, name: null, status: null, session_id: null },
   ]);
   assert.deepEqual([...titles], []);
-  const titled = observe((args) => (args[0] === 'pane' ? { panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_title: 'rostr-sleep:42' }] } : cli(args)));
+  const titled = await observe((args) => (args[0] === 'pane' ? { panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_title: 'rostr-sleep:42' }] } : cli(args)));
   assert.deepEqual([...titled.titles], [['w1:p1', 'rostr-sleep:42']]);
   assert.ok(!('terminal_title' in titled.instances[0]));
 });
 
-test('owner hints: only in a linked worktree; the agent its label names (settings.label), the repo\'s main checkout (settings.repo)', () => {
+test('owner hints: only in a linked worktree; the agent its label names (settings.label), the repo\'s main checkout (settings.repo)', async () => {
   const label = /^([A-Za-z][A-Za-z_]*)-[0-9]+$/;
-  const owners = (settings) => observe(cli, settings).instances.map((i) => i.owner);
-  assert.deepEqual(owners({}), [undefined, undefined, undefined, undefined]);
-  assert.deepEqual(owners({ label }), [undefined, undefined, undefined, { name: 'CIO' }]);
-  assert.deepEqual(owners({ repo: true }), [undefined, undefined, undefined, { cwd: '/home/alice/src/app' }]);
-  assert.deepEqual(owners({ label, repo: true }), [undefined, undefined, undefined, { name: 'CIO', cwd: '/home/alice/src/app' }]);
+  const owners = async (settings) => (await observe(cli, settings)).instances.map((i) => i.owner);
+  assert.deepEqual(await owners({}), [undefined, undefined, undefined, undefined]);
+  assert.deepEqual(await owners({ label }), [undefined, undefined, undefined, { name: 'CIO' }]);
+  assert.deepEqual(await owners({ repo: true }), [undefined, undefined, undefined, { cwd: '/home/alice/src/app' }]);
+  assert.deepEqual(await owners({ label, repo: true }), [undefined, undefined, undefined, { name: 'CIO', cwd: '/home/alice/src/app' }]);
   // a label the pattern does not match, or a workspace without one: the repo rule alone
   assert.deepEqual(ownerHints({ checkout_path: '/w', repo_root: '/r/', label: 'scratch' }, { label, repo: true }), { cwd: '/r' });
   assert.deepEqual(ownerHints({ checkout_path: '/w', repo_root: '/r', label: null }, { label }), null);
@@ -101,15 +101,15 @@ test("a session ref left by another agent in the pane is not this agent's sessio
   assert.equal(o[0].session_id, null);
 });
 
-test('a reply herdr did not answer with its list is no observation: observe throws instead of seeing no panes', () => {
+test('a reply herdr did not answer with its list is no observation: observe throws instead of seeing no panes', async () => {
   const good = (args) => FIXTURE[args.join(' ')].result;
   // what cli.js cli() returns for a notice printed before the JSON, an empty reply, a renamed field
   for (const bad of ['notice: update available\n{"result":{}}', {}, { items: [] }, { panes: null, workspaces: {}, agents: 'none' }]) {
     for (const what of ['workspace', 'pane', 'agent']) {
-      assert.throws(() => observe((args) => (args[0] === what ? bad : good(args))), { message: `herdr ${what} list: unexpected reply` }, JSON.stringify(bad));
+      await assert.rejects(observe((args) => (args[0] === what ? bad : good(args))), { message: `herdr ${what} list: unexpected reply` }, JSON.stringify(bad));
     }
   }
-  assert.deepEqual(observe((args) => ({ [`${args[0]}s`]: [] })), { instances: [], workspaces: [], titles: new Map() }); // an empty herdr is an answer
+  assert.deepEqual(await observe((args) => ({ [`${args[0]}s`]: [] })), { instances: [], workspaces: [], titles: new Map() }); // an empty herdr is an answer
 });
 
 test('folders and session references are cleaned as the desired ones are, so both sides compare one spelling', () => {
@@ -120,7 +120,7 @@ test('folders and session references are cleaned as the desired ones are, so bot
   assert.deepEqual(o.map((p) => [p.cwd, p.session_id]), [['/home/alice/src/app', null], [null, 'S1']]);
 });
 
-test('observe clears stale herdr agent state only for a recognized bare shell with no children; keeps live, exec-replaced, empty-list, and suspended agents', () => {
+test('observe clears stale herdr agent state only for a recognized bare shell with no children; keeps live, exec-replaced, empty-list, and suspended agents', async () => {
   const SHELL = { process_info: { pane_id: 'w1:p2', shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [{ pid: 100, name: 'bash' }] } };
   const LIVE = { process_info: { pane_id: 'w2:p1', shell_pid: 200, foreground_process_group_id: 201, foreground_processes: [{ pid: 201, name: 'gemini' }] } };
   const EXEC_OMP = { process_info: { pane_id: 'w1:p2', shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [{ pid: 100, name: 'omp' }] } };
@@ -128,7 +128,7 @@ test('observe clears stale herdr agent state only for a recognized bare shell wi
   const emptyTree = () => ({ pids: new Set([100, 200]), children: new Map() });
   const suspendedTree = () => ({ pids: new Set([100, 200, 150]), children: new Map([[100, [{ pid: 150, command: 'omp' }]]]) });
 
-  const observed = observe((args) => {
+  const observed = await observe((args) => {
     if (args[0] === 'pane' && args[1] === 'process-info') {
       if (args[3] === 'w1:p2') return SHELL;
       if (args[3] === 'w2:p1') return LIVE;
@@ -142,22 +142,22 @@ test('observe clears stale herdr agent state only for a recognized bare shell wi
   assert.deepEqual([g1.kind, g1.status], ['gemini', 'idle']);
 
   // Ctrl-Z suspended/background child under shell_pid: must NOT clear the agent.
-  const suspended = observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? SHELL : cli(args)), undefined, { tree: suspendedTree });
+  const suspended = await observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? SHELL : cli(args)), undefined, { tree: suspendedTree });
   assert.equal(suspended.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
 
   // exec omp retaining shell_pid, or an empty foreground_processes list: NOT a bare shell.
   for (const info of [EXEC_OMP, EMPTY_PROCS]) {
-    const kept = observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? info : cli(args)), undefined, { tree: emptyTree });
+    const kept = await observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? info : cli(args)), undefined, { tree: emptyTree });
     assert.equal(kept.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
   }
 
   // A process-info or processTree error fails safe instead of declaring a live agent exited.
-  const failSafe = observe((args) => {
+  const failSafe = await observe((args) => {
     if (args[0] === 'pane' && args[1] === 'process-info') throw new Error('timeout');
     return cli(args);
   }, undefined, { tree: emptyTree });
   assert.equal(failSafe.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
 
-  const noTree = observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? SHELL : cli(args)), undefined, { tree: () => null });
+  const noTree = await observe((args) => (args[0] === 'pane' && args[1] === 'process-info' ? SHELL : cli(args)), undefined, { tree: () => null });
   assert.equal(noTree.instances.find((i) => i.id === 'w1:p2').kind, 'omp');
 });

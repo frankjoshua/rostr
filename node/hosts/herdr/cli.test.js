@@ -69,6 +69,31 @@ test('cli error: plain stderr (usage) → exit_<n> code', () => {
   assert.throws(() => h.cli(['pane', 'run', 'secret-env-here']), (e) => e.code === 'exit_2' && !e.message.includes('secret-env-here'));
 });
 
+test('read answers as cli does, and the node keeps running while herdr is slow', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-herdr-'));
+  const bin = path.join(dir, 'herdr');
+  fs.writeFileSync(bin, `#!/bin/sh
+case "$1" in
+  agent) sleep 0.3; echo '{"id":"x","result":{"agents":[]}}' ;;
+  pane) echo '{"id":"x","error":{"code":"pane_not_found","message":"gone"}}' >&2; exit 1 ;;
+  hang) exec sleep 5 ;;
+esac
+`, { mode: 0o755 });
+  const h = makeHerdr({ socketPath: '/s.sock', bin });
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 20);
+  try {
+    assert.deepEqual(await h.read(['agent', 'list']), { agents: [] });
+    assert.ok(ticks > 3, `${ticks} ticks`);
+    await assert.rejects(h.read(['pane', 'list']), { code: 'pane_not_found', message: 'herdr pane list: pane_not_found gone' });
+    await assert.rejects(h.read(['hang', 'now'], { timeout: 50 }), { code: 'ETIMEDOUT' });
+    await assert.rejects(makeHerdr({ socketPath: '/s.sock', bin: path.join(dir, 'none') }).read(['pane', 'list']), { code: 'ENOENT' });
+  } finally {
+    clearInterval(timer);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function fakeSocketServer(onLine) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rostr-sock-'));
   const socketPath = path.join(dir, 'herdr.sock');

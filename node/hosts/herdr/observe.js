@@ -64,8 +64,8 @@ function toObserved(panes, agents, workspaces, settings) {
 // A reply without its list (a notice before the JSON, an empty reply, a field renamed by a herdr upgrade) is no
 // answer: it throws, the pass fails and nothing is decided. Read as "no panes" it would look like every pane
 // closed by hand, which retires agents, and like every agent gone, which launches them all again.
-function list(cli, what, key) {
-  const items = cli([what, 'list'])?.[key];
+async function list(cli, what, key) {
+  const items = (await cli([what, 'list']))?.[key];
   if (!Array.isArray(items)) throw new Error(`herdr ${what} list: unexpected reply`);
   return items;
 }
@@ -94,12 +94,15 @@ function isFreeShell(info) {
   return SHELL_NAMES.has(normalizedProcessName(shell?.name));
 }
 
+const PROBES = 8; // panes asked at once
+
+// cli: cli.js's cli or read.
 // → { instances, workspaces, titles }: the last two are this adapter's own (where a launch may go; the terminal
 // titles a sleep screen is found by).
 // probe: check pane process-info for agent-reported panes to clear stale hook authority when the pane has fallen
 // back to a bare shell with no running or suspended child processes. Pass probe: false when only layout/cwd/uid is needed.
-function observe(cli, settings, { probe = true, tree = processTree } = {}) {
-  const workspaces = list(cli, 'workspace', 'workspaces').map((w) => {
+async function observe(cli, settings, { probe = true, tree = processTree } = {}) {
+  const workspaces = (await list(cli, 'workspace', 'workspaces')).map((w) => {
     const linked = w.worktree?.is_linked_worktree === true;
     return {
       workspace_id: w.workspace_id, label: w.label ?? null,
@@ -108,23 +111,27 @@ function observe(cli, settings, { probe = true, tree = processTree } = {}) {
       tokens: workspaceTokens(w.tokens),
     };
   });
-  const panes = list(cli, 'pane', 'panes');
-  const agents = list(cli, 'agent', 'agents');
+  const panes = await list(cli, 'pane', 'panes');
+  const agents = await list(cli, 'agent', 'agents');
   const titles = new Map(panes.filter((p) => typeof p.terminal_title === 'string').map((p) => [p.pane_id, p.terminal_title]));
   const instances = toObserved(panes, agents, workspaces, settings);
   if (probe) {
     // herdr can retain stale agent hook authority after an agent or sleep screen exits back to a bare shell.
     // Clear those fields only when a recognized shell alone owns the foreground AND has no live/suspended children.
-    let snapshotTree = undefined;
-    for (const inst of instances) {
-      if (!inst.kind) continue;
-      let info;
-      try { info = cli(['pane', 'process-info', '--pane', inst.id], { timeout: 2_000 })?.process_info; } catch { continue; }
-      if (!isFreeShell(info)) continue;
-      if (snapshotTree === undefined) {
-        try { snapshotTree = tree(); } catch { snapshotTree = null; }
+    const left = instances.filter((inst) => inst.kind);
+    const free = [];
+    const ask = async () => {
+      for (let inst; (inst = left.shift());) {
+        let info;
+        try { info = (await cli(['pane', 'process-info', '--pane', inst.id], { timeout: 2_000 }))?.process_info; } catch { continue; }
+        if (isFreeShell(info)) free.push([inst, info.shell_pid]);
       }
-      if (!snapshotTree?.pids.has(info.shell_pid) || (snapshotTree.children.get(info.shell_pid)?.length ?? 0) > 0) continue;
+    };
+    await Promise.all(Array.from({ length: PROBES }, ask));
+    let snapshotTree = null;
+    if (free.length) try { snapshotTree = tree(); } catch { /* no proof that a shell is alone: keep its agent */ }
+    for (const [inst, shell] of free) {
+      if (!snapshotTree?.pids.has(shell) || (snapshotTree.children.get(shell)?.length ?? 0) > 0) continue;
       inst.kind = null;
       inst.name = null;
       inst.status = null;

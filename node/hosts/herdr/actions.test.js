@@ -706,7 +706,7 @@ test('a sleep screen that exited to a bare shell with stale herdr agent status i
     }
     if (noun === 'pane' && verb === 'run') { running = true; return {}; }
   });
-  const snapshot = observe(cli, {}, { tree: () => ({ pids: new Set([100]), children: new Map() }) });
+  const snapshot = await observe(cli, {}, { tree: () => ({ pids: new Set([100]), children: new Map() }) });
   assert.equal(snapshot.instances[0].kind, null);
   assert.equal(snapshot.instances[0].status, null);
 

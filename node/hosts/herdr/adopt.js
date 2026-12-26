@@ -28,7 +28,7 @@ async function main() {
   const paneId = process.env.HERDR_PANE_ID;
   if (!paneId) throw new Error('HERDR_PANE_ID is not set (run from a herdr pane action)');
   const herdr = makeHerdr({ socketPath: socketPathFor(cfg.host.session) });
-  const body = adoptBody(cfg, observe(herdr.cli, cfg.host).instances.find((p) => p.id === paneId), process.env);
+  const body = adoptBody(cfg, (await observe(herdr.cli, cfg.host)).instances.find((p) => p.id === paneId), process.env);
   const res = await fetch(`${cfg.server}/v1/agents/adopt`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
